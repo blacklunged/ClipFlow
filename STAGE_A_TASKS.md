@@ -90,7 +90,9 @@ K публикует общую схему внутри проекта. Кажд
 | ID | Статус | Исполнитель и подтверждение |
 |---|---|---|
 | 01.01 | принята | ea04210f2a78d5dcf487c76ed3132fa33f12b5d9; JSON синтаксис и границы проверены |
-| 01.02 | назначена | a01_scaffold, /home/ubuntu/project/ClipFlow-wt-01-02, HEAD |
+| 01.02 | принята | 470b484f0d8d48694b07f67777498d3c7ed73e2f; pnpm quality, API и worker проверены |
+| 01.03 | назначена | a01_deploy, /home/ubuntu/project/ClipFlow-wt-01-03, база после 01.02 |
+| 01.04 | назначена | a01_schemas, /home/ubuntu/project/ClipFlow-wt-01-04, база после 01.02 |
 
 ## A01 Основа и ручной обмен
 
