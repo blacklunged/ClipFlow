@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "kind": "highlight",
+  "workId": "work-1",
+  "highlight": {
+    "id": "highlight-1",
+    "revision": 1,
+    "sourceArtifactId": "artifact-video-1",
+    "timeBase": "source",
+    "unit": "ms",
+    "sourceDurationMs": 180000,
+    "startMs": 120000,
+    "punchlineMs": 140000,
+    "endMs": 165000
+  },
+  "inputRefs": [
+    { "kind": "artifact", "id": "artifact-video-1", "checksum": { "algorithm": "sha256", "hex": "0000000000000000000000000000000000000000000000000000000000000000" } }
+  ],
+  "origin": "manual",
+  "actorId": "operator-1",
+  "createdAt": "2026-12-22T12:00:00Z",
+  "validationStatus": "accepted"
+}
