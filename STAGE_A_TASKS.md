@@ -95,6 +95,7 @@ K публикует общую схему внутри проекта. Кажд
 | 01.04 | принята | aa42fc2e5c9f41ad709cda22034cb4a744442541; pnpm quality и 6 тестов прошли |
 | 01.06 | назначена | a01_storage, /home/ubuntu/project/ClipFlow-wt-01-06, база после 01.04 |
 | 01.05 | назначена | a01_database, /home/ubuntu/project/ClipFlow-wt-01-05, база после 01.03 и 01.04 |
+| 01.12 | назначена | a01_fixtures, /home/ubuntu/project/ClipFlow-wt-01-12, база после 01.04 |
 
 ## A01 Основа и ручной обмен
 
