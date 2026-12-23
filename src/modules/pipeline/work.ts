@@ -144,6 +144,19 @@ export class WorkRepository {
     };
   }
 
+  async hasArtifactReference(
+    actorId: string,
+    artifactId: string,
+  ): Promise<boolean> {
+    const rows = await this.db`
+      SELECT 1 FROM manual_results r JOIN works w ON w.id = r.work_id
+      WHERE w.owner_id = ${actorId} AND (
+        (r.kind = 'artifact' AND r.result_id = ${artifactId}) OR
+        r.input_refs @> ${this.db.json([{ kind: 'artifact', id: artifactId }])}
+      ) LIMIT 1`;
+    return Boolean(rows[0]);
+  }
+
   async addManualResult(
     workId: string,
     actorId: string,
