@@ -98,7 +98,7 @@ K публикует общую схему внутри проекта. Кажд
 | 01.12 | принята | ac9fd0085ea299613614c21bab8bcba06085f161; ffprobe 60 и 180 с, синтетические материалы |
 | 01.10 | принята | a619768f4cb732d59e416c8c2eb85fa1217a9add; React demo и pnpm quality прошли |
 | 01.07 | принята | f99f96e5693e9a65b2d355b7442cc088c34f1b0f; PostgreSQL restart, conflict и доступ проверены |
-| 01.08 | на проверке | a01_objects, /home/ubuntu/project/ClipFlow-wt-01-08, aecbad826b5b82af40ea8ff50b7b4a2b475e68f7 |
+| 01.08 | принята | 2d7258b39f07a131aa133fa27e97620bf171da19, cd96c8c01199b0c442f80c2e3a63d52babc11949, f824b8fa938b51d144eef5fb4a89b3d1b270ea1b; повтор и истечение проверены |
 | 01.13 | принята | 48f4c7c7924408c0aa7b01856a8908bb81f69f5e; integration дважды прошёл локально, GitHub CI не запускался |
 
 ## A01 Основа и ручной обмен
