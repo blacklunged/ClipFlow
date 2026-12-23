@@ -32,6 +32,8 @@ test('session, create, import and export use cookie and CSRF', async () => {
     'manualReview',
     'result-1',
   );
+  assert.equal(result.validationStatus, 'candidate');
+  assert.equal(result.payload.status, 'waiting');
   const updated = await api.importResult(
     work.id,
     work.revision,

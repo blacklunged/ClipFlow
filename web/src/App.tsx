@@ -75,7 +75,9 @@ export function App() {
         session.csrfToken,
       );
       setWork(next);
-      setMessage(`Ручной результат ${result.id} сохранён сервером.`);
+      setMessage(
+        `Черновик операции ${result.id} сохранён сервером. Шаг ещё не выполнен.`,
+      );
     });
   const exportWork = () =>
     run(async () => {
@@ -102,7 +104,10 @@ export function App() {
       </header>
       <section className="heading">
         <h1>Ручной обмен</h1>
-        <p>Откройте сеанс и работу, чтобы сохранить или выгрузить результат.</p>
+        <p>
+          Откройте сеанс и работу, чтобы сохранить или выгрузить черновик
+          операции.
+        </p>
       </section>
       <div className="columns">
         <section className="panel">
@@ -158,7 +163,7 @@ export function App() {
               : 'работа не открыта'}
           </p>
           <p>
-            <strong>Результаты:</strong> {work?.results.length ?? 0}
+            <strong>Ручные записи:</strong> {work?.results.length ?? 0}
           </p>
           <p className="warning">
             Автоматическое выполнение недоступно: обработчик и провайдер ASR не
@@ -172,7 +177,7 @@ export function App() {
           />
           <div className="actions">
             <button type="button" disabled={busy || !work} onClick={addManual}>
-              Добавить результат
+              Сохранить черновик
             </button>
             <button
               type="button"

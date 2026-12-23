@@ -16,7 +16,7 @@ export interface ManualResult {
   schemaVersion: 1;
   actorId: string;
   inputRefs: [];
-  validationStatus: 'accepted';
+  validationStatus: 'candidate';
   payload: {
     schemaVersion: 1;
     kind: 'pipelineStep';
@@ -24,7 +24,7 @@ export interface ManualResult {
     workId: string;
     operation: string;
     mode: 'manual';
-    status: 'accepted';
+    status: 'waiting';
     inputRefs: [];
   };
 }
@@ -43,7 +43,7 @@ export function manualStep(
     schemaVersion: 1,
     actorId,
     inputRefs: [],
-    validationStatus: 'accepted',
+    validationStatus: 'candidate',
     payload: {
       schemaVersion: 1,
       kind: 'pipelineStep',
@@ -51,7 +51,7 @@ export function manualStep(
       workId,
       operation: operation.trim(),
       mode: 'manual',
-      status: 'accepted',
+      status: 'waiting',
       inputRefs: [],
     },
   };
