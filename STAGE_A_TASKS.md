@@ -96,9 +96,9 @@ K публикует общую схему внутри проекта. Кажд
 | 01.06 | принята | 447678c9b41d2ccacaa0426c02436f0fe22b7ca3; поток, checksum и обрыв проверены |
 | 01.05 | принята | b89e81e24af98d8a9f1902aee51e059f9a52109b; SQL на пустой БД, update и unique проверены |
 | 01.12 | принята | ac9fd0085ea299613614c21bab8bcba06085f161; ffprobe 60 и 180 с, синтетические материалы |
-| 01.10 | назначена | a01_ui, /home/ubuntu/project/ClipFlow-wt-01-10, база после 01.06 |
-| 01.07 | назначена | a01_pipeline, /home/ubuntu/project/ClipFlow-wt-01-07, база после 01.05 |
-| 01.08 | назначена | a01_objects, /home/ubuntu/project/ClipFlow-wt-01-08, база после 01.06 |
+| 01.10 | принята | a619768f4cb732d59e416c8c2eb85fa1217a9add; React demo и pnpm quality прошли |
+| 01.07 | принята | f99f96e5693e9a65b2d355b7442cc088c34f1b0f; PostgreSQL restart, conflict и доступ проверены |
+| 01.08 | на проверке | a01_objects, /home/ubuntu/project/ClipFlow-wt-01-08, aecbad826b5b82af40ea8ff50b7b4a2b475e68f7 |
 | 01.13 | принята | 48f4c7c7924408c0aa7b01856a8908bb81f69f5e; integration дважды прошёл локально, GitHub CI не запускался |
 
 ## A01 Основа и ручной обмен
