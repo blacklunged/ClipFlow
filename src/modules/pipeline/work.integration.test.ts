@@ -41,6 +41,14 @@ test('manual result survives a new repository and stale revision conflicts', {
     assert.equal(view?.results[0]?.actorId, 'operator-1');
     assert.deepEqual(view?.results[0]?.inputRefs, []);
     assert.equal(view?.results[0]?.validationStatus, 'accepted');
+    assert.equal(
+      await afterRestart.hasArtifactReference('operator-1', resultId),
+      true,
+    );
+    assert.equal(
+      await afterRestart.hasArtifactReference('other-operator', resultId),
+      false,
+    );
     const staleId = `artifact-${randomUUID()}`;
     await assert.rejects(
       repository.addManualResult(id, 'operator-1', 1, {
