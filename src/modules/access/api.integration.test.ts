@@ -1,7 +1,15 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import postgres from 'postgres';
+import {
+  type ArtifactRegistry,
+  LocalAcceptedObjects,
+} from '../sources/accepted-object.js';
+import { stageObject } from '../sources/stage-object.js';
 
 test('API stores a manual work and guards work and artifact reads', {
   skip:
@@ -12,11 +20,23 @@ test('API stores a manual work and guards work and artifact reads', {
   const base = process.env.TEST_API_URL as string;
   const token = process.env.TEST_OPERATOR_TOKEN as string;
   const db = postgres(process.env.TEST_DATABASE_URL as string);
+  const directory = await mkdtemp(join(tmpdir(), 'clipflow-api-test-'));
+  const bytes = Buffer.from('clipflow-a01-object');
+  const staged = await stageObject(
+    (async function* () {
+      yield bytes;
+    })(),
+    join(directory, 'staged'),
+  );
+  const artifactId = staged.id;
   const noSession = await fetch(`${base}/api/v1/works/missing`);
   assert.equal(noSession.status, 401);
-  const artifactId = `artifact-${randomUUID()}`;
   assert.equal(
     (await fetch(`${base}/api/v1/artifacts/${artifactId}`)).status,
+    401,
+  );
+  assert.equal(
+    (await fetch(`${base}/api/v1/artifacts/${artifactId}/content`)).status,
     401,
   );
   try {
@@ -41,6 +61,14 @@ test('API stores a manual work and guards work and artifact reads', {
       headers: { Cookie: cookie },
     });
     assert.equal(unrelated.status, 404);
+    assert.equal(
+      (
+        await fetch(`${base}/api/v1/artifacts/${artifactId}/content`, {
+          headers: { Cookie: cookie },
+        })
+      ).status,
+      404,
+    );
     const denied = await fetch(`${base}/api/v1/works`, {
       method: 'POST',
       headers: { Cookie: cookie, 'Content-Type': 'application/json' },
@@ -85,7 +113,7 @@ test('API stores a manual work and guards work and artifact reads', {
       },
     );
     assert.equal(falseSuccess.status, 400);
-    const checksum = '0'.repeat(64);
+    const checksum = staged.sha256;
     const result = {
       id: artifactId,
       revision: 1,
@@ -99,7 +127,7 @@ test('API stores a manual work and guards work and artifact reads', {
         kind: 'artifact',
         id: artifactId,
         mediaType: 'video/mp4',
-        sizeBytes: 1,
+        sizeBytes: bytes.length,
         sha256: checksum,
       },
     };
@@ -112,8 +140,29 @@ test('API stores a manual work and guards work and artifact reads', {
       },
     );
     assert.equal(missingArtifact.status, 409);
-    await db`INSERT INTO artifacts (id, kind, schema_version, storage_key, sha256, size_bytes, media_type, validation_status)
-      VALUES (${artifactId}, 'video', 1, ${`test/${artifactId}`}, ${checksum}, 1, 'video/mp4', 'accepted')`;
+    const registry: ArtifactRegistry = {
+      get: async (id) => {
+        const rows =
+          await db`SELECT id, storage_key, size_bytes, sha256 FROM artifacts WHERE id = ${id} AND validation_status = 'accepted'`;
+        const row = rows[0];
+        return row
+          ? {
+              id: row.id,
+              storageKey: row.storage_key,
+              sizeBytes: Number(row.size_bytes),
+              sha256: row.sha256,
+            }
+          : undefined;
+      },
+      insert: async (value) => {
+        await db`INSERT INTO artifacts (id, kind, schema_version, storage_key, sha256, size_bytes, media_type, validation_status)
+          VALUES (${value.id}, 'video', 1, ${value.storageKey}, ${value.sha256}, ${value.sizeBytes}, 'video/mp4', 'accepted')`;
+      },
+    };
+    await new LocalAcceptedObjects(
+      join(directory, 'accepted'),
+      registry,
+    ).commit(staged);
     const imported = await fetch(`${base}/api/v1/works/${work.id}/imports`, {
       method: 'POST',
       headers,
@@ -146,7 +195,16 @@ test('API stores a manual work and guards work and artifact reads', {
     const value = (await metadata.json()) as Record<string, unknown>;
     assert.equal(value.sha256, checksum);
     assert.equal('storageKey' in value, false);
+    const content = await fetch(
+      `${base}/api/v1/artifacts/${artifactId}/content`,
+      {
+        headers: { Cookie: cookie },
+      },
+    );
+    assert.equal(content.status, 200);
+    assert.deepEqual(Buffer.from(await content.arrayBuffer()), bytes);
   } finally {
     await db.end();
+    await rm(directory, { recursive: true, force: true });
   }
 });

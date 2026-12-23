@@ -1,6 +1,7 @@
 import 'reflect-metadata';
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { pipeline } from 'node:stream/promises';
 import {
   BadRequestException,
   Body,
@@ -27,6 +28,7 @@ import {
   RevisionConflict,
   WorkRepository,
 } from './modules/pipeline/work.js';
+import { LocalAcceptedObjects } from './modules/sources/accepted-object.js';
 
 @Controller('health')
 class HealthController {
@@ -156,21 +158,53 @@ class ArtifactsController {
     @Inject('SESSION') private readonly session: OperatorSession,
     @Inject('WORKS') private readonly works: WorkRepository,
     @Inject('ARTIFACTS') private readonly artifacts: SqlArtifactRegistry,
+    @Inject('OBJECTS') private readonly objects: LocalAcceptedObjects,
   ) {}
-  @Get(':id') async get(
-    @Req() request: IncomingMessage,
-    @Param('id') id: string,
-  ) {
+  private async permitted(request: IncomingMessage, id: string) {
     const { actorId } = this.session.require(request);
     if (!(await this.works.hasArtifactReference(actorId, id)))
       throw new NotFoundException();
     const artifact = await this.artifacts.get(id);
     if (!artifact) throw new NotFoundException();
+    return artifact;
+  }
+  @Get(':id') async get(
+    @Req() request: IncomingMessage,
+    @Param('id') id: string,
+  ) {
+    const artifact = await this.permitted(request, id);
     return {
       id: artifact.id,
       sha256: artifact.sha256,
       sizeBytes: artifact.sizeBytes,
     };
+  }
+  @Get(':id/content') async content(
+    @Req() request: IncomingMessage,
+    @Param('id') id: string,
+    @Res() response: ServerResponse,
+  ): Promise<void> {
+    const artifact = await this.permitted(request, id);
+    let stream: Awaited<ReturnType<LocalAcceptedObjects['open']>>;
+    try {
+      const grant = await this.objects.grant(id, 60_000);
+      stream = await this.objects.open(grant);
+    } catch (error) {
+      if (
+        (error as NodeJS.ErrnoException).code === 'ENOENT' ||
+        (error instanceof Error && error.message === 'NOT_FOUND')
+      )
+        throw new NotFoundException();
+      throw error;
+    }
+    response.setHeader('Content-Type', 'application/octet-stream');
+    response.setHeader('Content-Length', artifact.sizeBytes);
+    response.setHeader('X-Content-Type-Options', 'nosniff');
+    response.setHeader(
+      'Content-Disposition',
+      'attachment; filename="artifact.bin"',
+    );
+    await pipeline(stream, response);
   }
 }
 
@@ -186,6 +220,10 @@ async function bootstrap(): Promise<void> {
   const session = new OperatorSession(actorId, token);
   const works = new WorkRepository(db);
   const artifacts = new SqlArtifactRegistry(db, 'video', 'video/mp4');
+  const objects = new LocalAcceptedObjects(
+    process.env.CLIPFLOW_ARTIFACT_DIR ?? '.',
+    artifacts,
+  );
   const exchange = new WorkExchange(works, artifacts);
   @Module({
     controllers: [
@@ -198,6 +236,7 @@ async function bootstrap(): Promise<void> {
       { provide: 'SESSION', useValue: session },
       { provide: 'WORKS', useValue: works },
       { provide: 'ARTIFACTS', useValue: artifacts },
+      { provide: 'OBJECTS', useValue: objects },
       { provide: 'EXCHANGE', useValue: exchange },
     ],
   })
