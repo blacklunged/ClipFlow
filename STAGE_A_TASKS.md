@@ -98,6 +98,7 @@ K публикует общую схему внутри проекта. Кажд
 | 01.12 | принята | ac9fd0085ea299613614c21bab8bcba06085f161; ffprobe 60 и 180 с, синтетические материалы |
 | 01.10 | назначена | a01_ui, /home/ubuntu/project/ClipFlow-wt-01-10, база после 01.06 |
 | 01.07 | назначена | a01_pipeline, /home/ubuntu/project/ClipFlow-wt-01-07, база после 01.05 |
+| 01.08 | назначена | a01_objects, /home/ubuntu/project/ClipFlow-wt-01-08, база после 01.06 |
 
 ## A01 Основа и ручной обмен
 
