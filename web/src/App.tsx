@@ -1,113 +1,189 @@
 import { useState } from 'react';
-import { parseManualResult, type ManualResult } from './manual.js';
+import {
+  ClipFlowApi,
+  manualStep,
+  type SessionView,
+  type WorkView,
+} from './api.js';
 
-const demoWork = {
-  id: 'work-demo-1',
-  title: 'Пробная сцена',
-  source: 'Тестовый исходник, 180 секунд',
-  scene: '[120 000, 165 000) мс · момент 140 000 мс',
-};
+const api = new ClipFlowApi();
 
 export function App() {
-  const [text, setText] = useState(
-    '{"kind":"manualNote","note":"Проверить паузу перед шуткой"}',
-  );
-  const [result, setResult] = useState<ManualResult | null>(null);
+  const [token, setToken] = useState('');
+  const [session, setSession] = useState<SessionView | null>(null);
+  const [title, setTitle] = useState('Новая работа');
+  const [workId, setWorkId] = useState('');
+  const [work, setWork] = useState<WorkView | null>(null);
+  const [operation, setOperation] = useState('manualReview');
   const [message, setMessage] = useState('');
+  const [busy, setBusy] = useState(false);
 
-  const addManual = () => {
+  async function run(action: () => Promise<void>): Promise<void> {
+    setBusy(true);
+    setMessage('');
     try {
-      setResult(parseManualResult(text));
-      setMessage(
-        'Результат добавлен в демонстрационную карточку. Он не сохранён на сервере.',
-      );
+      await action();
     } catch (error) {
       setMessage(
-        error instanceof Error ? error.message : 'Не удалось прочитать JSON.',
+        error instanceof Error
+          ? error.message
+          : 'API недоступен. Повторите запрос позже.',
       );
+    } finally {
+      setBusy(false);
     }
-  };
+  }
 
-  const exportResult = () => {
-    if (!result) {
-      setMessage('Сначала добавьте ручной результат.');
-      return;
-    }
-    const blob = new Blob(
-      [
-        JSON.stringify(
-          { schemaVersion: 1, workId: demoWork.id, result },
-          null,
-          2,
-        ),
-      ],
-      { type: 'application/json' },
-    );
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `${demoWork.id}-manual.json`;
-    link.click();
-    URL.revokeObjectURL(url);
-    setMessage('Демонстрационное описание выгружено.');
-  };
+  const signIn = () =>
+    run(async () => {
+      setSession(null);
+      setWork(null);
+      const next = await api.session(token);
+      setSession(next);
+      setToken('');
+      setMessage(`Сеанс открыт для ${next.actorId}.`);
+    });
+  const create = () =>
+    run(async () => {
+      if (!session) throw new Error('Сначала откройте сеанс.');
+      const next = await api.createWork(title, session.csrfToken);
+      setWork(next);
+      setWorkId(next.id);
+      setMessage(`Работа ${next.id} создана.`);
+    });
+  const open = () =>
+    run(async () => {
+      if (!session) throw new Error('Сначала откройте сеанс.');
+      setWork(null);
+      const next = await api.getWork(workId);
+      setWork(next);
+      setMessage(`Работа ${next.id} загружена.`);
+    });
+  const addManual = () =>
+    run(async () => {
+      if (!session || !work) throw new Error('Сначала откройте работу.');
+      const result = manualStep(
+        work.id,
+        session.actorId,
+        operation,
+        crypto.randomUUID(),
+      );
+      const next = await api.importResult(
+        work.id,
+        work.revision,
+        result,
+        session.csrfToken,
+      );
+      setWork(next);
+      setMessage(`Ручной результат ${result.id} сохранён сервером.`);
+    });
+  const exportWork = () =>
+    run(async () => {
+      if (!session || !work) throw new Error('Сначала откройте работу.');
+      const manifest = await api.exportWork(work.id, session.csrfToken);
+      const url = URL.createObjectURL(
+        new Blob([JSON.stringify(manifest, null, 2)], {
+          type: 'application/json',
+        }),
+      );
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `${work.id}.json`;
+      link.click();
+      URL.revokeObjectURL(url);
+      setMessage(`Описание работы ${work.id} выгружено.`);
+    });
 
   return (
     <main className="shell">
       <header className="topbar">
         <strong>ClipFlow</strong>
-        <span className="badge">Демонстрация · без API</span>
+        <span className="badge">Карточка работы · Stage A</span>
       </header>
       <section className="heading">
-        <p className="eyebrow">Работа {demoWork.id}</p>
-        <h1>{demoWork.title}</h1>
-        <p>
-          Карточка операции показывает, что уже есть и как продолжить вручную.
-        </p>
+        <h1>Ручной обмен</h1>
+        <p>Откройте сеанс и работу, чтобы сохранить или выгрузить результат.</p>
       </section>
       <div className="columns">
-        <section className="panel" aria-labelledby="inputs-title">
-          <h2 id="inputs-title">Входы</h2>
-          <dl>
-            <dt>Исходник</dt>
-            <dd>{demoWork.source}</dd>
-            <dt>Сцена</dt>
-            <dd>{demoWork.scene}</dd>
-            <dt>Ручной результат</dt>
-            <dd>{result?.note ?? 'Пока не добавлен'}</dd>
-          </dl>
+        <section className="panel">
+          <h2>Сеанс и работа</h2>
+          <label htmlFor="token">Токен оператора</label>
+          <input
+            id="token"
+            type="password"
+            autoComplete="off"
+            value={token}
+            onChange={(event) => setToken(event.target.value)}
+          />
+          <button type="button" disabled={busy || !token} onClick={signIn}>
+            Открыть сеанс
+          </button>
+          <p>Оператор: {session?.actorId ?? 'нет сеанса'}</p>
+          <label htmlFor="title">Название новой работы</label>
+          <input
+            id="title"
+            value={title}
+            onChange={(event) => setTitle(event.target.value)}
+          />
+          <button
+            type="button"
+            disabled={busy || !session || !title.trim()}
+            onClick={create}
+          >
+            Создать работу
+          </button>
+          <label htmlFor="work-id">ID работы</label>
+          <input
+            id="work-id"
+            value={workId}
+            onChange={(event) => {
+              setWorkId(event.target.value);
+              setWork(null);
+            }}
+          />
+          <button
+            type="button"
+            disabled={busy || !session || !workId.trim()}
+            onClick={open}
+          >
+            Открыть работу
+          </button>
         </section>
-        <section className="panel" aria-labelledby="operation-title">
-          <h2 id="operation-title">Операция: подготовить текст</h2>
-          <p className="warning">
-            Автоматическое распознавание недоступно: провайдер ASR не настроен.
+        <section className="panel">
+          <h2>Операция</h2>
+          <p>
+            <strong>Входы:</strong>{' '}
+            {work
+              ? `${work.title} · редакция ${work.revision}`
+              : 'работа не открыта'}
           </p>
           <p>
-            <strong>Недостающее:</strong> текст с временными метками для готовых
-            титров.
+            <strong>Результаты:</strong> {work?.results.length ?? 0}
           </p>
-          <label htmlFor="manual-json">Добавить ручную заметку в JSON</label>
-          <textarea
-            id="manual-json"
-            value={text}
-            onChange={(event) => setText(event.target.value)}
-            rows={5}
+          <p className="warning">
+            Автоматическое выполнение недоступно: обработчик и провайдер ASR не
+            подключены. Ручной маршрут открыт.
+          </p>
+          <label htmlFor="operation">Название ручной операции</label>
+          <input
+            id="operation"
+            value={operation}
+            onChange={(event) => setOperation(event.target.value)}
           />
           <div className="actions">
-            <button type="button" onClick={addManual}>
+            <button type="button" disabled={busy || !work} onClick={addManual}>
               Добавить результат
             </button>
             <button
               type="button"
+              disabled={busy}
               onClick={() =>
-                setMessage(
-                  'Выполнение недоступно: обработчик и провайдер ASR не подключены. Ручной ввод остаётся доступен.',
-                )
+                setMessage('Выполнение недоступно: обработчик не подключён.')
               }
             >
               Выполнить
             </button>
-            <button type="button" onClick={exportResult}>
+            <button type="button" disabled={busy || !work} onClick={exportWork}>
               Экспортировать
             </button>
           </div>

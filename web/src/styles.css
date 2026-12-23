@@ -84,6 +84,16 @@ textarea {
   font: inherit;
   resize: vertical;
 }
+input {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid #aebcc8;
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  font: inherit;
+}
 .actions {
   display: flex;
   flex-wrap: wrap;
