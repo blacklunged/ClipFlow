@@ -203,6 +203,53 @@ test('API stores a manual work and guards work and artifact reads', {
     );
     assert.equal(content.status, 200);
     assert.deepEqual(Buffer.from(await content.arrayBuffer()), bytes);
+
+    const draftResponse = await fetch(`${base}/api/v1/works`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ title: 'Manual draft' }),
+    });
+    assert.equal(draftResponse.status, 201);
+    const draftWork = (await draftResponse.json()) as { id: string };
+    const stepId = `step-${randomUUID()}`;
+    const draft = {
+      id: stepId,
+      revision: 1,
+      kind: 'pipelineStep',
+      schemaVersion: 1,
+      actorId: session.actorId,
+      inputRefs: [],
+      validationStatus: 'candidate',
+      payload: {
+        schemaVersion: 1,
+        kind: 'pipelineStep',
+        id: stepId,
+        workId: draftWork.id,
+        operation: 'manualReview',
+        mode: 'manual',
+        status: 'waiting',
+        inputRefs: [],
+      },
+    };
+    const savedDraft = await fetch(
+      `${base}/api/v1/works/${draftWork.id}/imports`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ expectedRevision: 1, result: draft }),
+      },
+    );
+    assert.equal(savedDraft.status, 201);
+    const reopened = await fetch(`${base}/api/v1/works/${draftWork.id}`, {
+      headers: { Cookie: cookie },
+    });
+    assert.equal(reopened.status, 200);
+    const reopenedWork = (await reopened.json()) as {
+      revision: number;
+      results: Array<{ validationStatus: string }>;
+    };
+    assert.equal(reopenedWork.revision, 2);
+    assert.equal(reopenedWork.results[0]?.validationStatus, 'candidate');
   } finally {
     await db.end();
     await rm(directory, { recursive: true, force: true });
