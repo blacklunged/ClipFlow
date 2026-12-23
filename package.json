@@ -10,7 +10,7 @@
     "format:check": "biome format .",
     "lint": "biome lint . && node tools/check-imports.mjs",
     "typecheck": "tsc --noEmit && tsc --project tsconfig.web.json",
-    "test": "tsc && node --test dist/config.test.js dist/contracts/index.test.js dist/modules/sources/stage-object.test.js dist/modules/sources/accepted-object.test.js dist/modules/pipeline/exchange.test.js && node --test web/src/manual.test.mjs",
+    "test": "tsc && node --test dist/config.test.js dist/contracts/index.test.js dist/modules/sources/stage-object.test.js dist/modules/sources/accepted-object.test.js dist/modules/pipeline/exchange.test.js && node --test web/src/manual.test.mjs web/src/api.test.mjs",
     "build": "tsc && vite build",
     "quality": "pnpm format:check && pnpm lint && pnpm typecheck && pnpm test && pnpm build",
     "start:api": "node dist/main.js",
