@@ -13,11 +13,18 @@ export class SqlArtifactRegistry implements ArtifactRegistry {
   ) {}
 
   async get(id: string): Promise<AcceptedObject | undefined> {
-    const rows = await this.sql<AcceptedObject[]>`
+    const rows = await this.sql<
+      { id: string; storageKey: string; sizeBytes: string; sha256: string }[]
+    >`
       select id, storage_key as "storageKey", size_bytes as "sizeBytes", sha256
       from artifacts where id = ${id} and validation_status = 'accepted'
     `;
-    return rows[0];
+    const row = rows[0];
+    if (!row) return undefined;
+    const sizeBytes = Number(row.sizeBytes);
+    if (!Number.isSafeInteger(sizeBytes))
+      throw new RangeError('artifact size exceeds safe integer');
+    return { ...row, sizeBytes };
   }
 
   async insert(value: AcceptedObject): Promise<void> {
