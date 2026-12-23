@@ -14,7 +14,8 @@
     "build": "tsc && vite build",
     "quality": "pnpm format:check && pnpm lint && pnpm typecheck && pnpm test && pnpm build",
     "start:api": "node dist/main.js",
-    "start:worker": "node dist/worker.js"
+    "start:worker": "node dist/worker.js",
+    "start:web": "vite --host 127.0.0.1"
   },
   "dependencies": {
     "@nestjs/common": "12.7.6",
