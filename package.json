@@ -3,13 +3,15 @@
   "version": "0.1.0",
   "private": true,
   "packageManager": "pnpm@12.16.1",
-  "engines": { "node": ">=24" },
+  "engines": {
+    "node": ">=24"
+  },
   "scripts": {
     "format:check": "biome format .",
     "lint": "biome lint . && node tools/check-imports.mjs",
-    "typecheck": "tsc --noEmit",
-    "test": "tsc && node --test dist/config.test.js dist/contracts/index.test.js dist/modules/sources/stage-object.test.js",
-    "build": "tsc",
+    "typecheck": "tsc --noEmit && tsc --project tsconfig.web.json",
+    "test": "tsc && node --test dist/config.test.js dist/contracts/index.test.js dist/modules/sources/stage-object.test.js && node --test web/src/manual.test.mjs",
+    "build": "tsc && vite build",
     "quality": "pnpm format:check && pnpm lint && pnpm typecheck && pnpm test && pnpm build",
     "start:api": "node dist/main.js",
     "start:worker": "node dist/worker.js"
@@ -20,12 +22,17 @@
     "@nestjs/platform-express": "12.7.6",
     "drizzle-orm": "0.45.4",
     "postgres": "4.3.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "reflect-metadata": "0.2.2",
     "rxjs": "7.8.2"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.12",
     "@types/node": "24.10.1",
-    "typescript": "7.1.2"
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "typescript": "7.1.2",
+    "vite": "^8.4.5"
   }
 }
