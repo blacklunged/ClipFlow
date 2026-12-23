@@ -5,3 +5,4 @@ coverage/
 .env.*
 !.env.example
 *.tsbuildinfo
+test/fixtures/*.mp4
