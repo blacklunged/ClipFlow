@@ -99,6 +99,7 @@ K публикует общую схему внутри проекта. Кажд
 | 01.10 | назначена | a01_ui, /home/ubuntu/project/ClipFlow-wt-01-10, база после 01.06 |
 | 01.07 | назначена | a01_pipeline, /home/ubuntu/project/ClipFlow-wt-01-07, база после 01.05 |
 | 01.08 | назначена | a01_objects, /home/ubuntu/project/ClipFlow-wt-01-08, база после 01.06 |
+| 01.13 | принята | 48f4c7c7924408c0aa7b01856a8908bb81f69f5e; integration дважды прошёл локально, GitHub CI не запускался |
 
 ## A01 Основа и ручной обмен
 
