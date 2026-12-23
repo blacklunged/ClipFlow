@@ -13,7 +13,11 @@ trap cleanup EXIT
 "${compose[@]}" config --quiet
 "${compose[@]}" up -d --wait --wait-timeout 120
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0001_works_artifacts.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0002_manual_results.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0001.sql
+db_host="$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${project}-postgres-1")"
+TEST_DATABASE_URL="postgres://clipflow:local-example-only-change-me@${db_host}:5432/clipflow" \
+  node --test dist/modules/pipeline/work.integration.test.js
 "${compose[@]}" ps --format json > "$fixture_dir/services.json"
 node -e 'const fs=require("node:fs"); const rows=fs.readFileSync(process.argv[1],"utf8").trim().split("\n").map(JSON.parse); if(rows.length!==3||rows.some(r=>r.Health!=="healthy"||r.Publishers?.some(p=>p.PublishedPort))) process.exit(1)' "$fixture_dir/services.json"
 
