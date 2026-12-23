@@ -44,7 +44,7 @@ const parsers: Record<string, (value: unknown) => unknown> = {
   pipelineStep: parsePipelineStep,
 };
 
-function validateResult(result: ManualResult): void {
+export function validateResult(result: ManualResult): void {
   const parse = parsers[result.kind];
   if (!parse) throw new Error('UNSUPPORTED_RESULT_KIND');
   parse(result.payload);
