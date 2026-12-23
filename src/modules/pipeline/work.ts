@@ -81,6 +81,42 @@ export class WorkRepository {
     return { id, title, ownerId, revision: 1, results: [] };
   }
 
+  async createWithResults(
+    id: string,
+    title: string,
+    ownerId: string,
+    results: ManualResult[],
+  ): Promise<WorkView> {
+    requireText(id, 'id');
+    requireText(title, 'title');
+    requireText(ownerId, 'owner');
+    for (const result of results) {
+      if (result.actorId !== ownerId) throw new Error('ACTOR_MISMATCH');
+      validateResult(result);
+    }
+    await this.db.begin(async (tx) => {
+      await tx`INSERT INTO works (id, title, owner_id) VALUES (${id}, ${title}, ${ownerId})`;
+      await tx`INSERT INTO work_revisions (work_id, revision, title, actor_id)
+        VALUES (${id}, 1, ${title}, ${ownerId})`;
+      let revision = 1;
+      for (const result of results) {
+        revision += 1;
+        await tx`INSERT INTO work_revisions (work_id, revision, title, actor_id)
+          VALUES (${id}, ${revision}, ${title}, ${ownerId})`;
+        await tx`INSERT INTO manual_results
+          (result_id, revision, work_id, work_revision, kind, schema_version,
+           actor_id, origin, input_refs, validation_status, payload)
+          VALUES (${result.id}, ${result.revision}, ${id}, ${revision},
+                  ${result.kind}, ${result.schemaVersion}, ${ownerId},
+                  'manual', ${this.db.json(result.inputRefs)},
+                  ${result.validationStatus}, ${this.db.json(result.payload)})`;
+      }
+      await tx`UPDATE works SET current_revision = ${revision}, updated_at = now()
+        WHERE id = ${id}`;
+    });
+    return (await this.get(id, ownerId)) as WorkView;
+  }
+
   async get(id: string, actorId: string): Promise<WorkView | null> {
     const works = await this
       .db`SELECT id, title, owner_id, current_revision FROM works WHERE id = ${id} AND owner_id = ${actorId}`;

@@ -169,17 +169,15 @@ export class WorkExchange {
       validateResult(result);
       await verifyRefs(result, this.artifacts, result.artifactRefs);
     }
-    await this.works.create(manifest.work.id, manifest.work.title, actorId);
-    let revision = 1;
-    for (const result of manifest.results) {
+    const values = manifest.results.map((result) => {
       const { origin: _origin, artifactRefs: _artifactRefs, ...value } = result;
-      revision = await this.works.addManualResult(
-        manifest.work.id,
-        actorId,
-        revision,
-        value,
-      );
-    }
-    return (await this.works.get(manifest.work.id, actorId)) as WorkView;
+      return value;
+    });
+    return this.works.createWithResults(
+      manifest.work.id,
+      manifest.work.title,
+      actorId,
+      values,
+    );
   }
 }

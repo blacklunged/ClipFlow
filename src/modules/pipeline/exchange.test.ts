@@ -43,6 +43,18 @@ class MemoryWorks {
     view.revision += 1;
     return view.revision;
   }
+
+  async createWithResults(
+    id: string,
+    title: string,
+    actorId: string,
+    results: ManualResult[],
+  ): Promise<WorkView> {
+    const view = await this.create(id, title, actorId);
+    for (const result of results)
+      await this.addManualResult(id, actorId, view.revision, result);
+    return view;
+  }
 }
 
 function fixture() {
