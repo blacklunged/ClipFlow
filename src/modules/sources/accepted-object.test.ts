@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -60,6 +60,70 @@ describe('accepted local objects', () => {
       );
       const next = await store.grant(accepted.id, 100);
       assert.equal(await bytes(await store.open(next)), 'part-two');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('never overwrites accepted bytes during concurrent commits', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'clipflow-objects-'));
+    try {
+      const staged = await stageObject(
+        (async function* () {
+          yield Buffer.from('original');
+        })(),
+        join(root, 'staging'),
+      );
+      const registry = new MemoryRegistry();
+      const storeA = new LocalAcceptedObjects(join(root, 'objects'), registry);
+      const storeB = new LocalAcceptedObjects(join(root, 'objects'), registry);
+      const results = await Promise.allSettled([
+        storeA.commit(staged),
+        storeB.commit(staged),
+      ]);
+      assert.equal(
+        results.filter((result) => result.status === 'fulfilled').length >= 1,
+        true,
+      );
+      assert.equal(registry.values.size, 1);
+      assert.equal(
+        await readFile(join(root, 'objects', staged.id), 'utf8'),
+        'original',
+      );
+      const conflict = { ...staged, sha256: 'f'.repeat(64) };
+      await assert.rejects(
+        () => storeA.commit(conflict),
+        (error: unknown) =>
+          error instanceof ObjectError && error.code === 'CONFLICT',
+      );
+      assert.equal(
+        await readFile(join(root, 'objects', staged.id), 'utf8'),
+        'original',
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps staged bytes for retry when registry insert fails', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'clipflow-objects-'));
+    try {
+      const staged = await stageObject(
+        (async function* () {
+          yield Buffer.from('retry');
+        })(),
+        join(root, 'staging'),
+      );
+      const failing: ArtifactRegistry = {
+        get: async () => undefined,
+        insert: async () => {
+          throw new Error('database unavailable');
+        },
+      };
+      const store = new LocalAcceptedObjects(join(root, 'objects'), failing);
+      await assert.rejects(() => store.commit(staged), /database unavailable/);
+      await stat(staged.tempPath);
+      await assert.rejects(() => stat(join(root, 'objects', staged.id)));
     } finally {
       await rm(root, { recursive: true, force: true });
     }

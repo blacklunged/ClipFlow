@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { mkdir, rename, stat, unlink } from 'node:fs/promises';
+import { link, mkdir, stat, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { StagedObject } from './stage-object.js';
 
@@ -49,9 +49,19 @@ export class LocalAcceptedObjects {
       sizeBytes: staged.sizeBytes,
       sha256: staged.sha256,
     };
-    await rename(staged.tempPath, storageKey);
+    try {
+      // link is exclusive: an existing accepted object can never be overwritten.
+      await link(staged.tempPath, storageKey);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      const concurrent = await this.registry.get(staged.id);
+      if (!concurrent) throw new ObjectError('CONFLICT');
+      this.assertSame(concurrent, staged);
+      return concurrent;
+    }
     try {
       await this.registry.insert(value);
+      await unlink(staged.tempPath);
       return value;
     } catch (error) {
       const concurrent = await this.registry.get(staged.id);
