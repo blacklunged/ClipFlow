@@ -1,0 +1,14 @@
+{
+  "sourceDurationMs": 180000,
+  "shortDurationMs": 60000,
+  "fps": 25,
+  "scene": {
+    "startMs": 120000,
+    "punchlineMs": 140000,
+    "endMs": 165000,
+    "insertStartMs": 30000,
+    "insertEndMs": 35000,
+    "outputDurationMs": 50000,
+    "punchlineOutputMs": 25000
+  }
+}

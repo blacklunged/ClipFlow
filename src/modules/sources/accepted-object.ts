@@ -1,0 +1,105 @@
+import { randomUUID } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import { link, mkdir, stat, unlink } from 'node:fs/promises';
+import { join } from 'node:path';
+import type { StagedObject } from './stage-object.js';
+
+export interface AcceptedObject {
+  id: string;
+  storageKey: string;
+  sizeBytes: number;
+  sha256: string;
+}
+
+export interface ArtifactRegistry {
+  get(id: string): Promise<AcceptedObject | undefined>;
+  insert(value: AcceptedObject): Promise<void>;
+}
+
+export class ObjectError extends Error {
+  constructor(readonly code: 'NOT_FOUND' | 'EXPIRED' | 'CONFLICT') {
+    super(code);
+  }
+}
+
+/** Local object adapter. The staging and accepted directories must share a filesystem. */
+export class LocalAcceptedObjects {
+  private readonly grants = new Map<
+    string,
+    { id: string; expiresAt: number }
+  >();
+
+  constructor(
+    private readonly directory: string,
+    private readonly registry: ArtifactRegistry,
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  async commit(staged: StagedObject): Promise<AcceptedObject> {
+    const previous = await this.registry.get(staged.id);
+    if (previous) {
+      this.assertSame(previous, staged);
+      return previous;
+    }
+    await mkdir(this.directory, { recursive: true, mode: 0o700 });
+    const storageKey = join(this.directory, staged.id);
+    const value = {
+      id: staged.id,
+      storageKey,
+      sizeBytes: staged.sizeBytes,
+      sha256: staged.sha256,
+    };
+    try {
+      // link is exclusive: an existing accepted object can never be overwritten.
+      await link(staged.tempPath, storageKey);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      const concurrent = await this.registry.get(staged.id);
+      if (!concurrent) throw new ObjectError('CONFLICT');
+      this.assertSame(concurrent, staged);
+      return concurrent;
+    }
+    try {
+      await this.registry.insert(value);
+      await unlink(staged.tempPath);
+      return value;
+    } catch (error) {
+      const concurrent = await this.registry.get(staged.id);
+      if (concurrent) {
+        this.assertSame(concurrent, staged);
+        return concurrent;
+      }
+      await unlink(storageKey);
+      throw error;
+    }
+  }
+
+  async grant(id: string, ttlMs: number): Promise<string> {
+    if (!Number.isSafeInteger(ttlMs) || ttlMs <= 0)
+      throw new RangeError('ttlMs must be a positive safe integer');
+    const value = await this.registry.get(id);
+    if (!value) throw new ObjectError('NOT_FOUND');
+    await stat(value.storageKey);
+    const token = randomUUID();
+    this.grants.set(token, { id, expiresAt: this.now() + ttlMs });
+    return token;
+  }
+
+  async open(token: string): Promise<ReturnType<typeof createReadStream>> {
+    const grant = this.grants.get(token);
+    if (!grant) throw new ObjectError('NOT_FOUND');
+    if (this.now() >= grant.expiresAt) {
+      this.grants.delete(token);
+      throw new ObjectError('EXPIRED');
+    }
+    const value = await this.registry.get(grant.id);
+    if (!value) throw new ObjectError('NOT_FOUND');
+    await stat(value.storageKey);
+    return createReadStream(value.storageKey);
+  }
+
+  private assertSame(value: AcceptedObject, staged: StagedObject): void {
+    if (value.sha256 !== staged.sha256 || value.sizeBytes !== staged.sizeBytes)
+      throw new ObjectError('CONFLICT');
+  }
+}
