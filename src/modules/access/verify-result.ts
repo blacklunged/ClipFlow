@@ -21,6 +21,19 @@ export async function verifyManualResult(
     !refs.some((item) => (item as { id?: unknown }).id === requiredId)
   )
     throw new Error('INVALID_INPUT_REFS');
+  if (result.kind === 'editSpec') {
+    const files = result.payload.inputFiles as unknown[];
+    if (
+      !files.every((file) =>
+        refs.some(
+          (ref) =>
+            (ref as { id?: unknown }).id ===
+            (file as Record<string, unknown>).id,
+        ),
+      )
+    )
+      throw new Error('INVALID_INPUT_REFS');
+  }
   for (const value of refs) {
     const ref = value as {
       kind?: unknown;
