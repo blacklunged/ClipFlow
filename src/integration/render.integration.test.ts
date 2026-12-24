@@ -231,6 +231,7 @@ test('keeps the exact non-keyframe start frame and audio boundary', async () => 
 
 test('renders rotated SAR media with an undistorted square marker', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'clipflow-render-geometry-'));
+  const base = join(directory, 'base.mp4');
   const source = join(directory, 'source.mp4');
   const output = join(directory, 'output.mp4');
   const executor = new FfmpegExecutor();
@@ -243,7 +244,7 @@ test('renders rotated SAR media with an undistorted square marker', async () => 
       '-f',
       'lavfi',
       '-i',
-      'color=black:size=160x90:rate=30,drawbox=x=0:y=0:w=160:h=90:color=white:t=4,drawbox=x=72:y=30:w=15:h=30:color=red:t=fill,setsar=2/1',
+      'color=black:size=160x90:rate=30,drawbox=x=0:y=0:w=80:h=90:color=red:t=fill,drawbox=x=80:y=0:w=80:h=90:color=blue:t=fill,drawbox=x=0:y=0:w=160:h=90:color=white:t=4,drawbox=x=72:y=30:w=15:h=30:color=green:t=fill,setsar=2/1',
       '-t',
       '1',
       '-c:v',
@@ -252,8 +253,25 @@ test('renders rotated SAR media with an undistorted square marker', async () => 
       'yuv420p',
       '-metadata:s:v:0',
       'rotate=90',
+      base,
+    ]);
+    await executor.run([
+      '-hide_banner',
+      '-nostdin',
+      '-y',
+      '-display_rotation',
+      '90',
+      '-i',
+      base,
+      '-c',
+      'copy',
       source,
     ]);
+    const rotatedProbe = await probe.probe(source);
+    const rotatedVideo = rotatedProbe.streams.find(
+      (stream) => stream.kind === 'video',
+    );
+    assert.equal(rotatedVideo?.rotationDegrees, 90);
     await new FfmpegClipRenderer(executor, probe).render({
       inputPath: source,
       outputPath: output,
@@ -288,27 +306,37 @@ test('renders rotated SAR media with an undistorted square marker', async () => 
     };
     const edgePixels = (x: number, y: number) =>
       pixel(x, y).every((value) => value > 180);
-    assert.ok(edgePixels(0, 320) && edgePixels(359, 320));
-    const top = Math.min(
-      ...Array.from({ length: 360 }, (_, x) => {
-        for (let y = 0; y < 320; y++) if (edgePixels(x, y)) return y;
-        return 640;
-      }),
-    );
-    const bottom = Math.max(
-      ...Array.from({ length: 360 }, (_, x) => {
-        for (let y = 639; y >= 320; y--) if (edgePixels(x, y)) return y;
-        return -1;
-      }),
+    const whitePoints: Array<[number, number]> = [];
+    for (let y = 0; y < 640; y++)
+      for (let x = 0; x < 360; x++)
+        if (edgePixels(x, y)) whitePoints.push([x, y]);
+    const whiteWidth =
+      Math.max(...whitePoints.map(([x]) => x)) -
+      Math.min(...whitePoints.map(([x]) => x)) +
+      1;
+    const whiteHeight =
+      Math.max(...whitePoints.map(([, y]) => y)) -
+      Math.min(...whitePoints.map(([, y]) => y)) +
+      1;
+    assert.ok(
+      whitePoints.length > 100 && whiteWidth > 100 && whiteHeight > 100,
     );
     assert.ok(
-      top > 5 && bottom < 634,
-      `frame fields top=${top} bottom=${bottom}`,
+      whiteWidth < 350 && whiteHeight > 500,
+      `frame=${whiteWidth}x${whiteHeight}`,
     );
+    const topColor = pixel(180, 100);
+    const bottomColor = pixel(180, 540);
+    assert.ok(topColor[2] > topColor[0] * 1.5, `top=${topColor}`);
+    assert.ok(bottomColor[0] > bottomColor[2] * 1.5, `bottom=${bottomColor}`);
     const points: Array<[number, number]> = [];
     for (let y = 250; y < 390; y++)
       for (let x = 80; x < 280; x++)
-        if (pixel(x, y)[0] > 120 && pixel(x, y)[1] < 80 && pixel(x, y)[2] < 80)
+        if (
+          pixel(x, y)[1] > 100 &&
+          pixel(x, y)[0] < 130 &&
+          pixel(x, y)[2] < 130
+        )
           points.push([x, y]);
     assert.ok(points.length > 100);
     const width =

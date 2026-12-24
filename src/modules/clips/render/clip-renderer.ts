@@ -56,9 +56,9 @@ export function validateRenderRequest(request: RenderRequest): void {
 
 function rotationFilter(rotation: number | null): string {
   const degrees = (((rotation ?? 0) % 360) + 360) % 360;
-  if (degrees === 90) return 'transpose=clockwise';
+  if (degrees === 90) return 'transpose=cclock';
   if (degrees === 180) return 'hflip,vflip';
-  if (degrees === 270) return 'transpose=cclockwise';
+  if (degrees === 270) return 'transpose=clock';
   return 'null';
 }
 
@@ -71,9 +71,9 @@ export function buildVideoFilter(
   return [
     `trim=start=${startMs / 1000}:end=${endMs / 1000}`,
     'setpts=PTS-STARTPTS',
-    rotationFilter(video.rotationDegrees),
     'scale=iw*sar:ih',
     'setsar=1',
+    rotationFilter(video.rotationDegrees),
     `scale=${profile.width}:${profile.height}:force_original_aspect_ratio=decrease`,
     `pad=${profile.width}:${profile.height}:(ow-iw)/2:(oh-ih)/2:color=black`,
     'setsar=1',

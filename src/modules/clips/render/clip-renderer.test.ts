@@ -65,8 +65,11 @@ test('applies rotation once and preserves a square-pixel letterboxed frame', () 
     1000,
     rotated.streams[0],
   );
-  assert.match(filter, /transpose=clockwise/);
+  assert.match(filter, /transpose=cclock/);
   assert.equal((filter.match(/transpose=/g) ?? []).length, 1);
+  assert.ok(
+    filter.indexOf('scale=iw*sar:ih') < filter.indexOf('transpose=cclock'),
+  );
   assert.match(filter, /setsar=1/);
   assert.match(filter, /scale=360:640:force_original_aspect_ratio=decrease/);
   assert.match(filter, /pad=360:640:\(ow-iw\)\/2:\(oh-ih\)\/2:color=black/);
