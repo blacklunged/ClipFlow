@@ -160,6 +160,7 @@ GPU для базового FFmpeg-конвейера не является тр
 
 - Python `>=3.11,<3.13`, `uv`, FastAPI/Pydantic и React/Vite для встроенного UI; FFmpeg с libass; Node 22 для сборки UI и Deno/JS runtime для надёжной загрузки через `yt-dlp`.
 - Локальная транскрибация `faster-whisper` с пословными метками; выбор фрагментов через OpenRouter; `mediapipe` для отслеживания лица с центральным fallback на Intel macOS; ASS/libass-титры; FFmpeg H.264/AAC с `+faststart` и размерами 1080×1920, 1080×1350 и 1080×1080.
+- LLM-клиент OpenAI-совместимый, обращается к `https://openrouter.ai/api/v1/chat/completions` с `OPENROUTER_API_KEY`. Модель задаётся `--model` или `CLIPYYY_LLM_MODEL`, upstream default — недоступный пользователю `google/gemini-3.8-flash`. `clipyyy models` фильтрует OpenRouter-модели по `structured_outputs`/`response_format`; `selection.py` допускает до 3 попыток отбора, `llm.py` повторяет запросы на 429/5xx. `clipyyy clip --json` не возвращает provider, usage и cost.
 - Семь последовательных стадий: `download`, `transcribe`, `select`, `plan`, `broll`, `reframe`, `render`. Каждая стадия сохраняет `<run>/work/<stage>.json`, поэтому повтор пропускает уже завершённые шаги.
 - Состояние хранится в SQLite (`runs`, `stages`, `clips`, `posts`, `settings`) внутри `CLIPYYY_HOME`; готовые файлы лежат в `runs/<id>/clips/`, модели — в `CLIPYYY_HOME/models/`.
 - CLI поддерживает `clipyyy clip <url-or-file> --count --min --max --aspect --language --json --out`, а также `runs`, `show`, `retry --from`. `clipyyy serve` поднимает FastAPI/React UI и worker на порту 8000 без аутентификации.
@@ -169,9 +170,10 @@ GPU для базового FFmpeg-конвейера не является тр
 
 - Нет авторизации, CSRF, изоляции арендаторов, бюджета и учёта расходов, полноценных leases, таймаутов и отмены; SQLite и worker движка не подходят на роль control plane.
 - Нет четырёх компоновок ClipFlow, баннеров, вставок, ручных S/E/M, точного покадрового реза и синхронизации звука, проверок VFR/поворота/SAR, полного декодирования, версий и одобрения.
+- Нет передачи provider/usage/cost в JSON CLI; расход и провайдер нужно сверять по OpenRouter и не выдумывать при отсутствии данных.
 - `serve` не следует открывать в сеть: UI и API не имеют аутентификации, а ключи провайдеров могут храниться в локальной SQLite.
 
-Вывод: использовать `clipyyy` как заменяемый media engine за адаптером ClipFlow. Адаптер запускает закреплённый CLI ограниченным дочерним процессом в изолированном `CLIPYYY_HOME`, передаёт ключ OpenRouter только через окружение из защищённой конфигурации, проверяет stdout JSON и путь к MP4, переводит секунды в целые миллисекунды, прогоняет медиапроверку и сохраняет файл новым Artifact с происхождением. UI, `serve`, SQLite, Buffer, Pexels и S3 движка не переносятся. Скорость и качество русского отбора ещё предстоит измерить в 02.09.
+Вывод: использовать `clipyyy` как заменяемый media engine за адаптером ClipFlow. Адаптер запускает закреплённый CLI ограниченным дочерним процессом в изолированном `CLIPYYY_HOME`, передаёт ключ OpenRouter только через окружение из защищённой конфигурации, явно задаёт `--model moonshotai/kimi-k3.1-pro` (fallback `minimax/minimax-m4`, экономичный `deepseek/deepseek-v4.1-flash-1214`) и не допускает запуск с Google/OpenAI или upstream default, проверяет stdout JSON и путь к MP4, переводит секунды в целые миллисекунды, прогоняет медиапроверку и сохраняет файл новым Artifact с происхождением. UI, `serve`, SQLite, Buffer, Pexels и S3 движка не переносятся. Скорость и качество русского отбора ещё предстоит измерить в 02.09.
 
 ## 13. Источники
 
