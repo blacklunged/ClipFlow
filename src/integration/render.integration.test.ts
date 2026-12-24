@@ -3,9 +3,19 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { FfmpegClipRenderer } from '../infrastructure/media/ffmpeg-clip-renderer.js';
 import { FfmpegExecutor } from '../infrastructure/media/ffmpeg-executor.js';
 import { FfprobeMediaProbe } from '../infrastructure/media/ffprobe-media-probe.js';
-import { ClipRenderer } from '../modules/clips/render/clip-renderer.js';
+import { runBoundedProcess } from '../infrastructure/process/bounded-process.js';
+
+async function ffprobeJson(path: string): Promise<Record<string, unknown>> {
+  const result = await runBoundedProcess(
+    'ffprobe',
+    ['-v', 'error', '-print_format', 'json', '-show_streams', path],
+    { maxStdoutBytes: 2 * 1024 * 1024, maxStderrBytes: 64 * 1024 },
+  );
+  return JSON.parse(result.stdout.toString('utf8')) as Record<string, unknown>;
+}
 
 test('renders preview and final profiles with verified MP4 properties', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'clipflow-render-test-'));
@@ -41,7 +51,7 @@ test('renders preview and final profiles with verified MP4 properties', async ()
       '+faststart',
       source,
     ]);
-    const renderer = new ClipRenderer(executor, probe);
+    const renderer = new FfmpegClipRenderer(executor, probe);
     await renderer.render({
       inputPath: source,
       outputPath: preview,
@@ -68,6 +78,11 @@ test('renders preview and final profiles with verified MP4 properties', async ()
       assert.deepEqual([video?.width, video?.height], [width, height]);
       assert.equal(video?.sampleAspectRatio, '1:1');
       assert.equal(video?.frameRate, 30);
+      const rawProbe = await ffprobeJson(path);
+      const rawVideo = (
+        rawProbe.streams as Array<Record<string, unknown>>
+      ).find((stream) => stream.codec_type === 'video');
+      assert.equal(rawVideo?.pix_fmt, 'yuv420p');
       assert.equal(audio?.codec, 'aac');
       assert.equal(audio?.sampleRate, 48000);
       assert.ok(Math.abs((observed.durationMs ?? 0) - 1333) <= 100);
@@ -76,6 +91,213 @@ test('renders preview and final profiles with verified MP4 properties', async ()
       const mdat = bytes.indexOf(Buffer.from('mdat'));
       assert.ok(moov >= 0 && mdat >= 0 && moov < mdat);
     }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('keeps the exact non-keyframe start frame and audio boundary', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'clipflow-render-sync-'));
+  const source = join(directory, 'source.mp4');
+  const output = join(directory, 'output.mp4');
+  const executor = new FfmpegExecutor();
+  const probe = new FfprobeMediaProbe();
+  try {
+    await executor.run([
+      '-hide_banner',
+      '-nostdin',
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      "color=black:size=160x90:rate=30,geq=lum='mod(N*71,256)':cb=128:cr=128",
+      '-f',
+      'lavfi',
+      '-i',
+      'aevalsrc=if(lt(mod(t\\,1)\\,0.5)\\,0.8\\,-0.8):s=48000',
+      '-t',
+      '3',
+      '-g',
+      '60',
+      '-keyint_min',
+      '60',
+      '-sc_threshold',
+      '0',
+      '-c:v',
+      'libx264',
+      '-pix_fmt',
+      'yuv420p',
+      '-c:a',
+      'pcm_s16le',
+      source,
+    ]);
+    await new FfmpegClipRenderer(executor, probe).render({
+      inputPath: source,
+      outputPath: output,
+      startMs: 733,
+      endMs: 1733,
+      profile: 'vertical-360-preview',
+    });
+    const expectedFrames = await Promise.all(
+      [21, 22, 23].map((frame) =>
+        runBoundedProcess(
+          'ffmpeg',
+          [
+            '-v',
+            'error',
+            '-i',
+            source,
+            '-ss',
+            String(frame / 30),
+            '-map',
+            '0:v:0',
+            '-an',
+            '-vf',
+            'format=gray',
+            '-frames:v',
+            '1',
+            '-an',
+            '-pix_fmt',
+            'gray',
+            '-f',
+            'rawvideo',
+            'pipe:1',
+          ],
+          { maxStdoutBytes: 1024 * 1024, maxStderrBytes: 64 * 1024 },
+        ),
+      ),
+    );
+    const actual = await runBoundedProcess(
+      'ffmpeg',
+      [
+        '-v',
+        'error',
+        '-i',
+        output,
+        '-map',
+        '0:v:0',
+        '-an',
+        '-vf',
+        'format=gray',
+        '-frames:v',
+        '1',
+        '-an',
+        '-pix_fmt',
+        'gray',
+        '-f',
+        'rawvideo',
+        'pipe:1',
+      ],
+      { maxStdoutBytes: 1024 * 1024, maxStderrBytes: 64 * 1024 },
+    );
+    const distances = expectedFrames.map((frame) =>
+      Math.abs(frame.stdout[0] - actual.stdout[0]),
+    );
+    assert.deepEqual(
+      expectedFrames.map((frame) => frame.code),
+      [0, 0, 0],
+      expectedFrames.map((frame) => frame.stderr).join('\n'),
+    );
+    assert.equal(actual.code, 0, actual.stderr);
+    assert.ok(distances[1] < distances[0] && distances[1] < distances[2]);
+    const audio = await runBoundedProcess(
+      'ffmpeg',
+      [
+        '-v',
+        'error',
+        '-i',
+        output,
+        '-map',
+        '0:a:0',
+        '-t',
+        '0.02',
+        '-f',
+        'f32le',
+        'pipe:1',
+      ],
+      { maxStdoutBytes: 64 * 1024, maxStderrBytes: 64 * 1024 },
+    );
+    const samples = new Float32Array(
+      audio.stdout.buffer,
+      audio.stdout.byteOffset,
+      Math.floor(audio.stdout.byteLength / 4),
+    );
+    assert.ok(samples.length > 100);
+    assert.ok(
+      samples.reduce((sum, value) => sum + value, 0) / samples.length < -0.05,
+    );
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('renders rotated SAR media with an undistorted square marker', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'clipflow-render-geometry-'));
+  const source = join(directory, 'source.mp4');
+  const output = join(directory, 'output.mp4');
+  const executor = new FfmpegExecutor();
+  const probe = new FfprobeMediaProbe();
+  try {
+    await executor.run([
+      '-hide_banner',
+      '-nostdin',
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=black:size=160x90:rate=30,drawbox=x=72:y=30:w=15:h=30:color=white:t=fill,setsar=2/1',
+      '-t',
+      '1',
+      '-c:v',
+      'libx264',
+      '-pix_fmt',
+      'yuv420p',
+      '-metadata:s:v:0',
+      'rotate=90',
+      source,
+    ]);
+    await new FfmpegClipRenderer(executor, probe).render({
+      inputPath: source,
+      outputPath: output,
+      startMs: 0,
+      endMs: 1000,
+      profile: 'vertical-360-preview',
+    });
+    const bytes = await runBoundedProcess(
+      'ffmpeg',
+      [
+        '-v',
+        'error',
+        '-i',
+        output,
+        '-map',
+        '0:v:0',
+        '-frames:v',
+        '1',
+        '-pix_fmt',
+        'gray',
+        '-f',
+        'rawvideo',
+        'pipe:1',
+      ],
+      { maxStdoutBytes: 360 * 640, maxStderrBytes: 64 * 1024 },
+    );
+    assert.equal(bytes.code, 0, bytes.stderr);
+    const pixels = bytes.stdout;
+    const points: Array<[number, number]> = [];
+    for (let y = 0; y < 640; y++)
+      for (let x = 0; x < 360; x++)
+        if (pixels[y * 360 + x] > 180) points.push([x, y]);
+    assert.ok(points.length > 100);
+    const width =
+      Math.max(...points.map(([x]) => x)) -
+      Math.min(...points.map(([x]) => x)) +
+      1;
+    const height =
+      Math.max(...points.map(([, y]) => y)) -
+      Math.min(...points.map(([, y]) => y)) +
+      1;
+    assert.ok(Math.abs(width - height) <= 8, `marker=${width}x${height}`);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

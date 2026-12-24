@@ -5,6 +5,7 @@ import {
   buildVideoFilter,
   RENDER_PROFILES,
   RenderValidationError,
+  validateRenderRequest,
 } from './clip-renderer.js';
 
 const probe = {
@@ -40,7 +41,7 @@ test('builds exact half-open video and audio trims', () => {
     RENDER_PROFILES['vertical-360-preview'],
     1234,
     4567,
-    probe,
+    probe.streams[0],
   );
   assert.match(video, /trim=start=1\.234:end=4\.567/);
   assert.match(video, /setpts=PTS-STARTPTS/);
@@ -48,6 +49,7 @@ test('builds exact half-open video and audio trims', () => {
     buildAudioFilter(1234, 4567),
     'atrim=start=1.234:end=4.567,asetpts=PTS-STARTPTS',
   );
+  assert.match(buildAudioFilter(1234, 4567, false), /anullsrc=r=48000/);
 });
 
 test('applies rotation once and preserves a square-pixel letterboxed frame', () => {
@@ -61,7 +63,7 @@ test('applies rotation once and preserves a square-pixel letterboxed frame', () 
     RENDER_PROFILES['vertical-360-preview'],
     0,
     1000,
-    rotated,
+    rotated.streams[0],
   );
   assert.match(filter, /transpose=clockwise/);
   assert.equal((filter.match(/transpose=/g) ?? []).length, 1);
@@ -71,13 +73,14 @@ test('applies rotation once and preserves a square-pixel letterboxed frame', () 
 });
 
 test('rejects invalid render boundaries', async () => {
-  const { ClipRenderer } = await import('./clip-renderer.js');
-  await assert.rejects(
+  await assert.throws(
     () =>
-      new ClipRenderer(
-        { run: async () => undefined },
-        { probe: async () => probe },
-      ).render({ inputPath: 'x', outputPath: 'y', startMs: -1, endMs: 2 }),
+      validateRenderRequest({
+        inputPath: 'x',
+        outputPath: 'y',
+        startMs: -1,
+        endMs: 2,
+      }),
     (error: unknown) =>
       error instanceof RenderValidationError && error.field === 'startMs',
   );
