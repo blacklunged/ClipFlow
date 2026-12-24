@@ -18,6 +18,7 @@ export interface FfmpegExecutionOptions {
   maxStderrBytes?: number;
   killGraceMs?: number;
   onProgress?: (progress: FfmpegProgress) => void;
+  onStderr?: (chunk: Buffer) => void;
 }
 
 export class FfmpegExecutionError extends Error {
@@ -73,6 +74,7 @@ export class FfmpegExecutor {
         ...options,
         maxStdoutBytes: 256 * 1024,
         onStdout,
+        onStderr: options.onStderr,
       });
       if (result.code !== 0)
         throw new FfmpegExecutionError(
