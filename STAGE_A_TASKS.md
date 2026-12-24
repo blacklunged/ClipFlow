@@ -116,6 +116,8 @@ K публикует общую схему внутри проекта. Кажд
 | 02.07 | принята | 71103ef6e68b61a4fc39165c721f6e3fbd65af0c; фрагмент, полный ролик, аудио и S3 приняты без ASR и доступны после рестарта API |
 | 02.09 | принята | 5cb32a3a43cba2b08496b36053dc4a09e5354ba9; Funny_vid1.mp4 7 418 178 B, 47,48 с, ru; `moonshotai/kimi-k3.1-pro`, `clipyyy 0.1.0`/rev `fb45e2b`, 1080×1920, 13,30 с, 7 123 549 B; 52,06 с, max RSS 1 388 768 КБ; provider/cost `unknown`; 1 попытка отбора без предупреждений; декодирование, ASS-кириллица и кадры проверены |
 | 02.10 | принята | 5cb32a3a43cba2b08496b36053dc4a09e5354ba9; API: one-chunk 7 418 178 B через `stageObject`/`LocalAcceptedObjects`, реальный `clipyyy` 46,7 с, Artifact `role=clip`, `origin=clipyyy`, границы 26 150–39 450 мс, engine `0.1.0`/rev `fb45e2b`, provider/cost `unknown`; повтор с ключом идемпотентности 14 мс и `reused=true`, запрещённая модель 400, чужой источник 404; рестарт API, скачивание и SHA-256 совпали |
+| 03.01 | назначена | Poincare, `/tmp/ClipFlow-wt-a03-t`, 9a42096 |
+| 03.02 | назначена | Archimedes, `/tmp/ClipFlow-wt-a03-mv`, 9a42096 |
 
 ## A01 Основа и ручной обмен
 
