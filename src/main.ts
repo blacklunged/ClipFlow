@@ -20,19 +20,31 @@ import {
   Req,
   Res,
   ServiceUnavailableException,
+  UnprocessableEntityException,
 } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import postgres from 'postgres';
 import { apiPort, positiveInteger } from './config.js';
-import { FfmpegDecoder } from './infrastructure/media/ffmpeg-decoder.js';
-import { FfprobeMediaProbe } from './infrastructure/media/ffprobe-media-probe.js';
 import { ClipyyyAdapter } from './infrastructure/media/clipyyy-adapter.js';
+import { FfmpegClipRenderer } from './infrastructure/media/ffmpeg-clip-renderer.js';
+import { FfmpegDecoder } from './infrastructure/media/ffmpeg-decoder.js';
+import {
+  FfmpegExecutionError,
+  FfmpegExecutor,
+} from './infrastructure/media/ffmpeg-executor.js';
+import { FfmpegSilenceDetector } from './infrastructure/media/ffmpeg-silence-detector.js';
+import { FfprobeMediaProbe } from './infrastructure/media/ffprobe-media-probe.js';
 import { S3ObjectClient } from './infrastructure/storage/s3-object-client.js';
 import { SqlArtifactRegistry } from './infrastructure/storage/sql-artifact-registry.js';
 import { SqlUploadSessionRepository } from './infrastructure/storage/sql-upload-session-repository.js';
 import { SqlWorkArtifactRepository } from './infrastructure/storage/sql-work-artifact-repository.js';
 import { OperatorSession } from './modules/access/session.js';
 import { verifyManualResult } from './modules/access/verify-result.js';
+import { Mp4QualityChecker } from './modules/clips/quality/mp4-quality.js';
+import {
+  WorkRenderError,
+  WorkRenderService,
+} from './modules/clips/render/work-render.js';
 import { WorkExchange } from './modules/pipeline/exchange.js';
 import {
   type ManualResult,
@@ -40,9 +52,9 @@ import {
   WorkRepository,
 } from './modules/pipeline/work.js';
 import {
+  type AcceptedObject,
   LocalAcceptedObjects,
   ObjectError,
-  type AcceptedObject,
 } from './modules/sources/accepted-object.js';
 import {
   ChunkedUploadService,
@@ -51,14 +63,14 @@ import {
 } from './modules/sources/chunked-upload.js';
 import {
   ClipEngineError,
+  type ClipEngineOptions,
   ClipProductionError,
   ClipProductionService,
-  type ClipEngineOptions,
 } from './modules/sources/clip-production.js';
 import {
+  type AcceptedMedia,
   MediaIntake,
   MediaIntakeError,
-  type AcceptedMedia,
 } from './modules/sources/media-intake.js';
 import {
   MediaValidationError,
@@ -66,9 +78,9 @@ import {
 } from './modules/sources/media-validator.js';
 import {
   S3ImportError,
+  type S3ImportResult,
   S3MediaImporter,
   S3SourceError,
-  type S3ImportResult,
 } from './modules/sources/s3-import.js';
 import { StageError } from './modules/sources/stage-object.js';
 import type {
@@ -77,6 +89,24 @@ import type {
 } from './modules/sources/work-artifacts.js';
 
 function mapDomainError(error: unknown): never {
+  if (error instanceof WorkRenderError) {
+    const payload = {
+      message: error.code,
+      code: error.code,
+      quality: error.quality,
+    };
+    if (error.code === 'NOT_FOUND') throw new NotFoundException(payload);
+    if (error.code === 'IDEMPOTENCY_CONFLICT')
+      throw new ConflictException(payload);
+    if (error.code === 'RENDER_BUSY')
+      throw new ServiceUnavailableException(payload);
+    if (error.code === 'QUALITY_CHECK_FAILED')
+      throw new UnprocessableEntityException(payload);
+    if (error.code === 'RENDER_FAILED') throw new BadGatewayException(payload);
+    throw new BadRequestException(payload);
+  }
+  if (error instanceof FfmpegExecutionError)
+    throw new BadGatewayException('FFmpeg failed');
   if (error instanceof UploadError) {
     const payload = {
       message: error.message,
@@ -236,6 +266,7 @@ class WorksController {
     @Inject('LINKS') private readonly links: SqlWorkArtifactRepository,
     @Inject('UPLOADS') private readonly uploads: ChunkedUploadService,
     @Inject('CLIPS') private readonly clips: ClipProductionService,
+    @Inject('RENDERS') private readonly renders: WorkRenderService,
     @Optional()
     @Inject('S3_IMPORTER')
     private readonly s3: S3MediaImporter | null,
@@ -531,6 +562,33 @@ class WorksController {
     }
   }
 
+  @Post(':id/renders')
+  async createRender(
+    @Req() request: IncomingMessage,
+    @Res({ passthrough: true }) response: ServerResponse,
+    @Param('id') id: string,
+    @Body() body: unknown,
+  ) {
+    const { actorId } = this.session.require(request, true);
+    const abort = new AbortController();
+    const onClose = () => {
+      if (!response.writableEnded) abort.abort();
+    };
+    response.once('close', onClose);
+    try {
+      const result = await this.renders.render(id, actorId, body, abort.signal);
+      return {
+        ...mediaView(result),
+        profile: result.profile,
+        quality: result.quality,
+      };
+    } catch (error) {
+      mapDomainError(error);
+    } finally {
+      response.off('close', onClose);
+    }
+  }
+
   @Post(':id/clips')
   async createClip(
     @Req() request: IncomingMessage,
@@ -741,14 +799,27 @@ async function bootstrap(): Promise<void> {
   const artifacts = new SqlArtifactRegistry(db, 'video', 'video/mp4');
   const objects = new LocalAcceptedObjects(artifactDir, artifacts);
   const links = new SqlWorkArtifactRepository(db);
-  const validator = new RoleMediaValidator(
-    new FfprobeMediaProbe(
-      env.CLIPFLOW_FFPROBE_BIN ?? 'ffprobe',
-      ffprobeTimeoutMs,
-    ),
-    new FfmpegDecoder(env.CLIPFLOW_FFMPEG_BIN ?? 'ffmpeg', ffmpegTimeoutMs),
+  const probe = new FfprobeMediaProbe(
+    env.CLIPFLOW_FFPROBE_BIN ?? 'ffprobe',
+    ffprobeTimeoutMs,
   );
+  const ffmpegBin = env.CLIPFLOW_FFMPEG_BIN ?? 'ffmpeg';
+  const decoder = new FfmpegDecoder(ffmpegBin, ffmpegTimeoutMs);
+  const validator = new RoleMediaValidator(probe, decoder);
   const intake = new MediaIntake(validator, objects, links);
+  const executor = new FfmpegExecutor(ffmpegBin);
+  const renders = new WorkRenderService(
+    new FfmpegClipRenderer(executor, probe),
+    new Mp4QualityChecker(
+      probe,
+      decoder,
+      new FfmpegSilenceDetector(executor, { timeoutMs: ffmpegTimeoutMs }),
+    ),
+    works,
+    links,
+    intake,
+    stagingDir,
+  );
   const uploads = new ChunkedUploadService(
     new SqlUploadSessionRepository(db),
     works,
@@ -814,6 +885,7 @@ async function bootstrap(): Promise<void> {
       { provide: 'LINKS', useValue: links },
       { provide: 'UPLOADS', useValue: uploads },
       { provide: 'CLIPS', useValue: clips },
+      { provide: 'RENDERS', useValue: renders },
       ...(s3Importer ? [{ provide: 'S3_IMPORTER', useValue: s3Importer }] : []),
     ],
   })

@@ -71,6 +71,17 @@ function declaredRefs(result: ManualResult): ArtifactRef[] {
           : undefined;
   if (requiredId !== undefined && !refs.some((ref) => ref.id === requiredId))
     throw new ExchangeError('INVALID_MANIFEST');
+  if (result.kind === 'editSpec') {
+    const files = result.payload.inputFiles;
+    if (
+      !Array.isArray(files) ||
+      files.some(
+        (file) =>
+          !refs.some((ref) => ref.id === (file as Record<string, unknown>).id),
+      )
+    )
+      throw new ExchangeError('INVALID_MANIFEST');
+  }
   if (result.kind === 'artifact') {
     const payload = result.payload;
     if (

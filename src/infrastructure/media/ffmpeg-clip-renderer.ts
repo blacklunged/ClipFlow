@@ -1,0 +1,93 @@
+import { access, mkdir, mkdtemp, rename, rm } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import {
+  buildAudioFilter,
+  buildVideoFilter,
+  RENDER_PROFILES,
+  type RenderRequest,
+  validateRenderRequest,
+} from '../../modules/clips/render/clip-renderer.js';
+import type { MediaProbe } from '../../modules/sources/media-probe.js';
+import {
+  type FfmpegExecutionOptions,
+  FfmpegExecutor,
+} from './ffmpeg-executor.js';
+import { FfprobeMediaProbe } from './ffprobe-media-probe.js';
+
+export interface FfmpegRunner {
+  run(
+    args: readonly string[],
+    options?: FfmpegExecutionOptions,
+  ): Promise<unknown>;
+}
+
+export class FfmpegClipRenderer {
+  constructor(
+    private readonly executor: FfmpegRunner = new FfmpegExecutor(),
+    private readonly probe: MediaProbe = new FfprobeMediaProbe(),
+  ) {}
+
+  async render(request: RenderRequest): Promise<void> {
+    validateRenderRequest(request);
+    await access(request.inputPath);
+    const profile = RENDER_PROFILES[request.profile ?? 'vertical-360-preview'];
+    const inputProbe = await this.probe.probe(
+      request.inputPath,
+      request.signal,
+    );
+    const video = inputProbe.streams.find((stream) => stream.kind === 'video');
+    if (!video) throw new Error('VIDEO_STREAM_MISSING');
+    await mkdir(dirname(request.outputPath), { recursive: true });
+    const outputDirectory = await mkdtemp(
+      join(dirname(request.outputPath), '.clipflow-render-'),
+    );
+    const temporaryOutput = join(outputDirectory, 'result.mp4');
+    const hasAudio = inputProbe.streams.some(
+      (stream) => stream.kind === 'audio',
+    );
+    const timeoutMs =
+      request.timeoutMs ??
+      (profile.name === 'vertical-1080-v1' ? 600000 : 120000);
+    try {
+      await this.executor.run(
+        [
+          '-hide_banner',
+          '-nostdin',
+          '-y',
+          '-noautorotate',
+          '-i',
+          request.inputPath,
+          '-filter_complex',
+          `[0:v:0]${buildVideoFilter(profile, request.startMs, request.endMs, video)}[v];${hasAudio ? `[0:a:0]${buildAudioFilter(request.startMs, request.endMs)}[a]` : `${buildAudioFilter(request.startMs, request.endMs, false)}[a]`}`,
+          '-map',
+          '[v]',
+          '-map',
+          '[a]',
+          '-c:v',
+          'libx264',
+          '-preset',
+          'medium',
+          '-b:v',
+          profile.videoBitrate,
+          '-pix_fmt',
+          'yuv420p',
+          '-r',
+          '30',
+          '-c:a',
+          'aac',
+          '-ar',
+          '48000',
+          '-ac',
+          '2',
+          '-movflags',
+          '+faststart',
+          temporaryOutput,
+        ],
+        { signal: request.signal, timeoutMs, onProgress: undefined },
+      );
+      await rename(temporaryOutput, request.outputPath);
+    } finally {
+      await rm(outputDirectory, { recursive: true, force: true });
+    }
+  }
+}

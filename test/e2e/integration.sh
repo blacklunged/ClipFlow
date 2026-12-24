@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+node --test dist/integration/render.integration.test.js
+
 project="clipflow-test-${GITHUB_RUN_ID:-local}-$$"
 fixture_dir="$(mktemp -d)"
 api_pid=""
@@ -26,6 +28,7 @@ docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d cl
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0002_manual_results.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0003_work_artifacts.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0004_upload_sessions.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0005_render_origin.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0001.sql
 db_host="$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${project}-postgres-1")"
 minio_host="$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${project}-minio-1")"
@@ -164,6 +167,11 @@ start_api() {
 }
 
 start_api
+TEST_API_URL="http://127.0.0.1:${api_port}" \
+  TEST_DATABASE_URL="$database_url" \
+  TEST_OPERATOR_TOKEN=local-integration-token \
+  TEST_RENDER_STAGING_DIR="$fixture_dir/staging" \
+  node --test dist/integration/api-render.integration.test.js
 TEST_API_URL="http://127.0.0.1:${api_port}" \
   TEST_DATABASE_URL="$database_url" \
   TEST_OPERATOR_TOKEN=local-integration-token \

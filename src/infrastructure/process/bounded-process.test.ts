@@ -52,4 +52,33 @@ describe('runBoundedProcess', () => {
         error instanceof BoundedProcessError && error.code === 'SPAWN_FAILED',
     );
   });
+
+  it('kills descendants with the process tree', async () => {
+    let childPid = 0;
+    await assert.rejects(
+      () =>
+        runBoundedProcess(
+          process.execPath,
+          [
+            '-e',
+            "const {spawn}=require('node:child_process'); const child=spawn(process.execPath,['-e','setTimeout(()=>{},5000)'],{stdio:'ignore'}); console.log(child.pid); setTimeout(()=>{},5000)",
+          ],
+          {
+            timeoutMs: 50,
+            killGraceMs: 50,
+            onStdout: (chunk) => {
+              childPid = Number(chunk.toString().trim());
+            },
+          },
+        ),
+      (error: unknown) =>
+        error instanceof BoundedProcessError && error.code === 'TIMEOUT',
+    );
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.notEqual(childPid, 0);
+    assert.throws(
+      () => process.kill(childPid, 0),
+      (error: unknown) => (error as NodeJS.ErrnoException).code === 'ESRCH',
+    );
+  });
 });

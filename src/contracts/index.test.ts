@@ -37,6 +37,17 @@ const examples = {
     sourceArtifactId: 'artifact-1',
     outputDurationMs: 45000,
     profileRef: 'vertical-1080-v1',
+    inputFiles: [{ id: 'artifact-1', sha256, sizeBytes: 1 }],
+    timeMap: [
+      {
+        inputFileId: 'artifact-1',
+        sourceStartMs: 0,
+        sourceEndMs: 45000,
+        outputStartMs: 0,
+        outputEndMs: 45000,
+      },
+    ],
+    effects: [],
   },
   pipelineStep: {
     schemaVersion: 1,
@@ -66,7 +77,13 @@ describe('contract examples', () => {
     parseArtifact({ ...examples.artifact, sizeBytes: 0 });
     parseHighlight(load('scene-boundary'));
     parseTranscript({ ...examples.transcript, segments: [] });
-    parseEditSpec({ ...examples.editSpec, outputDurationMs: 1 });
+    parseEditSpec({
+      ...examples.editSpec,
+      outputDurationMs: 1,
+      timeMap: [
+        { ...examples.editSpec.timeMap[0], sourceEndMs: 1, outputEndMs: 1 },
+      ],
+    });
     parsePipelineStep({ ...examples.pipelineStep, inputRefs: [] });
   });
 

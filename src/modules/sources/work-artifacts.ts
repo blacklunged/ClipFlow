@@ -1,7 +1,7 @@
 import type { AcceptedObject } from './accepted-object.js';
 
 export type MediaRole = 'video' | 'audio' | 'image' | 'clip';
-export type MediaOrigin = 'upload' | 's3' | 'clipyyy';
+export type MediaOrigin = 'upload' | 's3' | 'clipyyy' | 'render';
 
 export interface WorkArtifact {
   id: string;
