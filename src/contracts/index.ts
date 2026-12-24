@@ -11,6 +11,11 @@ export class ContractError extends Error {
   }
 }
 
+import {
+  EditSpecValidationError,
+  validateEditSpecSnapshot,
+} from '../modules/clips/composition/edit-spec.js';
+
 type RecordValue = Record<string, unknown>;
 
 function object(value: unknown, field: string): RecordValue {
@@ -223,19 +228,32 @@ export function parseTranscript(value: unknown): RecordValue {
 }
 
 export function parseEditSpec(value: unknown): RecordValue {
+  // Imported and manually entered specs use the same immutable snapshot validator.
+  // The import is local to keep the contract module independent of repositories.
+  let snapshot: Record<string, unknown>;
+  try {
+    snapshot = validateEditSpecSnapshot(value);
+  } catch (error) {
+    if (error instanceof EditSpecValidationError)
+      throw new ContractError('INVALID_CONTRACT', error.field);
+    throw error;
+  }
   const record = base(value, 'editSpec', [
     'id',
     'highlightRef',
     'sourceArtifactId',
     'outputDurationMs',
     'profileRef',
+    'inputFiles',
+    'timeMap',
+    'effects',
   ]);
   string(record.id, 'editSpec.id');
   ref(record.highlightRef, 'editSpec.highlightRef');
   string(record.sourceArtifactId, 'editSpec.sourceArtifactId');
   integer(record.outputDurationMs, 'editSpec.outputDurationMs', 1);
   string(record.profileRef, 'editSpec.profileRef');
-  return record;
+  return snapshot as RecordValue;
 }
 
 export function parsePipelineStep(value: unknown): RecordValue {
