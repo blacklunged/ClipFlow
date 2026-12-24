@@ -14,6 +14,7 @@ export interface StageOptions {
   readonly signal?: AbortSignal;
   readonly expectedSizeBytes?: number;
   readonly expectedSha256?: string;
+  readonly maxSizeBytes?: number;
 }
 
 export class StageError extends Error {
@@ -45,6 +46,12 @@ export async function stageObject(
   ) {
     throw new RangeError('expectedSha256 must be lowercase SHA-256 hex');
   }
+  if (
+    options.maxSizeBytes !== undefined &&
+    (!Number.isSafeInteger(options.maxSizeBytes) || options.maxSizeBytes < 0)
+  ) {
+    throw new RangeError('maxSizeBytes must be a nonnegative safe integer');
+  }
 
   await mkdir(tempDirectory, { recursive: true, mode: 0o700 });
   const id = randomUUID();
@@ -60,6 +67,11 @@ export async function stageObject(
       sizeBytes += chunk.byteLength;
       if (!Number.isSafeInteger(sizeBytes))
         throw new RangeError('object is too large');
+      if (
+        options.maxSizeBytes !== undefined &&
+        sizeBytes > options.maxSizeBytes
+      )
+        throw new StageError('SIZE_MISMATCH');
       hash.update(chunk);
       await file.writeFile(chunk);
     }

@@ -74,6 +74,17 @@ describe('stageObject', () => {
       await assert.rejects(
         stageObject(
           (async function* () {
+            yield Buffer.from('too long');
+          })(),
+          directory,
+          { maxSizeBytes: 3 },
+        ),
+        (error: unknown) =>
+          error instanceof StageError && error.code === 'SIZE_MISMATCH',
+      );
+      await assert.rejects(
+        stageObject(
+          (async function* () {
             yield Buffer.from('x');
           })(),
           directory,
