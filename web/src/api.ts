@@ -1,3 +1,7 @@
+import type { RenderProfileName } from '../../src/modules/clips/render/clip-renderer.js';
+
+export type { RenderProfileName };
+
 export interface SessionView {
   actorId: string;
   csrfToken: string;
@@ -26,7 +30,7 @@ export interface WorkArtifactLink {
   workId: string;
   artifactId: string;
   role: MediaRole;
-  origin: 'upload' | 's3' | 'clipyyy';
+  origin: 'upload' | 's3' | 'clipyyy' | 'render';
   originRef: string | null;
   filename: string;
   actorId: string;
@@ -115,6 +119,37 @@ export interface ClipResultView extends AcceptedMediaView {
   cost: { status: 'reported'; usd: number } | { status: 'unknown' };
 }
 
+export interface RenderInput {
+  sourceArtifactId: string;
+  startMs: number;
+  endMs: number;
+  profile?: RenderProfileName;
+  idempotencyKey?: string;
+}
+
+export interface Mp4QualityReport {
+  passed: boolean;
+  observed: {
+    durationMs: number | null;
+    videoCodec: string | null;
+  };
+  findings: { code: string; severity: 'warning' | 'error'; message: string }[];
+}
+
+export interface RenderResultView extends AcceptedMediaView {
+  profile: RenderProfileName;
+  quality: Mp4QualityReport;
+}
+
+export class RenderQualityError extends Error {
+  readonly quality: Mp4QualityReport;
+
+  constructor(quality: Mp4QualityReport) {
+    super('Экспорт не прошёл техническую проверку.');
+    this.quality = quality;
+  }
+}
+
 export interface UploadFileLike {
   name: string;
   size: number;
@@ -200,7 +235,7 @@ export function manualStep(
 
 export class ClipFlowApi {
   private readonly request: typeof fetch;
-  constructor(request: typeof fetch = fetch) {
+  constructor(request: typeof fetch = globalThis.fetch.bind(globalThis)) {
     this.request = request;
   }
   private async send(path: string, init: RequestInit): Promise<Response> {
@@ -210,24 +245,20 @@ export class ClipFlowApi {
     });
     if (!response.ok) {
       let detail = '';
-      try {
-        const error: unknown = await response.json();
-        if (
-          error &&
-          typeof error === 'object' &&
-          'message' in error &&
-          typeof error.message === 'string'
-        )
+      const error: unknown = await response.json().catch(() => undefined);
+      if (
+        error &&
+        typeof error === 'object' &&
+        'code' in error &&
+        error.code === 'QUALITY_CHECK_FAILED' &&
+        'quality' in error
+      )
+        throw new RenderQualityError(error.quality as Mp4QualityReport);
+      if (error && typeof error === 'object') {
+        if ('message' in error && typeof error.message === 'string')
           detail = error.message;
-        else if (
-          error &&
-          typeof error === 'object' &&
-          'code' in error &&
-          typeof error.code === 'string'
-        )
+        else if ('code' in error && typeof error.code === 'string')
           detail = error.code;
-      } catch {
-        /* Empty response. */
       }
       throw new Error(detail || `API вернул HTTP ${response.status}`);
     }
@@ -238,9 +269,11 @@ export class ClipFlowApi {
     method: 'GET' | 'POST',
     body?: unknown,
     csrfToken?: string,
+    signal?: AbortSignal,
   ): Promise<T> {
     const response = await this.send(path, {
       method,
+      signal,
       headers: {
         ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
         ...(csrfToken ? { 'X-CSRF-Token': csrfToken } : {}),
@@ -399,6 +432,20 @@ export class ClipFlowApi {
       'POST',
       input,
       csrfToken,
+    );
+  }
+  renderClip(
+    workId: string,
+    input: RenderInput,
+    csrfToken: string,
+    signal?: AbortSignal,
+  ): Promise<RenderResultView> {
+    return this.json(
+      `/works/${encodeURIComponent(workId)}/renders`,
+      'POST',
+      input,
+      csrfToken,
+      signal,
     );
   }
   artifactContentUrl(artifactId: string, download = false): string {

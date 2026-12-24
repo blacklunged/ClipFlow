@@ -1,15 +1,19 @@
-import { useState } from 'react';
+import { type FormEvent, useEffect, useRef, useState } from 'react';
 import {
   ClipFlowApi,
-  formatBytes,
-  manualStep,
-  uploadPercent,
   type ClipResultView,
+  formatBytes,
+  type Mp4QualityReport,
+  manualStep,
+  type RenderProfileName,
+  RenderQualityError,
+  type RenderResultView,
   type S3ImportView,
   type SessionView,
   type UploadCompleteView,
   type UploadRole,
   type UploadSessionView,
+  uploadPercent,
   type WorkArtifactView,
   type WorkView,
 } from './api.js';
@@ -50,6 +54,197 @@ function clipMetadataText(metadata: Record<string, unknown>): string {
       `границы ${Math.round((bounds.startMs ?? 0) / 1000)}–${Math.round((bounds.endMs ?? 0) / 1000)} с`,
     );
   return parts.join(' · ');
+}
+
+function RenderQuality({ quality }: { quality: Mp4QualityReport }) {
+  return (
+    <>
+      <p>
+        {quality.passed
+          ? 'Техническая проверка пройдена'
+          : 'Техническая проверка не пройдена'}
+        {quality.observed.durationMs !== null &&
+          ` · ${quality.observed.durationMs / 1000} с`}
+        {quality.observed.videoCodec === 'h264' && ' · H.264'}
+      </p>
+      {quality.findings.length > 0 && (
+        <ul>
+          {quality.findings.map((finding) => (
+            <li key={finding.code} className={finding.severity}>
+              {finding.code === 'AUDIO_SILENT'
+                ? 'Звуковая дорожка содержит тишину.'
+                : finding.code === 'AUDIO_STREAM_MISSING'
+                  ? 'Звуковая дорожка отсутствует.'
+                  : `${finding.code} · ${finding.message}`}
+            </li>
+          ))}
+        </ul>
+      )}
+    </>
+  );
+}
+
+function RenderForm({
+  workId,
+  csrfToken,
+  videos,
+  onAccepted,
+}: {
+  workId: string;
+  csrfToken: string;
+  videos: WorkArtifactView[];
+  onAccepted: (result: WorkArtifactView) => void;
+}) {
+  const [source, setSource] = useState('');
+  const [start, setStart] = useState('10');
+  const [end, setEnd] = useState('40');
+  const [profile, setProfile] = useState<RenderProfileName>('vertical-1080-v1');
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState('');
+  const [failedQuality, setFailedQuality] = useState<Mp4QualityReport | null>(
+    null,
+  );
+  const [result, setResult] = useState<RenderResultView | null>(null);
+  const request = useRef<AbortController | null>(null);
+  const lastAttempt = useRef<{ parameters: string; key: string } | null>(null);
+  const sourceArtifactId = videos.some(({ artifact }) => artifact.id === source)
+    ? source
+    : (videos[0]?.artifact.id ?? '');
+
+  useEffect(() => () => request.current?.abort(), []);
+
+  async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
+    event.preventDefault();
+    if (request.current || !sourceArtifactId) return;
+    setError('');
+    setFailedQuality(null);
+    setResult(null);
+    const startMs = Math.round(Number(start) * 1000);
+    const endMs = Math.round(Number(end) * 1000);
+    if (
+      !Number.isSafeInteger(startMs) ||
+      !Number.isSafeInteger(endMs) ||
+      startMs < 0 ||
+      endMs <= startMs
+    ) {
+      setError('Укажите границы фрагмента. Конец должен быть позже начала.');
+      return;
+    }
+    const input = { sourceArtifactId, startMs, endMs, profile };
+    const parameters = JSON.stringify(input);
+    if (lastAttempt.current?.parameters !== parameters)
+      lastAttempt.current = { parameters, key: crypto.randomUUID() };
+    const abort = new AbortController();
+    request.current = abort;
+    setPending(true);
+    try {
+      const rendered = await api.renderClip(
+        workId,
+        { ...input, idempotencyKey: lastAttempt.current.key },
+        csrfToken,
+        abort.signal,
+      );
+      if (abort.signal.aborted) return;
+      setResult(rendered);
+      onAccepted(rendered);
+    } catch (failure) {
+      if (abort.signal.aborted) return;
+      if (failure instanceof RenderQualityError)
+        setFailedQuality(failure.quality);
+      else setError(errorText(failure));
+    } finally {
+      request.current = null;
+      if (!abort.signal.aborted) setPending(false);
+    }
+  }
+
+  return (
+    <>
+      <h3>Экспорт MP4 по границам</h3>
+      <form onSubmit={(event) => void submit(event)}>
+        <label htmlFor="render-source">Видео для экспорта</label>
+        <select
+          id="render-source"
+          value={sourceArtifactId}
+          disabled={pending || videos.length === 0}
+          onChange={(event) => setSource(event.target.value)}
+        >
+          {videos.length === 0 && (
+            <option value="">Загрузите исходное видео</option>
+          )}
+          {videos.map(({ artifact, link }) => (
+            <option value={artifact.id} key={link.id}>
+              {link.filename}
+            </option>
+          ))}
+        </select>
+        <div className="split">
+          <div>
+            <label htmlFor="render-start">Начало, с</label>
+            <input
+              id="render-start"
+              type="number"
+              min="0"
+              step="0.001"
+              required
+              value={start}
+              disabled={pending}
+              onChange={(event) => setStart(event.target.value)}
+            />
+          </div>
+          <div>
+            <label htmlFor="render-end">Конец, с</label>
+            <input
+              id="render-end"
+              type="number"
+              min="0.001"
+              step="0.001"
+              required
+              value={end}
+              disabled={pending}
+              onChange={(event) => setEnd(event.target.value)}
+            />
+          </div>
+        </div>
+        <label htmlFor="render-profile">Профиль экспорта</label>
+        <select
+          id="render-profile"
+          value={profile}
+          disabled={pending}
+          onChange={(event) =>
+            setProfile(event.target.value as RenderProfileName)
+          }
+        >
+          <option value="vertical-1080-v1">Вертикальный 1080 × 1920</option>
+          <option value="vertical-360-preview">Вертикальный 360 × 640</option>
+        </select>
+        <button type="submit" disabled={pending || !sourceArtifactId}>
+          {pending ? 'Экспортируем MP4…' : 'Экспортировать MP4'}
+        </button>
+      </form>
+      {error && (
+        <p role="alert" className="error">
+          {error}
+        </p>
+      )}
+      {failedQuality && (
+        <div role="alert">
+          <RenderQuality quality={failedQuality} />
+        </div>
+      )}
+      {result && (
+        <div aria-live="polite">
+          <RenderQuality quality={result.quality} />
+          <a
+            className="button-link"
+            href={api.artifactContentUrl(result.artifact.id, true)}
+          >
+            Скачать MP4
+          </a>
+        </div>
+      )}
+    </>
+  );
 }
 
 export function App() {
@@ -672,6 +867,27 @@ export function App() {
               );
             })}
           </div>
+        )}
+        {work && session && (
+          <>
+            <hr />
+            <RenderForm
+              key={work.id}
+              workId={work.id}
+              csrfToken={session.csrfToken}
+              videos={videoArtifacts}
+              onAccepted={(result) =>
+                setArtifacts((current) =>
+                  current.some(({ link }) => link.id === result.link.id)
+                    ? current
+                    : [
+                        ...current,
+                        { artifact: result.artifact, link: result.link },
+                      ],
+                )
+              }
+            />
+          </>
         )}
         <hr />
         <h3>Запуск clipyyy</h3>

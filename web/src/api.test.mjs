@@ -328,3 +328,71 @@ test('upload helpers format sizes and progress', () => {
     40,
   );
 });
+
+test('manual render posts millisecond bounds and exposes an explicit download URL', async () => {
+  const quality = {
+    passed: true,
+    observed: { durationMs: 30_000, videoCodec: 'h264' },
+    findings: [
+      { code: 'AUDIO_SILENT', severity: 'warning', message: 'audio is silent' },
+    ],
+  };
+  const render = {
+    artifact: { id: 'export/1' },
+    profile: 'vertical-1080-v1',
+    quality,
+    reused: false,
+  };
+  const input = {
+    sourceArtifactId: 'video-1',
+    startMs: 10_000,
+    endMs: 40_000,
+    profile: 'vertical-1080-v1',
+    idempotencyKey: 'manual-1',
+  };
+  const api = new ClipFlowApi(async (path, init) => {
+    assert.equal(path, '/api/v1/works/work%2F1/renders');
+    assert.equal(init.method, 'POST');
+    assert.equal(init.credentials, 'include');
+    assert.equal(init.headers['X-CSRF-Token'], 'csrf');
+    assert.deepEqual(JSON.parse(init.body), input);
+    return Response.json(render, { status: 201 });
+  });
+  const result = await api.renderClip('work/1', input, 'csrf');
+  assert.deepEqual(result, render);
+  assert.equal(
+    api.artifactContentUrl(result.artifact.id, true),
+    '/api/v1/artifacts/export%2F1/content?download=1',
+  );
+});
+
+test('manual render surfaces a failed technical check', async () => {
+  const quality = {
+    passed: false,
+    findings: [{ code: 'VIDEO_DURATION_MISMATCH', severity: 'error' }],
+  };
+  const api = new ClipFlowApi(async () =>
+    Response.json({ code: 'QUALITY_CHECK_FAILED', quality }, { status: 422 }),
+  );
+  await assert.rejects(
+    api.renderClip(
+      'work-1',
+      { sourceArtifactId: 'video-1', startMs: 0, endMs: 1000 },
+      'csrf',
+    ),
+    { message: 'Экспорт не прошёл техническую проверку.', quality },
+  );
+});
+
+test('default API client calls browser fetch with its global receiver', async ({
+  mock,
+}) => {
+  mock.method(globalThis, 'fetch', function () {
+    assert.equal(this, globalThis);
+    return Response.json({ actorId: 'operator-1', csrfToken: 'csrf' });
+  });
+  assert.equal(
+    (await new ClipFlowApi().session('token')).actorId,
+    'operator-1',
+  );
+});

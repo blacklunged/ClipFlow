@@ -122,7 +122,7 @@ export const workArtifacts = pgTable(
     ),
     check(
       'work_artifacts_origin_valid',
-      sql`${table.origin} IN ('upload', 's3', 'clipyyy')`,
+      sql`${table.origin} IN ('upload', 's3', 'clipyyy', 'render')`,
     ),
     check(
       'work_artifacts_filename_nonempty',
