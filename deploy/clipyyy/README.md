@@ -85,4 +85,21 @@ env -u OPENROUTER_API_KEY CLIPYYY_HOME=/tmp/clipyyy-home \
 | `/tmp/clipyyy-uv-cache` | 958M, кеш установки, не нужен при работе |
 | `CLIPYYY_HOME` | 76M, из них `models/whisper` 75M для `tiny` |
 
-Whisper `small` и платный прогон отбора в 02.09 требуют отдельного замера времени, памяти, диска и расхода OpenRouter.
+## Реальный прогон 2026-12-24 (02.09)
+
+Пользователь разрешил платные вызовы OpenRouter и указал файл `/home/ubuntu/Downloads/Telegram Desktop/Funny_vid1.mp4`: 7 418 178 B, 47,48 с, 720×1280 H.264 30 fps и HE-AAC stereo 44,1 kHz. Перед вызовом публичный каталог OpenRouter повторно подтвердил `structured_outputs` и ставки моделей, а локальное распознавание `tiny` и `small` без OpenRouter подтвердило русскую речь (`small` вернул 12 фраз).
+
+Запуск выполнялся с изолированным `CLIPYYY_HOME`, ключом только из окружения и явными `--model moonshotai/kimi-k3.1-pro`, `CLIPYYY_LLM_MODEL=moonshotai/kimi-k3.1-pro`, `CLIPYYY_LLM_PROVIDER=openrouter`, `CLIPYYY_WHISPER_MODEL=small`, `--language ru`, `--count 1 --min 5 --max 30 --aspect 9:16 --json`.
+
+Результат `run 7a1e90b73756`:
+
+- Выход: 1080×1920 H.264 30 fps + AAC stereo 44,1 kHz, 13,30 с, 7 123 549 B, границы 26,15–39,45 с.
+- Полное декодирование FFmpeg прошло, ASS-титры и кадры содержат кириллицу, завязка и концовка совпадают с речью, лицо удерживается в кадре.
+- Время: 52,06 с wall clock (transcribe 16 с, select 10 с, reframe 10 с, render 15 с), max RSS 1 388 768 КБ, 398% CPU, без swap.
+- Диск: `.venv` 973M, общий кеш моделей 539M (`tiny` и `small`), каталог попытки 18M, выходной каталог 6,9M.
+- Отбор: одна результативная попытка, предупреждений о повторной попытке в stderr нет; внутренние HTTP-повторы `clipyyy` наружу не выводятся и остаются `unknown`.
+- Провайдер и фактический расход: `unknown`. `clipyyy clip --json` не возвращает provider, usage и cost, а общий `usage` ключа OpenRouter включает вызовы агента, поэтому выделить стоимость одного запуска по нему нельзя. Каталожная ставка `moonshotai/kimi-k3.1-pro` — $0.30/$8.00 за 1M prompt/completion, но это не фактический расход.
+
+## Проверка через ClipFlow API (02.10)
+
+Тот же файл загружен в отдельный локальный API одним чанком 7 418 178 B через `stageObject` и `LocalAcceptedObjects`. Реальный `clipyyy` через адаптер завершился за 46,7 с и создал Artifact `role=clip`, `origin=clipyyy`, с границами 26 150–39 450 мс, engine `0.1.0`/rev `fb45e2b`, моделью `moonshotai/kimi-k3.1-pro` и `provider/cost = unknown`. Повтор с тем же ключом идемпотентности вернул `reused=true` за 14 мс, запрещённая модель получила 400, чужой источник — 404. После рестарта API Artifact, скачивание и SHA-256 `00bc21ac0dd96e718f17f6cd0852fb2de0bdafbbe94b80608e78114744c8ad43` совпали с прямым выходом `02.09`.
