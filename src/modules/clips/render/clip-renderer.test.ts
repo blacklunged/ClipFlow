@@ -1,0 +1,64 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import {
+  buildAudioFilter,
+  buildVideoFilter,
+  RENDER_PROFILES,
+  RenderValidationError,
+} from './clip-renderer.js';
+
+const probe = {
+  formatName: 'mov,mp4',
+  durationMs: 10000,
+  startTimeMs: 0,
+  sizeBytes: 1,
+  bitRate: null,
+  streams: [
+    {
+      kind: 'video' as const,
+      codec: 'h264',
+      startTimeMs: 0,
+      durationMs: 10000,
+      width: 1920,
+      height: 1080,
+      frameRate: 30,
+      averageFrameRate: 30,
+      variableFrameRate: false,
+      sampleAspectRatio: '1:1',
+      displayAspectRatio: '16:9',
+      rotationDegrees: 0,
+      channels: null,
+      sampleRate: null,
+      index: 0,
+      attachedPicture: false,
+    },
+  ],
+};
+
+test('builds exact half-open video and audio trims', () => {
+  const video = buildVideoFilter(
+    RENDER_PROFILES['vertical-360-preview'],
+    1234,
+    4567,
+    probe,
+  );
+  assert.match(video, /trim=start=1\.234:end=4\.567/);
+  assert.match(video, /setpts=PTS-STARTPTS/);
+  assert.equal(
+    buildAudioFilter(1234, 4567),
+    'atrim=start=1.234:end=4.567,asetpts=PTS-STARTPTS',
+  );
+});
+
+test('rejects invalid render boundaries', async () => {
+  const { ClipRenderer } = await import('./clip-renderer.js');
+  await assert.rejects(
+    () =>
+      new ClipRenderer(
+        { run: async () => undefined },
+        { probe: async () => probe },
+      ).render({ inputPath: 'x', outputPath: 'y', startMs: -1, endMs: 2 }),
+    (error: unknown) =>
+      error instanceof RenderValidationError && error.field === 'startMs',
+  );
+});
