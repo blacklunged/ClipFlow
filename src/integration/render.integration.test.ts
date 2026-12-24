@@ -147,13 +147,11 @@ test('keeps the exact non-keyframe start frame and audio boundary', async () => 
             'error',
             '-i',
             source,
-            '-ss',
-            String(frame / 30),
             '-map',
             '0:v:0',
             '-an',
             '-vf',
-            'format=gray',
+            `select=eq(n\\,${frame}),format=gray`,
             '-frames:v',
             '1',
             '-an',
@@ -191,7 +189,7 @@ test('keeps the exact non-keyframe start frame and audio boundary', async () => 
       { maxStdoutBytes: 1024 * 1024, maxStderrBytes: 64 * 1024 },
     );
     const distances = expectedFrames.map((frame) =>
-      Math.abs(frame.stdout[0] - actual.stdout[0]),
+      Math.abs(frame.stdout[80 + 45 * 160] - actual.stdout[180 + 320 * 360]),
     );
     assert.deepEqual(
       expectedFrames.map((frame) => frame.code),
@@ -245,7 +243,7 @@ test('renders rotated SAR media with an undistorted square marker', async () => 
       '-f',
       'lavfi',
       '-i',
-      'color=black:size=160x90:rate=30,drawbox=x=72:y=30:w=15:h=30:color=white:t=fill,setsar=2/1',
+      'color=black:size=160x90:rate=30,drawbox=x=0:y=0:w=160:h=90:color=white:t=4,drawbox=x=72:y=30:w=15:h=30:color=red:t=fill,setsar=2/1',
       '-t',
       '1',
       '-c:v',
@@ -275,19 +273,43 @@ test('renders rotated SAR media with an undistorted square marker', async () => 
         '-frames:v',
         '1',
         '-pix_fmt',
-        'gray',
+        'rgb24',
         '-f',
         'rawvideo',
         'pipe:1',
       ],
-      { maxStdoutBytes: 360 * 640, maxStderrBytes: 64 * 1024 },
+      { maxStdoutBytes: 360 * 640 * 3, maxStderrBytes: 64 * 1024 },
     );
     assert.equal(bytes.code, 0, bytes.stderr);
     const pixels = bytes.stdout;
+    const pixel = (x: number, y: number) => {
+      const offset = (y * 360 + x) * 3;
+      return [pixels[offset], pixels[offset + 1], pixels[offset + 2]];
+    };
+    const edgePixels = (x: number, y: number) =>
+      pixel(x, y).every((value) => value > 180);
+    assert.ok(edgePixels(0, 320) && edgePixels(359, 320));
+    const top = Math.min(
+      ...Array.from({ length: 360 }, (_, x) => {
+        for (let y = 0; y < 320; y++) if (edgePixels(x, y)) return y;
+        return 640;
+      }),
+    );
+    const bottom = Math.max(
+      ...Array.from({ length: 360 }, (_, x) => {
+        for (let y = 639; y >= 320; y--) if (edgePixels(x, y)) return y;
+        return -1;
+      }),
+    );
+    assert.ok(
+      top > 5 && bottom < 634,
+      `frame fields top=${top} bottom=${bottom}`,
+    );
     const points: Array<[number, number]> = [];
-    for (let y = 0; y < 640; y++)
-      for (let x = 0; x < 360; x++)
-        if (pixels[y * 360 + x] > 180) points.push([x, y]);
+    for (let y = 250; y < 390; y++)
+      for (let x = 80; x < 280; x++)
+        if (pixel(x, y)[0] > 120 && pixel(x, y)[1] < 80 && pixel(x, y)[2] < 80)
+          points.push([x, y]);
     assert.ok(points.length > 100);
     const width =
       Math.max(...points.map(([x]) => x)) -
@@ -298,6 +320,44 @@ test('renders rotated SAR media with an undistorted square marker', async () => 
       Math.min(...points.map(([, y]) => y)) +
       1;
     assert.ok(Math.abs(width - height) <= 8, `marker=${width}x${height}`);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('adds a silent AAC track when the source has no audio', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'clipflow-render-silent-'));
+  const source = join(directory, 'source.mp4');
+  const output = join(directory, 'output.mp4');
+  const executor = new FfmpegExecutor();
+  const probe = new FfprobeMediaProbe();
+  try {
+    await executor.run([
+      '-hide_banner',
+      '-nostdin',
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=black:size=160x90:rate=30',
+      '-t',
+      '1',
+      '-an',
+      '-c:v',
+      'libx264',
+      source,
+    ]);
+    await new FfmpegClipRenderer(executor, probe).render({
+      inputPath: source,
+      outputPath: output,
+      startMs: 0,
+      endMs: 1000,
+    });
+    const audio = (await probe.probe(output)).streams.find(
+      (stream) => stream.kind === 'audio',
+    );
+    assert.equal(audio?.codec, 'aac');
+    assert.equal(audio?.sampleRate, 48000);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

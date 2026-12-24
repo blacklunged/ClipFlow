@@ -35,6 +35,8 @@ export class FfmpegClipRenderer {
       request.inputPath,
       request.signal,
     );
+    const video = inputProbe.streams.find((stream) => stream.kind === 'video');
+    if (!video) throw new Error('VIDEO_STREAM_MISSING');
     await mkdir(dirname(request.outputPath), { recursive: true });
     const outputDirectory = await mkdtemp(
       join(dirname(request.outputPath), '.clipflow-render-'),
@@ -43,8 +45,6 @@ export class FfmpegClipRenderer {
     const hasAudio = inputProbe.streams.some(
       (stream) => stream.kind === 'audio',
     );
-    const video = inputProbe.streams.find((stream) => stream.kind === 'video');
-    if (!video) throw new Error('VIDEO_STREAM_MISSING');
     const timeoutMs =
       request.timeoutMs ??
       (profile.name === 'vertical-1080-v1' ? 600000 : 120000);
