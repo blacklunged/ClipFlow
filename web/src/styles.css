@@ -84,7 +84,8 @@ textarea {
   font: inherit;
   resize: vertical;
 }
-input {
+input,
+select {
   display: block;
   width: 100%;
   box-sizing: border-box;
@@ -93,6 +94,84 @@ input {
   padding: 10px 12px;
   margin-bottom: 10px;
   font: inherit;
+}
+progress {
+  width: 100%;
+  height: 14px;
+}
+.intake-panel,
+.artifacts-panel {
+  margin-top: 20px;
+}
+.split {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 24px;
+}
+h3 {
+  margin: 0 0 10px;
+  font-size: 17px;
+}
+.meta {
+  color: #556b7c;
+  font-size: 14px;
+}
+.radio-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.radio-row legend {
+  width: 100%;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+.radio-row label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-weight: 400;
+}
+.radio-row input {
+  display: inline-block;
+  width: auto;
+  margin: 0;
+}
+.artifact-list {
+  display: grid;
+  gap: 12px;
+}
+.artifact {
+  border: 1px solid #dbe2e8;
+  border-radius: 10px;
+  padding: 14px 16px;
+}
+.artifact p {
+  margin: 6px 0;
+}
+hr {
+  border: 0;
+  border-top: 1px solid #dbe2e8;
+  margin: 24px 0;
+}
+.error {
+  color: #a52a2a;
+  background: #fff0f0;
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+.button-link {
+  display: inline-block;
+  border: 1px solid #8199ab;
+  border-radius: 8px;
+  background: white;
+  color: #17212b;
+  padding: 9px 13px;
+  text-decoration: none;
 }
 .actions {
   display: flex;
@@ -122,6 +201,9 @@ button:hover {
 }
 @media (max-width: 760px) {
   .columns {
+    grid-template-columns: 1fr;
+  }
+  .split {
     grid-template-columns: 1fr;
   }
   dl {

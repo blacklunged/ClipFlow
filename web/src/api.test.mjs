@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { ClipFlowApi, manualStep } from './api.ts';
+import { ClipFlowApi, formatBytes, manualStep, uploadPercent } from './api.ts';
 
 test('session, create, import and export use cookie and CSRF', async () => {
   const calls = [];
@@ -68,5 +68,263 @@ test('failed API response cannot be treated as saved', async () => {
   assert.throws(
     () => manualStep('work-1', 'operator-1', ' ', 'result-1'),
     /Укажите/,
+  );
+});
+
+test('chunked upload resumes missing parts and reports progress', async () => {
+  const bytes = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+  let session = {
+    id: 'upload-1',
+    workId: 'work-1',
+    direction: 'upload',
+    filename: 'clip.mp4',
+    role: 'video',
+    sizeBytes: 8,
+    chunkSizeBytes: 4,
+    totalChunks: 2,
+    receivedBytes: 0,
+    missingChunks: [0, 1],
+    status: 'uploading',
+    artifactId: null,
+    createdAt: '2026-12-24T00:00:00.000Z',
+    updatedAt: '2026-12-24T00:00:00.000Z',
+  };
+  const calls = [];
+  let failSecondChunk = true;
+  const request = async (path, init) => {
+    calls.push({ path, init });
+    if (path.endsWith('/uploads') && init.method === 'POST')
+      return Response.json(session);
+    if (path.endsWith('/chunks/0')) {
+      assert.ok(init.body instanceof Blob);
+      assert.match(init.headers['X-Chunk-Sha256'], /^[a-f0-9]{64}$/);
+      session = {
+        ...session,
+        receivedBytes: 4,
+        missingChunks: [1],
+      };
+      return Response.json(session);
+    }
+    if (path.endsWith('/chunks/1')) {
+      assert.equal(init.headers['Content-Type'], 'application/octet-stream');
+      if (failSecondChunk) {
+        failSecondChunk = false;
+        return new Response(JSON.stringify({ message: 'chunk failed' }), {
+          status: 500,
+        });
+      }
+      session = {
+        ...session,
+        receivedBytes: 8,
+        missingChunks: [],
+      };
+      return Response.json(session);
+    }
+    if (path.endsWith('/complete')) {
+      const completed = {
+        ...session,
+        status: 'completed',
+        artifactId: 'artifact-1',
+      };
+      return Response.json({
+        session: completed,
+        media: {
+          artifact: {
+            id: 'artifact-1',
+            sha256: 'a'.repeat(64),
+            sizeBytes: 8,
+            kind: 'video',
+            mediaType: 'video/mp4',
+          },
+          link: {
+            id: 'link-1',
+            workId: 'work-1',
+            artifactId: 'artifact-1',
+            role: 'video',
+            origin: 'upload',
+            originRef: 'upload-session:upload-1',
+            filename: 'clip.mp4',
+            actorId: 'operator-1',
+            metadata: {},
+            createdAt: '2026-12-24T00:00:00.000Z',
+          },
+          reused: false,
+          metadata: {},
+        },
+      });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  const api = new ClipFlowApi(request);
+  const file = {
+    name: 'clip.mp4',
+    size: bytes.length,
+    slice(start, end) {
+      return new Blob([bytes.slice(start, end)], {
+        type: 'application/octet-stream',
+      });
+    },
+  };
+  let latest = null;
+  const progress = [];
+  await assert.rejects(
+    () =>
+      api.uploadFile('work-1', file, 'video', 'csrf-1', {
+        onSession: (next) => {
+          latest = next;
+        },
+        onProgress: (next) => progress.push(next.receivedBytes),
+      }),
+    /chunk failed/,
+  );
+  assert.equal(latest.receivedBytes, 4);
+  assert.deepEqual(latest.missingChunks, [1]);
+  assert.deepEqual(progress, [0, 4]);
+
+  const completed = await api.uploadFile('work-1', file, 'video', 'csrf-1', {
+    session: latest,
+    onProgress: (next) => progress.push(next.receivedBytes),
+  });
+  assert.equal(completed.session.status, 'completed');
+  assert.equal(completed.media.artifact.id, 'artifact-1');
+  assert.deepEqual(progress, [0, 4, 4, 8]);
+  assert.deepEqual(
+    calls.map((call) => call.path),
+    [
+      '/api/v1/works/work-1/uploads',
+      '/api/v1/works/work-1/uploads/upload-1/chunks/0',
+      '/api/v1/works/work-1/uploads/upload-1/chunks/1',
+      '/api/v1/works/work-1/uploads/upload-1/chunks/1',
+      '/api/v1/works/work-1/uploads/upload-1/complete',
+    ],
+  );
+});
+
+test('S3 import, clip run and artifact list keep explicit provenance', async () => {
+  const calls = [];
+  const request = async (path, init) => {
+    calls.push({ path, init });
+    if (path.endsWith('/imports/s3')) {
+      assert.equal(JSON.parse(init.body).role, 'video');
+      return Response.json({
+        artifact: {
+          id: 's3-artifact',
+          sha256: 'b'.repeat(64),
+          sizeBytes: 100,
+          kind: 'video',
+          mediaType: 'video/mp4',
+        },
+        link: {
+          id: 'link-s3',
+          workId: 'work-1',
+          artifactId: 's3-artifact',
+          role: 'video',
+          origin: 's3',
+          originRef: 's3://media/a.mp4#versionId=v1',
+          filename: 'a.mp4',
+          actorId: 'operator-1',
+          metadata: {},
+          createdAt: '2026-12-24T00:00:00.000Z',
+        },
+        reused: false,
+        metadata: {},
+        source: {
+          bucket: 'media',
+          key: 'a.mp4',
+          versionId: 'v1',
+          etag: 'etag-1',
+          sizeBytes: 100,
+          lastModified: null,
+        },
+      });
+    }
+    if (path.endsWith('/clips')) {
+      const body = JSON.parse(init.body);
+      assert.equal(body.model, 'moonshotai/kimi-k3.1-pro');
+      assert.equal(body.idempotencyKey, 'key-1');
+      return Response.json({
+        artifact: {
+          id: 'clip-artifact',
+          sha256: 'c'.repeat(64),
+          sizeBytes: 50,
+          kind: 'clip',
+          mediaType: 'video/mp4',
+        },
+        link: {
+          id: 'link-clip',
+          workId: 'work-1',
+          artifactId: 'clip-artifact',
+          role: 'clip',
+          origin: 'clipyyy',
+          originRef: 'clipyyy:key:key-1',
+          filename: 'clip-01.mp4',
+          actorId: 'operator-1',
+          metadata: {},
+          createdAt: '2026-12-24T00:00:00.000Z',
+        },
+        reused: false,
+        metadata: {},
+        engine: { name: 'clipyyy', version: '0.1.0', revision: 'd'.repeat(40) },
+        runId: 'run-1',
+        requestedModel: 'moonshotai/kimi-k3.1-pro',
+        model: 'moonshotai/kimi-k3.1-pro',
+        provider: 'unknown',
+        cost: { status: 'unknown' },
+      });
+    }
+    if (path.endsWith('/artifacts'))
+      return Response.json([{ artifact: { id: 's3-artifact' }, link: {} }]);
+    throw new Error(`unexpected ${path}`);
+  };
+  const api = new ClipFlowApi(request);
+  const s3 = await api.importS3(
+    'work-1',
+    { bucket: 'media', key: 'a.mp4', versionId: 'v1', role: 'video' },
+    'csrf-1',
+  );
+  assert.equal(s3.source.versionId, 'v1');
+  const clip = await api.runClip(
+    'work-1',
+    {
+      sourceArtifactId: s3.artifact.id,
+      model: 'moonshotai/kimi-k3.1-pro',
+      idempotencyKey: 'key-1',
+    },
+    'csrf-1',
+  );
+  assert.equal(clip.engine.revision, 'd'.repeat(40));
+  assert.equal(clip.cost.status, 'unknown');
+  const artifacts = await api.listArtifacts('work-1');
+  assert.equal(artifacts.length, 1);
+  assert.equal(
+    api.artifactContentUrl('clip-artifact', true),
+    '/api/v1/artifacts/clip-artifact/content?download=1',
+  );
+  for (const call of calls.slice(0, 2))
+    assert.equal(call.init.headers['X-CSRF-Token'], 'csrf-1');
+});
+
+test('upload helpers format sizes and progress', () => {
+  assert.equal(formatBytes(0), '0 Б');
+  assert.equal(formatBytes(1536), '1.50 КБ');
+  assert.equal(formatBytes(5 * 1024 * 1024), '5.00 МБ');
+  assert.equal(
+    uploadPercent({
+      id: 'upload-1',
+      workId: 'work-1',
+      direction: 'upload',
+      filename: 'a.mp4',
+      role: 'video',
+      sizeBytes: 100,
+      chunkSizeBytes: 40,
+      totalChunks: 3,
+      receivedBytes: 40,
+      missingChunks: [1, 2],
+      status: 'uploading',
+      artifactId: null,
+      createdAt: '',
+      updatedAt: '',
+    }),
+    40,
   );
 });

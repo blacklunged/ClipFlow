@@ -5,3 +5,18 @@ export function apiPort(value: string | undefined): number {
   }
   return port;
 }
+
+export function positiveInteger(
+  value: string | undefined,
+  fallback: number,
+  label: string,
+  maximum = Number.MAX_SAFE_INTEGER,
+): number {
+  if (value === undefined) return fallback;
+  if (!/^\d+$/.test(value.trim()))
+    throw new Error(`${label} must be an integer`);
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0 || parsed > maximum)
+    throw new Error(`${label} must be an integer from 1 to ${maximum}`);
+  return parsed;
+}
