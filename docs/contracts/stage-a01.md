@@ -1,6 +1,6 @@
 # A01. Границы и ручной обмен одной сценой
 
-Это соглашение для первого обмена между модулями. JSON в `examples/scene.json` читается без БД и не является записью ORM или готовым `EditSpec`. Проверяемые схемы появятся в 01.04; до этого пример задаёт смысл полей, а не подтверждает реализацию API.
+Это соглашение для первого обмена между модулями. JSON в `examples/scene.json` читается без БД и не является записью ORM или готовым `EditSpec`. В A01 контракт реализован: runtime-схемы находятся в `src/contracts/`, а примеры проверяются `src/contracts/index.test.ts`.
 
 ## Владение и направление вызовов
 
@@ -29,4 +29,4 @@ HTTP-префикс `/api/v1` и сокращение `W=/api/v1/works/{workId}`
 
 Ошибки имеют `code`, ограниченное `message`, `field`, `details`, `retryable`, `requestId`. Для примера ошибка `INVALID_TIME_RANGE` возвращается с HTTP 422 и полем `highlight.punchlineMs`; `INVALID_MEDIA_TIME` относится к дробным миллисекундам. Неизвестная `schemaVersion` возвращает `UNSUPPORTED_SCHEMA_VERSION`, несоответствие ожидаемой редакции — `REVISION_CONFLICT` с текущей редакцией, несовпадение байтов — `ARTIFACT_CHECKSUM_MISMATCH`. Ошибка внешнего сервиса не превращается в успешный ручной результат.
 
-На следующем шаге 01.04 схема должна проверять эти примеры и выдавать согласованные коды. Пока команда `python3 -m json.tool docs/contracts/examples/scene.json` проверяет только синтаксис JSON.
+01.04 реализована: `src/contracts/index.test.ts` проверяет минимальные, граничные и ошибочные примеры, включая неизвестную `schemaVersion`. Команда `python3 -m json.tool docs/contracts/examples/scene.json` по-прежнему проверяет только синтаксис JSON.
