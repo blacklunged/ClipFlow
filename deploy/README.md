@@ -17,4 +17,4 @@ PostgreSQL, Redis и MinIO доступны только контейнерам 
 
 Проверка данных после рестарта: сохраните тестовую строку через `docker compose exec postgres psql`, тестовый ключ через `docker compose exec redis redis-cli`, объект через S3 клиент в сети; выполните `docker compose restart`, дождитесь `up -d --wait` и прочитайте те же значения. `docker compose down` сохраняет именованные тома. `down --volumes` удаляет данные и применять его к рабочим данным нельзя.
 
-`clipyyy` пока не входит в `deploy/compose.local.yml` и не публикует порт 8000. В 02.08 фиксируется отдельный воспроизводимый CLI/профиль для автоматического media engine; его `serve`, UI, Buffer, Pexels и S3 не используются. Результат движка подключается к ClipFlow только через адаптер 02.10.
+`clipyyy` не входит в `deploy/compose.local.yml` и не публикует порт 8000. Закреплённая ревизия, установка, параметры CLI и замеры без OpenRouter описаны в [deploy/clipyyy/README.md](clipyyy/README.md). Его `serve`, UI, Buffer, Pexels и S3 не используются; результат движка подключается к ClipFlow только через адаптер.
