@@ -20,6 +20,8 @@ export interface BoundedProcessOptions {
   maxStdoutBytes?: number;
   maxStderrBytes?: number;
   killGraceMs?: number;
+  onStdout?: (chunk: Buffer) => void;
+  onStderr?: (chunk: Buffer) => void;
 }
 
 export interface BoundedProcessResult {
@@ -108,6 +110,7 @@ export function runBoundedProcess(
         return;
       }
       stdout.push(chunk);
+      options.onStdout?.(chunk);
     });
     child.stderr?.on('data', (chunk: Buffer) => {
       stderrBytes += chunk.byteLength;
@@ -116,6 +119,7 @@ export function runBoundedProcess(
         return;
       }
       stderr.push(chunk);
+      options.onStderr?.(chunk);
     });
     child.once('error', (error) => {
       finish(
