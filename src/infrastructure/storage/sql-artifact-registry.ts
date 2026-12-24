@@ -27,12 +27,42 @@ export class SqlArtifactRegistry implements ArtifactRegistry {
     return { ...row, sizeBytes };
   }
 
+  async findByContent(
+    sha256: string,
+    sizeBytes: number,
+  ): Promise<AcceptedObject | undefined> {
+    const rows = await this.sql<
+      {
+        id: string;
+        storageKey: string;
+        sizeBytes: string;
+        sha256: string;
+        kind: string;
+        mediaType: string;
+      }[]
+    >`
+      select id, storage_key as "storageKey", size_bytes as "sizeBytes", sha256,
+             kind, media_type as "mediaType"
+      from artifacts
+      where sha256 = ${sha256} and size_bytes = ${sizeBytes}
+        and validation_status = 'accepted'
+      order by created_at, id
+      limit 1
+    `;
+    const row = rows[0];
+    if (!row) return undefined;
+    const storedSize = Number(row.sizeBytes);
+    if (!Number.isSafeInteger(storedSize))
+      throw new RangeError('artifact size exceeds safe integer');
+    return { ...row, sizeBytes: storedSize };
+  }
+
   async insert(value: AcceptedObject): Promise<void> {
     await this.sql`
       insert into artifacts
         (id, kind, schema_version, storage_key, sha256, size_bytes, media_type, validation_status)
       values
-        (${value.id}, ${this.kind}, 1, ${value.storageKey}, ${value.sha256}, ${value.sizeBytes}, ${this.mediaType}, 'accepted')
+        (${value.id}, ${value.kind ?? this.kind}, 1, ${value.storageKey}, ${value.sha256}, ${value.sizeBytes}, ${value.mediaType ?? this.mediaType}, 'accepted')
     `;
   }
 }

@@ -144,6 +144,12 @@ export class WorkRepository {
     };
   }
 
+  async hasWork(id: string, actorId: string): Promise<boolean> {
+    const rows = await this.db`
+      SELECT 1 FROM works WHERE id = ${id} AND owner_id = ${actorId}`;
+    return Boolean(rows[0]);
+  }
+
   async hasArtifactReference(
     actorId: string,
     artifactId: string,
@@ -153,7 +159,11 @@ export class WorkRepository {
       WHERE w.owner_id = ${actorId} AND (
         (r.kind = 'artifact' AND r.result_id = ${artifactId}) OR
         r.input_refs @> ${this.db.json([{ kind: 'artifact', id: artifactId }])}
-      ) LIMIT 1`;
+      )
+      UNION ALL
+      SELECT 1 FROM work_artifacts wa JOIN works w ON w.id = wa.work_id
+      WHERE w.owner_id = ${actorId} AND wa.artifact_id = ${artifactId}
+      LIMIT 1`;
     return Boolean(rows[0]);
   }
 

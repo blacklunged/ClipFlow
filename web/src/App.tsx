@@ -1,12 +1,56 @@
 import { useState } from 'react';
 import {
   ClipFlowApi,
+  formatBytes,
   manualStep,
+  uploadPercent,
+  type ClipResultView,
+  type S3ImportView,
   type SessionView,
+  type UploadCompleteView,
+  type UploadRole,
+  type UploadSessionView,
+  type WorkArtifactView,
   type WorkView,
 } from './api.js';
 
 const api = new ClipFlowApi();
+const PRIMARY_MODEL = 'moonshotai/kimi-k3.1-pro';
+const FALLBACK_MODEL = 'minimax/minimax-m4';
+const ECONOMY_MODEL = 'deepseek/deepseek-v4.1-flash-1214';
+
+function errorText(error: unknown): string {
+  return error instanceof Error
+    ? error.message
+    : 'API недоступен. Повторите запрос позже.';
+}
+
+function clipMetadataText(metadata: Record<string, unknown>): string {
+  const parts: string[] = [];
+  const engine = metadata.engine as
+    | { name?: unknown; version?: unknown; revision?: unknown }
+    | undefined;
+  if (engine?.name)
+    parts.push(
+      `${String(engine.name)} ${String(engine.version ?? '')} (${String(engine.revision ?? '').slice(0, 12)})`,
+    );
+  if (typeof metadata.model === 'string')
+    parts.push(`модель ${metadata.model}`);
+  if (typeof metadata.provider === 'string')
+    parts.push(`провайдер ${metadata.provider}`);
+  const cost = metadata.cost as { status?: string; usd?: number } | undefined;
+  if (cost?.status === 'reported' && typeof cost.usd === 'number')
+    parts.push(`расход $${cost.usd}`);
+  else if (cost) parts.push('расход unknown');
+  const bounds = metadata.boundaries as
+    | { startMs?: number; endMs?: number; durationMs?: number }
+    | undefined;
+  if (bounds)
+    parts.push(
+      `границы ${Math.round((bounds.startMs ?? 0) / 1000)}–${Math.round((bounds.endMs ?? 0) / 1000)} с`,
+    );
+  return parts.join(' · ');
+}
 
 export function App() {
   const [token, setToken] = useState('');
@@ -17,6 +61,57 @@ export function App() {
   const [operation, setOperation] = useState('manualReview');
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
+  const [artifacts, setArtifacts] = useState<WorkArtifactView[]>([]);
+  const [uploadFile, setUploadFile] = useState<File | null>(null);
+  const [uploadRole, setUploadRole] = useState<UploadRole>('video');
+  const [uploadPurpose, setUploadPurpose] = useState<'clip' | 'markup'>('clip');
+  const [uploadSession, setUploadSession] = useState<UploadSessionView | null>(
+    null,
+  );
+  const [uploaded, setUploaded] = useState<UploadCompleteView | null>(null);
+  const [uploadBusy, setUploadBusy] = useState(false);
+  const [uploadError, setUploadError] = useState('');
+  const [s3Bucket, setS3Bucket] = useState('');
+  const [s3Key, setS3Key] = useState('');
+  const [s3VersionId, setS3VersionId] = useState('');
+  const [s3Etag, setS3Etag] = useState('');
+  const [s3Filename, setS3Filename] = useState('');
+  const [s3Role, setS3Role] = useState<UploadRole>('video');
+  const [s3Busy, setS3Busy] = useState(false);
+  const [s3Error, setS3Error] = useState('');
+  const [s3Result, setS3Result] = useState<S3ImportView | null>(null);
+  const [clipSource, setClipSource] = useState('');
+  const [clipModel, setClipModel] = useState(PRIMARY_MODEL);
+  const [clipFallback, setClipFallback] = useState(FALLBACK_MODEL);
+  const [clipIdempotencyKey, setClipIdempotencyKey] = useState<string>(() =>
+    crypto.randomUUID(),
+  );
+  const [clipBusy, setClipBusy] = useState(false);
+  const [clipError, setClipError] = useState('');
+  const [clipResult, setClipResult] = useState<ClipResultView | null>(null);
+
+  function resetIntake(): void {
+    setArtifacts([]);
+    setUploadFile(null);
+    setUploadSession(null);
+    setUploaded(null);
+    setUploadError('');
+    setS3Result(null);
+    setS3Error('');
+    setClipSource('');
+    setClipResult(null);
+    setClipError('');
+  }
+
+  async function refreshArtifacts(targetWorkId: string): Promise<void> {
+    const list = await api.listArtifacts(targetWorkId);
+    setArtifacts(list);
+    setClipSource((current) => {
+      if (current && list.some((item) => item.artifact.id === current))
+        return current;
+      return list.find((item) => item.link.role === 'video')?.artifact.id ?? '';
+    });
+  }
 
   async function run(action: () => Promise<void>): Promise<void> {
     setBusy(true);
@@ -24,11 +119,7 @@ export function App() {
     try {
       await action();
     } catch (error) {
-      setMessage(
-        error instanceof Error
-          ? error.message
-          : 'API недоступен. Повторите запрос позже.',
-      );
+      setMessage(errorText(error));
     } finally {
       setBusy(false);
     }
@@ -38,6 +129,7 @@ export function App() {
     run(async () => {
       setSession(null);
       setWork(null);
+      resetIntake();
       const next = await api.session(token);
       setSession(next);
       setToken('');
@@ -49,14 +141,17 @@ export function App() {
       const next = await api.createWork(title, session.csrfToken);
       setWork(next);
       setWorkId(next.id);
+      resetIntake();
       setMessage(`Работа ${next.id} создана.`);
     });
   const open = () =>
     run(async () => {
       if (!session) throw new Error('Сначала откройте сеанс.');
       setWork(null);
+      resetIntake();
       const next = await api.getWork(workId);
       setWork(next);
+      await refreshArtifacts(next.id);
       setMessage(`Работа ${next.id} загружена.`);
     });
   const addManual = () =>
@@ -96,6 +191,122 @@ export function App() {
       setMessage(`Описание работы ${work.id} выгружено.`);
     });
 
+  const startUpload = async (): Promise<void> => {
+    if (!session || !work || !uploadFile || uploadBusy) return;
+    setUploadBusy(true);
+    setUploadError('');
+    setUploaded(null);
+    setMessage('');
+    let latest = uploadSession;
+    try {
+      const result = await api.uploadFile(
+        work.id,
+        uploadFile,
+        uploadRole,
+        session.csrfToken,
+        {
+          session: latest ?? undefined,
+          onSession: (next) => {
+            latest = next;
+            setUploadSession(next);
+          },
+          onProgress: (next) => {
+            latest = next;
+            setUploadSession(next);
+          },
+        },
+      );
+      setUploadSession(result.session);
+      setUploaded(result);
+      await refreshArtifacts(work.id);
+      setMessage(
+        `Файл ${result.media.link.filename} принят как ${result.media.link.role} (${formatBytes(result.media.artifact.sizeBytes)}).`,
+      );
+    } catch (error) {
+      setUploadError(errorText(error));
+      if (latest) {
+        try {
+          setUploadSession(await api.getUpload(work.id, latest.id));
+        } catch {
+          /* Keep the last known progress. */
+        }
+      }
+    } finally {
+      setUploadBusy(false);
+    }
+  };
+
+  const importS3 = async (): Promise<void> => {
+    if (!session || !work || s3Busy) return;
+    setS3Busy(true);
+    setS3Error('');
+    setS3Result(null);
+    setMessage('');
+    try {
+      const result = await api.importS3(
+        work.id,
+        {
+          bucket: s3Bucket.trim(),
+          key: s3Key.trim(),
+          ...(s3VersionId.trim() ? { versionId: s3VersionId.trim() } : {}),
+          ...(s3Etag.trim() ? { expectedEtag: s3Etag.trim() } : {}),
+          ...(s3Filename.trim() ? { filename: s3Filename.trim() } : {}),
+          role: s3Role,
+        },
+        session.csrfToken,
+      );
+      setS3Result(result);
+      await refreshArtifacts(work.id);
+      setMessage(
+        `S3-объект ${result.source.bucket}/${result.source.key} импортирован (${formatBytes(result.source.sizeBytes)}).`,
+      );
+    } catch (error) {
+      setS3Error(errorText(error));
+    } finally {
+      setS3Busy(false);
+    }
+  };
+
+  const runClip = async (): Promise<void> => {
+    if (!session || !work || clipBusy) return;
+    setClipBusy(true);
+    setClipError('');
+    setClipResult(null);
+    setMessage('');
+    try {
+      const result = await api.runClip(
+        work.id,
+        {
+          sourceArtifactId: clipSource,
+          model: clipModel,
+          ...(clipFallback ? { fallbackModel: clipFallback } : {}),
+          ...(clipIdempotencyKey.trim()
+            ? { idempotencyKey: clipIdempotencyKey.trim() }
+            : {}),
+        },
+        session.csrfToken,
+      );
+      setClipResult(result);
+      await refreshArtifacts(work.id);
+      setMessage(
+        `clipyyy вернул ${result.link.filename}; модель ${result.model}, провайдер ${result.provider}.`,
+      );
+    } catch (error) {
+      setClipError(errorText(error));
+    } finally {
+      setClipBusy(false);
+    }
+  };
+
+  const progress = uploadSession ? uploadPercent(uploadSession) : 0;
+  const missing = uploadSession?.missingChunks ?? [];
+  const missingText = uploadSession
+    ? missing.length
+      ? `${missing.slice(0, 12).join(', ')}${missing.length > 12 ? ` и ещё ${missing.length - 12}` : ''}`
+      : 'нет'
+    : '—';
+  const videoArtifacts = artifacts.filter((item) => item.link.role === 'video');
+
   return (
     <main className="shell">
       <header className="topbar">
@@ -103,10 +314,10 @@ export function App() {
         <span className="badge">Карточка работы · Stage A</span>
       </header>
       <section className="heading">
-        <h1>Ручной обмен</h1>
+        <h1>Приём источника и автоматический клип</h1>
         <p>
-          Откройте сеанс и работу, чтобы сохранить или выгрузить черновик
-          операции.
+          Откройте сеанс и работу, чтобы загрузить файл с компьютера или из S3,
+          сохранить ручной черновик и запустить clipyyy.
         </p>
       </section>
       <div className="columns">
@@ -166,8 +377,8 @@ export function App() {
             <strong>Ручные записи:</strong> {work?.results.length ?? 0}
           </p>
           <p className="warning">
-            Автоматическое выполнение недоступно: обработчик и провайдер ASR не
-            подключены. Ручной маршрут открыт.
+            Ручной маршрут открыт отдельно от автоматического clipyyy и не
+            требует ASR.
           </p>
           <label htmlFor="operation">Название ручной операции</label>
           <input
@@ -183,7 +394,9 @@ export function App() {
               type="button"
               disabled={busy}
               onClick={() =>
-                setMessage('Выполнение недоступно: обработчик не подключён.')
+                setMessage(
+                  'Автоматический запуск находится в блоке clipyyy ниже.',
+                )
               }
             >
               Выполнить
@@ -197,6 +410,376 @@ export function App() {
           </p>
         </section>
       </div>
+      <section className="panel intake-panel">
+        <h2>Приём источника</h2>
+        <p className="meta">
+          Направление: с компьютера или S3 · выбранный режим:{' '}
+          {uploadPurpose === 'clip'
+            ? 'короткий файл целиком'
+            : 'полный ролик для разметки'}
+        </p>
+        <div className="split">
+          <div>
+            <h3>С компьютера</h3>
+            <fieldset className="radio-row">
+              <legend>Назначение</legend>
+              <label>
+                <input
+                  type="radio"
+                  name="upload-purpose"
+                  checked={uploadPurpose === 'clip'}
+                  onChange={() => {
+                    setUploadPurpose('clip');
+                    setUploadRole('video');
+                    setUploadSession(null);
+                    setUploadError('');
+                  }}
+                  disabled={uploadBusy}
+                />{' '}
+                Короткий файл целиком
+              </label>
+              <label>
+                <input
+                  type="radio"
+                  name="upload-purpose"
+                  checked={uploadPurpose === 'markup'}
+                  onChange={() => {
+                    setUploadPurpose('markup');
+                    setUploadSession(null);
+                    setUploadError('');
+                  }}
+                  disabled={uploadBusy}
+                />{' '}
+                Полный ролик для разметки
+              </label>
+            </fieldset>
+            <label htmlFor="upload-file">
+              {uploadPurpose === 'clip'
+                ? 'Короткий файл целиком'
+                : 'Полный файл'}
+            </label>
+            <input
+              id="upload-file"
+              type="file"
+              disabled={uploadBusy || !work}
+              onChange={(event) => {
+                const selected = event.target.files?.[0] ?? null;
+                setUploadFile(selected);
+                setUploaded(null);
+                setUploadError('');
+                if (
+                  !selected ||
+                  !uploadSession ||
+                  uploadSession.filename !== selected.name ||
+                  uploadSession.sizeBytes !== selected.size ||
+                  uploadSession.role !== uploadRole
+                )
+                  setUploadSession(null);
+              }}
+            />
+            <label htmlFor="upload-role">Роль файла</label>
+            <select
+              id="upload-role"
+              value={uploadRole}
+              disabled={uploadBusy}
+              onChange={(event) => {
+                setUploadRole(event.target.value as UploadRole);
+                setUploadSession(null);
+                setUploadError('');
+              }}
+            >
+              <option value="video">Видео</option>
+              <option value="audio" disabled={uploadPurpose === 'clip'}>
+                Аудио
+              </option>
+              <option value="image" disabled={uploadPurpose === 'clip'}>
+                Изображение
+              </option>
+            </select>
+            <p>
+              <strong>Направление:</strong>{' '}
+              {uploadPurpose === 'clip'
+                ? 'короткий фрагмент для clipyyy'
+                : 'полный тестовый ролик для разметки'}
+            </p>
+            <p>
+              <strong>Файл:</strong>{' '}
+              {uploadFile
+                ? `${uploadFile.name} · ${formatBytes(uploadFile.size)}`
+                : 'не выбран'}
+            </p>
+            <p>
+              <strong>Прогресс:</strong> {progress}% ·{' '}
+              {uploadSession
+                ? `${formatBytes(uploadSession.receivedBytes)} / ${formatBytes(uploadSession.sizeBytes)}`
+                : '—'}
+            </p>
+            <progress max={100} value={progress} />
+            <p>
+              <strong>Части:</strong>{' '}
+              {uploadSession
+                ? `${uploadSession.totalChunks - missing.length}/${uploadSession.totalChunks}`
+                : '—'}{' '}
+              · недостающие: {missingText}
+            </p>
+            <div className="actions">
+              <button
+                type="button"
+                disabled={uploadBusy || !work || !uploadFile}
+                onClick={() => void startUpload()}
+              >
+                {uploadBusy
+                  ? 'Передача…'
+                  : uploadSession && uploadSession.receivedBytes > 0
+                    ? 'Продолжить или повторить'
+                    : 'Загрузить файл'}
+              </button>
+            </div>
+            {uploadError && <p className="error">{uploadError}</p>}
+            {uploaded && (
+              <p className="status">
+                {uploadPurpose === 'clip'
+                  ? 'Короткий файл принят целиком и готов для clipyyy.'
+                  : 'Полный ролик принят и доступен для разметки.'}{' '}
+                {uploaded.media.link.filename} · Artifact{' '}
+                {uploaded.media.artifact.id}.{' '}
+                <a
+                  href={api.artifactContentUrl(uploaded.media.artifact.id)}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  Проверить файл
+                </a>
+              </p>
+            )}
+          </div>
+          <div>
+            <h3>Импорт из S3</h3>
+            <label htmlFor="s3-bucket">Bucket</label>
+            <input
+              id="s3-bucket"
+              value={s3Bucket}
+              onChange={(event) => setS3Bucket(event.target.value)}
+              placeholder="media"
+            />
+            <label htmlFor="s3-key">Key</label>
+            <input
+              id="s3-key"
+              value={s3Key}
+              onChange={(event) => setS3Key(event.target.value)}
+              placeholder="sources/interview.mp4"
+            />
+            <label htmlFor="s3-role">Роль</label>
+            <select
+              id="s3-role"
+              value={s3Role}
+              onChange={(event) => setS3Role(event.target.value as UploadRole)}
+            >
+              <option value="video">Видео</option>
+              <option value="audio">Аудио</option>
+              <option value="image">Изображение</option>
+            </select>
+            <label htmlFor="s3-version">Version ID (необязательно)</label>
+            <input
+              id="s3-version"
+              value={s3VersionId}
+              onChange={(event) => setS3VersionId(event.target.value)}
+            />
+            <label htmlFor="s3-etag">Ожидаемый ETag (необязательно)</label>
+            <input
+              id="s3-etag"
+              value={s3Etag}
+              onChange={(event) => setS3Etag(event.target.value)}
+            />
+            <label htmlFor="s3-filename">Имя файла (необязательно)</label>
+            <input
+              id="s3-filename"
+              value={s3Filename}
+              onChange={(event) => setS3Filename(event.target.value)}
+            />
+            <div className="actions">
+              <button
+                type="button"
+                disabled={s3Busy || !work || !s3Bucket.trim() || !s3Key.trim()}
+                onClick={() => void importS3()}
+              >
+                {s3Busy ? 'Импорт…' : 'Импортировать объект'}
+              </button>
+            </div>
+            {s3Error && <p className="error">{s3Error}</p>}
+            {s3Result && (
+              <p className="status">
+                Принято из S3: {s3Result.link.filename} · версия{' '}
+                {s3Result.source.versionId ?? 'без версии'} · Artifact{' '}
+                {s3Result.artifact.id}.{' '}
+                <a
+                  href={api.artifactContentUrl(s3Result.artifact.id)}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  Открыть
+                </a>
+              </p>
+            )}
+          </div>
+        </div>
+      </section>
+      <section className="panel artifacts-panel">
+        <h2>Артефакты и автоматический клип</h2>
+        <p>
+          <strong>Принятые файлы:</strong> {artifacts.length}
+        </p>
+        {artifacts.length === 0 ? (
+          <p className="meta">
+            В карточке пока нет принятых файлов. Загрузите короткий файл или
+            импортируйте объект S3.
+          </p>
+        ) : (
+          <div className="artifact-list">
+            {artifacts.map(({ artifact, link }) => {
+              const details = clipMetadataText(link.metadata);
+              return (
+                <article className="artifact" key={link.id}>
+                  <div>
+                    <strong>{link.filename}</strong>{' '}
+                    <span className="badge">
+                      {link.role} · {link.origin}
+                    </span>
+                  </div>
+                  <p className="meta">
+                    {formatBytes(artifact.sizeBytes)} ·{' '}
+                    {artifact.mediaType ?? 'application/octet-stream'} · sha256{' '}
+                    {artifact.sha256.slice(0, 12)}…
+                  </p>
+                  {details && <p className="meta">{details}</p>}
+                  <div className="actions">
+                    <a
+                      className="button-link"
+                      href={api.artifactContentUrl(artifact.id)}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      Просмотр
+                    </a>
+                    <a
+                      className="button-link"
+                      href={api.artifactContentUrl(artifact.id, true)}
+                    >
+                      Скачать
+                    </a>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        )}
+        <hr />
+        <h3>Запуск clipyyy</h3>
+        <label htmlFor="clip-source">Исходное видео</label>
+        <select
+          id="clip-source"
+          value={clipSource}
+          disabled={clipBusy || videoArtifacts.length === 0}
+          onChange={(event) => setClipSource(event.target.value)}
+        >
+          {videoArtifacts.length === 0 ? (
+            <option value="">Сначала загрузите видео</option>
+          ) : (
+            videoArtifacts.map((item) => (
+              <option key={item.artifact.id} value={item.artifact.id}>
+                {item.link.filename} · {item.artifact.id.slice(0, 12)}
+              </option>
+            ))
+          )}
+        </select>
+        <div className="split">
+          <div>
+            <label htmlFor="clip-model">Модель</label>
+            <select
+              id="clip-model"
+              value={clipModel}
+              disabled={clipBusy}
+              onChange={(event) => setClipModel(event.target.value)}
+            >
+              <option value={PRIMARY_MODEL}>{PRIMARY_MODEL}</option>
+              <option value={ECONOMY_MODEL}>{ECONOMY_MODEL}</option>
+            </select>
+          </div>
+          <div>
+            <label htmlFor="clip-fallback">Fallback</label>
+            <select
+              id="clip-fallback"
+              value={clipFallback}
+              disabled={clipBusy}
+              onChange={(event) => setClipFallback(event.target.value)}
+            >
+              <option value="">Без fallback</option>
+              <option value={FALLBACK_MODEL}>{FALLBACK_MODEL}</option>
+              <option value={ECONOMY_MODEL}>{ECONOMY_MODEL}</option>
+            </select>
+          </div>
+        </div>
+        <label htmlFor="clip-key">Ключ идемпотентности</label>
+        <input
+          id="clip-key"
+          value={clipIdempotencyKey}
+          onChange={(event) => setClipIdempotencyKey(event.target.value)}
+        />
+        <div className="actions">
+          <button
+            type="button"
+            disabled={clipBusy || !work || !clipSource}
+            onClick={() => void runClip()}
+          >
+            {clipBusy ? 'clipyyy работает…' : 'Запустить clipyyy'}
+          </button>
+          <button
+            type="button"
+            disabled={clipBusy}
+            onClick={() => setClipIdempotencyKey(crypto.randomUUID())}
+          >
+            Новый ключ
+          </button>
+        </div>
+        {clipError && <p className="error">{clipError}</p>}
+        {clipResult && (
+          <div className="status">
+            <p>
+              <strong>Результат:</strong> {clipResult.link.filename} · Artifact{' '}
+              {clipResult.artifact.id} ·{' '}
+              {clipResult.reused ? 'повтор' : 'новый'}
+            </p>
+            <p>
+              <strong>Движок:</strong> {clipResult.engine.name}{' '}
+              {clipResult.engine.version} · ревизия{' '}
+              {clipResult.engine.revision.slice(0, 12)} · run{' '}
+              {clipResult.runId ?? 'из кэша'}
+            </p>
+            <p>
+              <strong>Модель:</strong> запрошена {clipResult.requestedModel},
+              использована {clipResult.model} · провайдер {clipResult.provider}{' '}
+              · расход{' '}
+              {clipResult.cost.status === 'reported'
+                ? `$${clipResult.cost.usd}`
+                : 'unknown'}
+            </p>
+            <p>
+              <strong>Просмотр:</strong>{' '}
+              <a
+                href={api.artifactContentUrl(clipResult.artifact.id)}
+                target="_blank"
+                rel="noreferrer"
+              >
+                открыть MP4
+              </a>{' '}
+              ·{' '}
+              <a href={api.artifactContentUrl(clipResult.artifact.id, true)}>
+                скачать
+              </a>
+            </p>
+          </div>
+        )}
+      </section>
     </main>
   );
 }

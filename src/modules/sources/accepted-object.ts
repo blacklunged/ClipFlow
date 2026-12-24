@@ -9,11 +9,22 @@ export interface AcceptedObject {
   storageKey: string;
   sizeBytes: number;
   sha256: string;
+  kind?: string;
+  mediaType?: string;
 }
 
 export interface ArtifactRegistry {
   get(id: string): Promise<AcceptedObject | undefined>;
   insert(value: AcceptedObject): Promise<void>;
+  findByContent?(
+    sha256: string,
+    sizeBytes: number,
+  ): Promise<AcceptedObject | undefined>;
+}
+
+export interface CommitDescriptor {
+  kind?: string;
+  mediaType?: string;
 }
 
 export class ObjectError extends Error {
@@ -35,11 +46,23 @@ export class LocalAcceptedObjects {
     private readonly now: () => number = Date.now,
   ) {}
 
-  async commit(staged: StagedObject): Promise<AcceptedObject> {
+  async commit(
+    staged: StagedObject,
+    descriptor: CommitDescriptor = {},
+  ): Promise<AcceptedObject> {
     const previous = await this.registry.get(staged.id);
     if (previous) {
       this.assertSame(previous, staged);
+      await this.removeTemp(staged.tempPath);
       return previous;
+    }
+    const existingContent = await this.registry.findByContent?.(
+      staged.sha256,
+      staged.sizeBytes,
+    );
+    if (existingContent) {
+      await this.removeTemp(staged.tempPath);
+      return existingContent;
     }
     await mkdir(this.directory, { recursive: true, mode: 0o700 });
     const storageKey = join(this.directory, staged.id);
@@ -48,6 +71,7 @@ export class LocalAcceptedObjects {
       storageKey,
       sizeBytes: staged.sizeBytes,
       sha256: staged.sha256,
+      ...descriptor,
     };
     try {
       // link is exclusive: an existing accepted object can never be overwritten.
@@ -61,7 +85,7 @@ export class LocalAcceptedObjects {
     }
     try {
       await this.registry.insert(value);
-      await unlink(staged.tempPath);
+      await this.removeTemp(staged.tempPath);
       return value;
     } catch (error) {
       const concurrent = await this.registry.get(staged.id);
@@ -101,5 +125,11 @@ export class LocalAcceptedObjects {
   private assertSame(value: AcceptedObject, staged: StagedObject): void {
     if (value.sha256 !== staged.sha256 || value.sizeBytes !== staged.sizeBytes)
       throw new ObjectError('CONFLICT');
+  }
+
+  private async removeTemp(tempPath: string): Promise<void> {
+    await unlink(tempPath).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+    });
   }
 }

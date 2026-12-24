@@ -10,7 +10,7 @@
     "format:check": "biome format .",
     "lint": "biome lint . && node tools/check-imports.mjs",
     "typecheck": "tsc --noEmit && tsc --project tsconfig.web.json",
-    "test": "tsc && node --test dist/config.test.js dist/contracts/index.test.js dist/modules/sources/stage-object.test.js dist/modules/sources/accepted-object.test.js dist/modules/pipeline/exchange.test.js dist/modules/access/session.test.js && node --test web/src/manual.test.mjs web/src/api.test.mjs",
+    "test": "tsc && node --test dist/config.test.js dist/contracts/index.test.js dist/infrastructure/process/bounded-process.test.js dist/infrastructure/media/clipyyy-adapter.test.js dist/modules/sources/stage-object.test.js dist/modules/sources/accepted-object.test.js dist/modules/sources/media-intake.test.js dist/modules/sources/media-probe.test.js dist/modules/sources/media-validator.test.js dist/modules/sources/chunked-upload.test.js dist/modules/sources/s3-import.test.js dist/modules/sources/clip-production.test.js dist/modules/pipeline/exchange.test.js dist/modules/access/session.test.js && node --test web/src/manual.test.mjs web/src/api.test.mjs",
     "build": "tsc && vite build",
     "quality": "pnpm format:check && pnpm lint && pnpm typecheck && pnpm test && pnpm build",
     "start:api": "node dist/main.js",

@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { pipeline } from 'node:stream/promises';
 import {
+  BadGatewayException,
   BadRequestException,
   Body,
   ConflictException,
@@ -11,15 +12,25 @@ import {
   Inject,
   Module,
   NotFoundException,
+  Optional,
   Param,
+  PayloadTooLargeException,
   Post,
+  Put,
   Req,
   Res,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import postgres from 'postgres';
-import { apiPort } from './config.js';
+import { apiPort, positiveInteger } from './config.js';
+import { FfmpegDecoder } from './infrastructure/media/ffmpeg-decoder.js';
+import { FfprobeMediaProbe } from './infrastructure/media/ffprobe-media-probe.js';
+import { ClipyyyAdapter } from './infrastructure/media/clipyyy-adapter.js';
+import { S3ObjectClient } from './infrastructure/storage/s3-object-client.js';
 import { SqlArtifactRegistry } from './infrastructure/storage/sql-artifact-registry.js';
+import { SqlUploadSessionRepository } from './infrastructure/storage/sql-upload-session-repository.js';
+import { SqlWorkArtifactRepository } from './infrastructure/storage/sql-work-artifact-repository.js';
 import { OperatorSession } from './modules/access/session.js';
 import { verifyManualResult } from './modules/access/verify-result.js';
 import { WorkExchange } from './modules/pipeline/exchange.js';
@@ -28,7 +39,169 @@ import {
   RevisionConflict,
   WorkRepository,
 } from './modules/pipeline/work.js';
-import { LocalAcceptedObjects } from './modules/sources/accepted-object.js';
+import {
+  LocalAcceptedObjects,
+  ObjectError,
+  type AcceptedObject,
+} from './modules/sources/accepted-object.js';
+import {
+  ChunkedUploadService,
+  UploadError,
+  type UploadRole,
+} from './modules/sources/chunked-upload.js';
+import {
+  ClipEngineError,
+  ClipProductionError,
+  ClipProductionService,
+  type ClipEngineOptions,
+} from './modules/sources/clip-production.js';
+import {
+  MediaIntake,
+  MediaIntakeError,
+  type AcceptedMedia,
+} from './modules/sources/media-intake.js';
+import {
+  MediaValidationError,
+  RoleMediaValidator,
+} from './modules/sources/media-validator.js';
+import {
+  S3ImportError,
+  S3MediaImporter,
+  S3SourceError,
+  type S3ImportResult,
+} from './modules/sources/s3-import.js';
+import { StageError } from './modules/sources/stage-object.js';
+import type {
+  MediaRole,
+  WorkArtifact,
+} from './modules/sources/work-artifacts.js';
+
+function mapDomainError(error: unknown): never {
+  if (error instanceof UploadError) {
+    const payload = {
+      message: error.message,
+      code: error.code,
+      ...error.details,
+    };
+    if (error.code === 'NOT_FOUND') throw new NotFoundException(payload);
+    if (error.code === 'LIMIT_EXCEEDED')
+      throw new PayloadTooLargeException(payload);
+    if (error.code === 'CONFLICT' || error.code === 'ALREADY_COMPLETED')
+      throw new ConflictException(payload);
+    throw new BadRequestException(payload);
+  }
+  if (error instanceof MediaIntakeError) {
+    if (error.code === 'IDEMPOTENCY_CONFLICT')
+      throw new ConflictException(error.code);
+    throw new BadRequestException(error.code);
+  }
+  if (error instanceof MediaValidationError) {
+    throw new BadRequestException({ message: error.code, code: error.code });
+  }
+  if (error instanceof StageError) {
+    if (error.code === 'CHECKSUM_MISMATCH')
+      throw new ConflictException(error.code);
+    throw new BadRequestException(error.code);
+  }
+  if (error instanceof ObjectError) {
+    if (error.code === 'CONFLICT') throw new ConflictException(error.code);
+    throw new NotFoundException(error.code);
+  }
+  if (error instanceof S3ImportError) {
+    if (error.code === 'NOT_FOUND') throw new NotFoundException(error.code);
+    if (error.code === 'LIMIT_EXCEEDED')
+      throw new PayloadTooLargeException(error.code);
+    if (error.code === 'VERSION_MISMATCH')
+      throw new ConflictException(error.code);
+    throw new BadRequestException(error.code);
+  }
+  if (error instanceof S3SourceError) {
+    if (error.code === 'NOT_FOUND') throw new NotFoundException(error.code);
+    if (error.code === 'ABORTED') throw new ConflictException(error.code);
+    throw new BadGatewayException('S3 source unavailable');
+  }
+  if (error instanceof ClipProductionError) {
+    if (error.code === 'NOT_FOUND') throw new NotFoundException(error.code);
+    if (error.code === 'IDEMPOTENCY_CONFLICT')
+      throw new ConflictException(error.code);
+    if (error.code === 'CLIP_ENGINE_FAILED')
+      throw new BadGatewayException('clipyyy failed to produce a clip');
+    throw new BadRequestException(error.code);
+  }
+  if (error instanceof ClipEngineError) {
+    if (error.code === 'FORBIDDEN_MODEL')
+      throw new BadRequestException(error.code);
+    if (error.code === 'NOT_INSTALLED')
+      throw new ServiceUnavailableException('clipyyy is not installed');
+    if (error.code === 'TIMEOUT')
+      throw new BadGatewayException('clipyyy timed out');
+    if (error.code === 'CANCELLED')
+      throw new ConflictException('clipyyy was cancelled');
+    throw new BadGatewayException(`clipyyy failed: ${error.code}`);
+  }
+  throw error;
+}
+
+function artifactView(artifact: AcceptedObject) {
+  return {
+    id: artifact.id,
+    sha256: artifact.sha256,
+    sizeBytes: artifact.sizeBytes,
+    kind: artifact.kind ?? null,
+    mediaType: artifact.mediaType ?? null,
+  };
+}
+
+function linkView(link: WorkArtifact) {
+  return {
+    id: link.id,
+    workId: link.workId,
+    artifactId: link.artifactId,
+    role: link.role,
+    origin: link.origin,
+    originRef: link.originRef,
+    filename: link.filename,
+    actorId: link.actorId,
+    metadata: link.metadata,
+    createdAt: link.createdAt,
+  };
+}
+
+function mediaView(media: AcceptedMedia) {
+  return {
+    artifact: artifactView(media.artifact),
+    link: linkView(media.link),
+    reused: media.reused,
+    metadata: media.metadata,
+  };
+}
+
+function safeDownloadName(filename: string): string {
+  const fallback = filename.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 120);
+  return fallback || 'artifact.bin';
+}
+
+function contentDisposition(
+  kind: 'inline' | 'attachment',
+  filename: string,
+): string {
+  const encoded = encodeURIComponent(filename).replace(
+    /['()]/g,
+    (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+  return `${kind}; filename="${safeDownloadName(filename)}"; filename*=UTF-8''${encoded}`;
+}
+
+function parseBooleanEnv(
+  value: string | undefined,
+  label: string,
+  fallback: boolean,
+): boolean {
+  if (value === undefined) return fallback;
+  if (value.trim().toLowerCase() === 'true') return true;
+  if (value.trim().toLowerCase() === 'false') return false;
+  throw new Error(`${label} must be true or false`);
+}
 
 @Controller('health')
 class HealthController {
@@ -60,6 +233,12 @@ class WorksController {
     @Inject('WORKS') private readonly works: WorkRepository,
     @Inject('EXCHANGE') private readonly exchange: WorkExchange,
     @Inject('ARTIFACTS') private readonly artifacts: SqlArtifactRegistry,
+    @Inject('LINKS') private readonly links: SqlWorkArtifactRepository,
+    @Inject('UPLOADS') private readonly uploads: ChunkedUploadService,
+    @Inject('CLIPS') private readonly clips: ClipProductionService,
+    @Optional()
+    @Inject('S3_IMPORTER')
+    private readonly s3: S3MediaImporter | null,
   ) {}
   @Post() async create(
     @Req() request: IncomingMessage,
@@ -150,6 +329,275 @@ class WorksController {
       throw error;
     }
   }
+
+  @Get(':id/artifacts')
+  async listArtifacts(
+    @Req() request: IncomingMessage,
+    @Param('id') id: string,
+  ) {
+    const { actorId } = this.session.require(request);
+    if (!(await this.works.hasWork(id, actorId))) throw new NotFoundException();
+    const links = await this.links.list(id, actorId);
+    return links.map(({ artifact, link }) => ({
+      artifact: artifactView(artifact),
+      link: linkView(link),
+    }));
+  }
+
+  @Post(':id/uploads')
+  async createUpload(
+    @Req() request: IncomingMessage,
+    @Param('id') id: string,
+    @Body() body: { filename?: unknown; role?: unknown; sizeBytes?: unknown },
+  ) {
+    const { actorId } = this.session.require(request, true);
+    if (
+      !body ||
+      typeof body.filename !== 'string' ||
+      typeof body.role !== 'string' ||
+      !Number.isSafeInteger(body.sizeBytes)
+    )
+      throw new BadRequestException(
+        'filename, role and sizeBytes are required',
+      );
+    try {
+      return await this.uploads.create({
+        workId: id,
+        actorId,
+        filename: body.filename,
+        role: body.role as UploadRole,
+        sizeBytes: body.sizeBytes as number,
+      });
+    } catch (error) {
+      mapDomainError(error);
+    }
+  }
+
+  @Get(':id/uploads/:sessionId')
+  async getUpload(
+    @Req() request: IncomingMessage,
+    @Param('id') id: string,
+    @Param('sessionId') sessionId: string,
+  ) {
+    const { actorId } = this.session.require(request);
+    try {
+      const view = await this.uploads.get(sessionId, actorId);
+      if (view.workId !== id) throw new NotFoundException();
+      return view;
+    } catch (error) {
+      mapDomainError(error);
+    }
+  }
+
+  @Put(':id/uploads/:sessionId/chunks/:index')
+  async putUploadChunk(
+    @Req() request: IncomingMessage,
+    @Param('id') id: string,
+    @Param('sessionId') sessionId: string,
+    @Param('index') indexText: string,
+  ) {
+    const { actorId } = this.session.require(request, true);
+    if (!/^\d+$/.test(indexText))
+      throw new BadRequestException('invalid chunk index');
+    const index = Number(indexText);
+    if (!Number.isSafeInteger(index))
+      throw new BadRequestException('invalid chunk index');
+    const contentType = (
+      Array.isArray(request.headers['content-type'])
+        ? request.headers['content-type'][0]
+        : request.headers['content-type']
+    )
+      ?.split(';')[0]
+      ?.trim()
+      .toLowerCase();
+    if (contentType !== 'application/octet-stream')
+      throw new BadRequestException(
+        'chunk body must be application/octet-stream',
+      );
+
+    const rawLength = Array.isArray(request.headers['content-length'])
+      ? request.headers['content-length'][0]
+      : request.headers['content-length'];
+    let declaredSizeBytes: number | undefined;
+    if (rawLength !== undefined) {
+      if (!/^\d+$/.test(rawLength))
+        throw new BadRequestException('invalid content-length');
+      declaredSizeBytes = Number(rawLength);
+      if (!Number.isSafeInteger(declaredSizeBytes))
+        throw new BadRequestException('invalid content-length');
+    }
+    const rawSha = Array.isArray(request.headers['x-chunk-sha256'])
+      ? request.headers['x-chunk-sha256'][0]
+      : request.headers['x-chunk-sha256'];
+    const expectedSha256 = rawSha?.trim().toLowerCase();
+    if (expectedSha256 !== undefined && !/^[a-f0-9]{64}$/.test(expectedSha256))
+      throw new BadRequestException('invalid x-chunk-sha256');
+
+    const abort = new AbortController();
+    const onAborted = () => abort.abort();
+    const onClose = () => {
+      if (!request.complete) abort.abort();
+    };
+    request.once('aborted', onAborted);
+    request.once('close', onClose);
+    try {
+      const current = await this.uploads.get(sessionId, actorId);
+      if (current.workId !== id) throw new NotFoundException();
+      return await this.uploads.putChunk(sessionId, actorId, index, request, {
+        declaredSizeBytes,
+        expectedSha256,
+        signal: abort.signal,
+      });
+    } catch (error) {
+      mapDomainError(error);
+    } finally {
+      request.off('aborted', onAborted);
+      request.off('close', onClose);
+    }
+  }
+
+  @Post(':id/uploads/:sessionId/complete')
+  async completeUpload(
+    @Req() request: IncomingMessage,
+    @Param('id') id: string,
+    @Param('sessionId') sessionId: string,
+  ) {
+    const { actorId } = this.session.require(request, true);
+    try {
+      const current = await this.uploads.get(sessionId, actorId);
+      if (current.workId !== id) throw new NotFoundException();
+      const result = await this.uploads.complete(sessionId, actorId);
+      return {
+        session: result.session,
+        media: mediaView(result.media),
+      };
+    } catch (error) {
+      mapDomainError(error);
+    }
+  }
+
+  @Post(':id/imports/s3')
+  async importS3(
+    @Req() request: IncomingMessage,
+    @Param('id') id: string,
+    @Body()
+    body: {
+      bucket?: unknown;
+      key?: unknown;
+      versionId?: unknown;
+      expectedEtag?: unknown;
+      expectedSha256?: unknown;
+      role?: unknown;
+      filename?: unknown;
+    },
+  ) {
+    const { actorId } = this.session.require(request, true);
+    if (!this.s3)
+      throw new ServiceUnavailableException('S3 import is not configured');
+    if (
+      !body ||
+      typeof body.bucket !== 'string' ||
+      typeof body.key !== 'string' ||
+      typeof body.role !== 'string'
+    )
+      throw new BadRequestException('bucket, key and role are required');
+    for (const [label, value] of [
+      ['versionId', body.versionId],
+      ['expectedEtag', body.expectedEtag],
+      ['expectedSha256', body.expectedSha256],
+      ['filename', body.filename],
+    ] as const) {
+      if (value !== undefined && typeof value !== 'string')
+        throw new BadRequestException(`${label} must be a string`);
+    }
+    try {
+      const result: S3ImportResult = await this.s3.import({
+        workId: id,
+        actorId,
+        bucket: body.bucket,
+        key: body.key,
+        versionId: body.versionId as string | undefined,
+        expectedEtag: body.expectedEtag as string | undefined,
+        expectedSha256: body.expectedSha256 as string | undefined,
+        role: body.role as MediaRole,
+        filename: body.filename as string | undefined,
+      });
+      return {
+        ...mediaView(result),
+        source: result.source,
+      };
+    } catch (error) {
+      mapDomainError(error);
+    }
+  }
+
+  @Post(':id/clips')
+  async createClip(
+    @Req() request: IncomingMessage,
+    @Res({ passthrough: true }) response: ServerResponse,
+    @Param('id') id: string,
+    @Body()
+    body: {
+      sourceArtifactId?: unknown;
+      model?: unknown;
+      fallbackModel?: unknown;
+      idempotencyKey?: unknown;
+      options?: unknown;
+    },
+  ) {
+    const { actorId } = this.session.require(request, true);
+    if (
+      !body ||
+      typeof body.sourceArtifactId !== 'string' ||
+      !body.sourceArtifactId.trim()
+    )
+      throw new BadRequestException('sourceArtifactId required');
+    for (const [label, value] of [
+      ['model', body.model],
+      ['fallbackModel', body.fallbackModel],
+      ['idempotencyKey', body.idempotencyKey],
+    ] as const) {
+      if (value !== undefined && typeof value !== 'string')
+        throw new BadRequestException(`${label} must be a string`);
+    }
+    if (
+      body.options !== undefined &&
+      (body.options === null ||
+        typeof body.options !== 'object' ||
+        Array.isArray(body.options))
+    )
+      throw new BadRequestException('options must be an object');
+    const abort = new AbortController();
+    const onClose = () => {
+      if (!response.writableEnded) abort.abort();
+    };
+    response.once('close', onClose);
+    try {
+      const result = await this.clips.produce({
+        workId: id,
+        actorId,
+        sourceArtifactId: body.sourceArtifactId,
+        model: body.model as string | undefined,
+        fallbackModel: body.fallbackModel as string | undefined,
+        idempotencyKey: body.idempotencyKey as string | undefined,
+        options: body.options as Partial<ClipEngineOptions> | undefined,
+        signal: abort.signal,
+      });
+      return {
+        ...mediaView(result),
+        engine: result.engine,
+        runId: result.runId,
+        requestedModel: result.requestedModel,
+        model: result.model,
+        provider: result.provider,
+        cost: result.cost,
+      };
+    } catch (error) {
+      mapDomainError(error);
+    } finally {
+      response.off('close', onClose);
+    }
+  }
 }
 
 @Controller('api/v1/artifacts')
@@ -159,24 +607,25 @@ class ArtifactsController {
     @Inject('WORKS') private readonly works: WorkRepository,
     @Inject('ARTIFACTS') private readonly artifacts: SqlArtifactRegistry,
     @Inject('OBJECTS') private readonly objects: LocalAcceptedObjects,
+    @Inject('LINKS') private readonly links: SqlWorkArtifactRepository,
   ) {}
   private async permitted(request: IncomingMessage, id: string) {
     const { actorId } = this.session.require(request);
     if (!(await this.works.hasArtifactReference(actorId, id)))
       throw new NotFoundException();
-    const artifact = await this.artifacts.get(id);
+    const access = await this.links.findByArtifact(id, actorId);
+    const artifact = access?.artifact ?? (await this.artifacts.get(id));
     if (!artifact) throw new NotFoundException();
-    return artifact;
+    return { artifact, link: access?.link };
   }
   @Get(':id') async get(
     @Req() request: IncomingMessage,
     @Param('id') id: string,
   ) {
-    const artifact = await this.permitted(request, id);
+    const { artifact, link } = await this.permitted(request, id);
     return {
-      id: artifact.id,
-      sha256: artifact.sha256,
-      sizeBytes: artifact.sizeBytes,
+      ...artifactView(artifact),
+      link: link ? linkView(link) : null,
     };
   }
   @Get(':id/content') async content(
@@ -184,7 +633,7 @@ class ArtifactsController {
     @Param('id') id: string,
     @Res() response: ServerResponse,
   ): Promise<void> {
-    const artifact = await this.permitted(request, id);
+    const { artifact, link } = await this.permitted(request, id);
     let stream: Awaited<ReturnType<LocalAcceptedObjects['open']>>;
     try {
       const grant = await this.objects.grant(id, 60_000);
@@ -197,32 +646,156 @@ class ArtifactsController {
         throw new NotFoundException();
       throw error;
     }
-    response.setHeader('Content-Type', 'application/octet-stream');
+    const mediaType = artifact.mediaType ?? 'application/octet-stream';
+    const extension = (mediaType.split('/')[1] ?? 'bin').replace(
+      /[^a-z0-9]+/gi,
+      '',
+    );
+    const filename = link?.filename ?? `artifact.${extension || 'bin'}`;
+    const download =
+      new URL(request.url ?? '/', 'http://clipflow.local').searchParams.get(
+        'download',
+      ) === '1';
+    const inline =
+      !download &&
+      ['video', 'audio', 'image'].some((kind) =>
+        mediaType.startsWith(`${kind}/`),
+      );
+    response.setHeader('Content-Type', mediaType);
     response.setHeader('Content-Length', artifact.sizeBytes);
     response.setHeader('X-Content-Type-Options', 'nosniff');
     response.setHeader(
       'Content-Disposition',
-      'attachment; filename="artifact.bin"',
+      contentDisposition(inline ? 'inline' : 'attachment', filename),
     );
     await pipeline(stream, response);
   }
 }
 
 async function bootstrap(): Promise<void> {
-  const databaseUrl = process.env.DATABASE_URL;
-  const actorId = process.env.CLIPFLOW_OPERATOR_ID;
-  const token = process.env.CLIPFLOW_OPERATOR_TOKEN;
+  const env = process.env;
+  const databaseUrl = env.DATABASE_URL;
+  const actorId = env.CLIPFLOW_OPERATOR_ID;
+  const token = env.CLIPFLOW_OPERATOR_TOKEN;
   if (!databaseUrl || !actorId || !token)
     throw new Error(
       'DATABASE_URL, CLIPFLOW_OPERATOR_ID and CLIPFLOW_OPERATOR_TOKEN are required',
     );
+  const artifactDir = env.CLIPFLOW_ARTIFACT_DIR ?? '.clipflow/artifacts';
+  const stagingDir = env.CLIPFLOW_STAGING_DIR ?? '.clipflow/staging';
+  const uploadsDir = env.CLIPFLOW_UPLOAD_DIR ?? '.clipflow/uploads';
+  const jobsDir = env.CLIPFLOW_JOB_DIR ?? '.clipflow/jobs';
+  const modelCacheDir = env.CLIPFLOW_MODEL_CACHE_DIR ?? '.clipflow/models';
+  const maxUploadBytes = positiveInteger(
+    env.CLIPFLOW_MAX_UPLOAD_BYTES,
+    512 * 1024 * 1024,
+    'CLIPFLOW_MAX_UPLOAD_BYTES',
+  );
+  const chunkSizeBytes = positiveInteger(
+    env.CLIPFLOW_CHUNK_SIZE_BYTES,
+    Math.min(8 * 1024 * 1024, maxUploadBytes),
+    'CLIPFLOW_CHUNK_SIZE_BYTES',
+    maxUploadBytes,
+  );
+  const maxS3Bytes = positiveInteger(
+    env.CLIPFLOW_MAX_S3_BYTES,
+    2 * 1024 * 1024 * 1024,
+    'CLIPFLOW_MAX_S3_BYTES',
+  );
+  const ffprobeTimeoutMs = positiveInteger(
+    env.CLIPFLOW_FFPROBE_TIMEOUT_MS,
+    30_000,
+    'CLIPFLOW_FFPROBE_TIMEOUT_MS',
+  );
+  const ffmpegTimeoutMs = positiveInteger(
+    env.CLIPFLOW_FFMPEG_TIMEOUT_MS,
+    60_000,
+    'CLIPFLOW_FFMPEG_TIMEOUT_MS',
+  );
+  const clipyyyTimeoutMs = positiveInteger(
+    env.CLIPFLOW_CLIPYYY_TIMEOUT_MS,
+    30 * 60_000,
+    'CLIPFLOW_CLIPYYY_TIMEOUT_MS',
+    24 * 60 * 60_000,
+  );
+  const s3Endpoint = env.CLIPFLOW_S3_ENDPOINT?.trim();
+  const s3Region = env.CLIPFLOW_S3_REGION?.trim();
+  const s3AccessKeyId = env.CLIPFLOW_S3_ACCESS_KEY_ID?.trim();
+  const s3SecretAccessKey = env.CLIPFLOW_S3_SECRET_ACCESS_KEY?.trim();
+  if (
+    (s3Endpoint || s3Region || s3AccessKeyId || s3SecretAccessKey) &&
+    !(s3Endpoint && s3Region && s3AccessKeyId && s3SecretAccessKey)
+  )
+    throw new Error(
+      'CLIPFLOW_S3_ENDPOINT, CLIPFLOW_S3_REGION, CLIPFLOW_S3_ACCESS_KEY_ID and CLIPFLOW_S3_SECRET_ACCESS_KEY must be set together',
+    );
+  const s3TimeoutMs = positiveInteger(
+    env.CLIPFLOW_S3_TIMEOUT_MS,
+    60_000,
+    'CLIPFLOW_S3_TIMEOUT_MS',
+  );
+
   const db = postgres(databaseUrl);
   const session = new OperatorSession(actorId, token);
   const works = new WorkRepository(db);
   const artifacts = new SqlArtifactRegistry(db, 'video', 'video/mp4');
-  const objects = new LocalAcceptedObjects(
-    process.env.CLIPFLOW_ARTIFACT_DIR ?? '.',
-    artifacts,
+  const objects = new LocalAcceptedObjects(artifactDir, artifacts);
+  const links = new SqlWorkArtifactRepository(db);
+  const validator = new RoleMediaValidator(
+    new FfprobeMediaProbe(
+      env.CLIPFLOW_FFPROBE_BIN ?? 'ffprobe',
+      ffprobeTimeoutMs,
+    ),
+    new FfmpegDecoder(env.CLIPFLOW_FFMPEG_BIN ?? 'ffmpeg', ffmpegTimeoutMs),
+  );
+  const intake = new MediaIntake(validator, objects, links);
+  const uploads = new ChunkedUploadService(
+    new SqlUploadSessionRepository(db),
+    works,
+    links,
+    intake,
+    stagingDir,
+    uploadsDir,
+    { maxUploadBytes, chunkSizeBytes },
+  );
+  const s3Client =
+    s3Endpoint && s3Region && s3AccessKeyId && s3SecretAccessKey
+      ? new S3ObjectClient({
+          endpoint: s3Endpoint,
+          region: s3Region,
+          accessKeyId: s3AccessKeyId,
+          secretAccessKey: s3SecretAccessKey,
+          forcePathStyle: parseBooleanEnv(
+            env.CLIPFLOW_S3_FORCE_PATH_STYLE,
+            'CLIPFLOW_S3_FORCE_PATH_STYLE',
+            true,
+          ),
+          timeoutMs: s3TimeoutMs,
+        })
+      : null;
+  const s3Importer = s3Client
+    ? new S3MediaImporter(
+        s3Client,
+        works,
+        links,
+        intake,
+        stagingDir,
+        maxS3Bytes,
+      )
+    : null;
+  const clipyyy = new ClipyyyAdapter({
+    binaryPath: env.CLIPFLOW_CLIPYYY_BIN ?? 'clipyyy',
+    openRouterApiKey: env.OPENROUTER_API_KEY,
+    timeoutMs: clipyyyTimeoutMs,
+  });
+  const clips = new ClipProductionService(
+    clipyyy,
+    works,
+    links,
+    intake,
+    stagingDir,
+    jobsDir,
+    modelCacheDir,
   );
   const exchange = new WorkExchange(works, artifacts);
   @Module({
@@ -238,6 +811,10 @@ async function bootstrap(): Promise<void> {
       { provide: 'ARTIFACTS', useValue: artifacts },
       { provide: 'OBJECTS', useValue: objects },
       { provide: 'EXCHANGE', useValue: exchange },
+      { provide: 'LINKS', useValue: links },
+      { provide: 'UPLOADS', useValue: uploads },
+      { provide: 'CLIPS', useValue: clips },
+      ...(s3Importer ? [{ provide: 'S3_IMPORTER', useValue: s3Importer }] : []),
     ],
   })
   class AppModule {}

@@ -24,25 +24,176 @@ trap cleanup EXIT
 "${compose[@]}" up -d --wait --wait-timeout 120
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0001_works_artifacts.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0002_manual_results.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0003_work_artifacts.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0004_upload_sessions.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0001.sql
 db_host="$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${project}-postgres-1")"
-TEST_DATABASE_URL="postgres://clipflow:local-example-only-change-me@${db_host}:5432/clipflow" \
-  node --test dist/modules/pipeline/work.integration.test.js dist/modules/pipeline/exchange.integration.test.js dist/infrastructure/storage/sql-artifact-registry.integration.test.js
-api_port="$((31000 + $$ % 10000))"
-DATABASE_URL="postgres://clipflow:local-example-only-change-me@${db_host}:5432/clipflow" \
-  CLIPFLOW_OPERATOR_ID=operator-1 CLIPFLOW_OPERATOR_TOKEN=local-integration-token \
-  CLIPFLOW_ARTIFACT_DIR="$fixture_dir/objects" PORT="$api_port" \
-  node dist/main.js > "$fixture_dir/api.log" 2>&1 &
-api_pid="$!"
-for _ in {1..30}; do
-  if curl --silent --fail "http://127.0.0.1:${api_port}/health" >/dev/null; then break; fi
-  sleep 1
+minio_host="$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${project}-minio-1")"
+database_url="postgres://clipflow:local-example-only-change-me@${db_host}:5432/clipflow"
+
+ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i testsrc2=size=640x360:rate=25:duration=5 \
+  -f lavfi -i sine=frequency=440:sample_rate=48000:duration=5 \
+  -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -shortest \
+  "$fixture_dir/full.mp4"
+ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i testsrc2=size=320x180:rate=25:duration=2 \
+  -f lavfi -i sine=frequency=440:sample_rate=48000:duration=2 \
+  -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -shortest \
+  "$fixture_dir/short.mp4"
+ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i sine=frequency=440:sample_rate=48000:duration=2 \
+  -c:a pcm_s16le "$fixture_dir/audio.wav"
+ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i testsrc2=size=360x640:rate=25:duration=2 \
+  -f lavfi -i sine=frequency=440:sample_rate=48000:duration=2 \
+  -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -shortest \
+  -movflags +faststart "$fixture_dir/vertical.mp4"
+ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i testsrc2=size=320x180:rate=25:duration=2 \
+  -c:v libx264 -preset ultrafast -pix_fmt yuv420p "$fixture_dir/silent.mp4"
+ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i testsrc2=size=320x180:rate=25:duration=2 \
+  -f lavfi -i sine=frequency=440:sample_rate=48000:duration=2 \
+  -vf setsar=4/3 \
+  -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -shortest \
+  "$fixture_dir/sar.mp4"
+ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i color=c=red:s=64x64 -frames:v 1 "$fixture_dir/banner.png"
+printf '\x89PNG\r\n\x1a\ninvalid' > "$fixture_dir/broken.png"
+vertical_size="$(stat -c %s "$fixture_dir/vertical.mp4")"
+head -c "$((vertical_size * 2 / 3))" "$fixture_dir/vertical.mp4" > "$fixture_dir/broken-clip.mp4"
+
+fake_clipyyy_dir="$fixture_dir/fake-clipyyy"
+mkdir -p "$fake_clipyyy_dir"
+cp "$fixture_dir/vertical.mp4" "$fake_clipyyy_dir/vertical.mp4"
+cat > "$fake_clipyyy_dir/clipyyy" <<'SCRIPT'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "--version" ]]; then
+  printf 'clipyyy 0.1.0\n'
+  exit 0
+fi
+if [[ "${1:-}" != "clip" ]]; then
+  printf 'fake clipyyy supports only clip and --version\n' >&2
+  exit 2
+fi
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+printf '%s\n' "$@" > "$script_dir/args.txt"
+{
+  printf 'CLIPYYY_HOME=%s\n' "${CLIPYYY_HOME:-}"
+  printf 'CLIPYYY_LLM_MODEL=%s\n' "${CLIPYYY_LLM_MODEL:-}"
+  printf 'CLIPYYY_LLM_PROVIDER=%s\n' "${CLIPYYY_LLM_PROVIDER:-}"
+  printf 'CLIPYYY_WHISPER_MODEL=%s\n' "${CLIPYYY_WHISPER_MODEL:-}"
+} > "$script_dir/env.txt"
+source_path="${2:-}"
+if [[ -z "$source_path" || ! -f "$source_path" ]]; then
+  printf 'source file missing\n' >&2
+  exit 3
+fi
+shift 2
+out=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --out)
+      out="${2:-}"
+      shift 2
+      ;;
+    *)
+      shift
+      ;;
+  esac
 done
-curl --silent --fail "http://127.0.0.1:${api_port}/health" >/dev/null
+if [[ -z "$out" ]]; then
+  printf 'output directory missing\n' >&2
+  exit 4
+fi
+mkdir -p "$out"
+cp "$script_dir/vertical.mp4" "$out/clip-01.mp4"
+printf '{"run_id":"fake-run-1","status":"completed","clips":[{"id":"clip-1","rank":1,"status":"ready","title":"Тестовая сцена","post_title":"Заголовок","caption":"Русская подпись","hashtags":["#тест"],"start_seconds":0.5,"end_seconds":2.5,"duration_seconds":2.0,"file":"%s"}]}\n' "$out/clip-01.mp4"
+SCRIPT
+chmod 755 "$fake_clipyyy_dir/clipyyy"
+
+TEST_DATABASE_URL="$database_url" \
+  node --test dist/modules/pipeline/work.integration.test.js dist/modules/pipeline/exchange.integration.test.js dist/infrastructure/storage/sql-artifact-registry.integration.test.js
+TEST_DATABASE_URL="$database_url" \
+  TEST_MEDIA_FIXTURE="$fixture_dir/full.mp4" \
+  node --test dist/integration/sql-media-intake.integration.test.js
+TEST_S3_ENDPOINT="http://${minio_host}:9000" \
+  TEST_S3_REGION=us-east-1 \
+  TEST_S3_ACCESS_KEY=local-example-admin \
+  TEST_S3_SECRET_KEY=local-example-only-change-me \
+  node --test dist/infrastructure/storage/s3-object-client.integration.test.js
+TEST_MEDIA_FIXTURE="$fixture_dir/full.mp4" \
+  TEST_VERTICAL_FIXTURE="$fixture_dir/vertical.mp4" \
+  TEST_AUDIO_FIXTURE="$fixture_dir/audio.wav" \
+  TEST_SILENT_FIXTURE="$fixture_dir/silent.mp4" \
+  TEST_SAR_FIXTURE="$fixture_dir/sar.mp4" \
+  TEST_BANNER_FIXTURE="$fixture_dir/banner.png" \
+  TEST_BROKEN_PNG_FIXTURE="$fixture_dir/broken.png" \
+  TEST_BROKEN_CLIP_FIXTURE="$fixture_dir/broken-clip.mp4" \
+  node --test dist/integration/media-tools.integration.test.js
+
+api_port="$((31000 + $$ % 10000))"
+start_api() {
+  env -u OPENROUTER_API_KEY \
+    DATABASE_URL="$database_url" \
+    CLIPFLOW_OPERATOR_ID=operator-1 CLIPFLOW_OPERATOR_TOKEN=local-integration-token \
+    CLIPFLOW_ARTIFACT_DIR="$fixture_dir/objects" \
+    CLIPFLOW_STAGING_DIR="$fixture_dir/staging" \
+    CLIPFLOW_UPLOAD_DIR="$fixture_dir/uploads" \
+    CLIPFLOW_JOB_DIR="$fixture_dir/jobs" \
+    CLIPFLOW_MODEL_CACHE_DIR="$fixture_dir/models" \
+    CLIPFLOW_MAX_UPLOAD_BYTES=4194304 \
+    CLIPFLOW_CHUNK_SIZE_BYTES=65536 \
+    CLIPFLOW_MAX_S3_BYTES=4194304 \
+    CLIPFLOW_S3_ENDPOINT="http://${minio_host}:9000" \
+    CLIPFLOW_S3_REGION=us-east-1 \
+    CLIPFLOW_S3_ACCESS_KEY_ID=local-example-admin \
+    CLIPFLOW_S3_SECRET_ACCESS_KEY=local-example-only-change-me \
+    CLIPFLOW_S3_FORCE_PATH_STYLE=true \
+    CLIPFLOW_CLIPYYY_BIN="$fake_clipyyy_dir/clipyyy" \
+    PORT="$api_port" \
+    node dist/main.js >> "$fixture_dir/api.log" 2>&1 &
+  api_pid="$!"
+  for _ in {1..30}; do
+    if curl --silent --fail "http://127.0.0.1:${api_port}/health" >/dev/null; then break; fi
+    sleep 1
+  done
+  curl --silent --fail "http://127.0.0.1:${api_port}/health" >/dev/null
+}
+
+start_api
 TEST_API_URL="http://127.0.0.1:${api_port}" \
-  TEST_DATABASE_URL="postgres://clipflow:local-example-only-change-me@${db_host}:5432/clipflow" \
+  TEST_DATABASE_URL="$database_url" \
   TEST_OPERATOR_TOKEN=local-integration-token \
-  node --test dist/modules/access/api.integration.test.js
+  TEST_MEDIA_FIXTURE="$fixture_dir/full.mp4" \
+  TEST_SHORT_FIXTURE="$fixture_dir/short.mp4" \
+  TEST_AUDIO_FIXTURE="$fixture_dir/audio.wav" \
+  TEST_VERTICAL_FIXTURE="$fixture_dir/vertical.mp4" \
+  TEST_MAX_UPLOAD_BYTES=4194304 \
+  TEST_CLIPYYY_ARGS_FILE="$fake_clipyyy_dir/args.txt" \
+  TEST_CLIPYYY_ENV_FILE="$fake_clipyyy_dir/env.txt" \
+  TEST_STATE_FILE="$fixture_dir/state.json" \
+  TEST_S3_ENDPOINT="http://${minio_host}:9000" \
+  TEST_S3_REGION=us-east-1 \
+  TEST_S3_ACCESS_KEY=local-example-admin \
+  TEST_S3_SECRET_KEY=local-example-only-change-me \
+  node --test dist/modules/access/api.integration.test.js dist/integration/api-media.integration.test.js
+
+kill "$api_pid"
+wait "$api_pid" >/dev/null 2>&1 || true
+api_pid=""
+start_api
+TEST_API_URL="http://127.0.0.1:${api_port}" \
+  TEST_OPERATOR_TOKEN=local-integration-token \
+  TEST_STATE_FILE="$fixture_dir/state.json" \
+  TEST_MEDIA_FIXTURE="$fixture_dir/full.mp4" \
+  TEST_SHORT_FIXTURE="$fixture_dir/short.mp4" \
+  TEST_AUDIO_FIXTURE="$fixture_dir/audio.wav" \
+  TEST_VERTICAL_FIXTURE="$fixture_dir/vertical.mp4" \
+  node --test dist/integration/api-restart.integration.test.js
+
 web_port="$((41000 + $$ % 10000))"
 VITE_API_TARGET="http://127.0.0.1:${api_port}" \
   pnpm exec vite --host 127.0.0.1 --port "$web_port" > "$fixture_dir/web.log" 2>&1 &
@@ -56,10 +207,6 @@ test "$(curl --silent --output /dev/null --write-out '%{http_code}' "http://127.
 "${compose[@]}" ps --format json > "$fixture_dir/services.json"
 node -e 'const fs=require("node:fs"); const rows=fs.readFileSync(process.argv[1],"utf8").trim().split("\n").map(JSON.parse); if(rows.length!==3||rows.some(r=>r.Health!=="healthy"||r.Publishers?.some(p=>p.PublishedPort))) process.exit(1)' "$fixture_dir/services.json"
 
-ffmpeg -hide_banner -loglevel error -y \
-  -f lavfi -i testsrc2=size=320x180:rate=25:duration=2 \
-  -f lavfi -i sine=frequency=440:sample_rate=48000:duration=2 \
-  -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -shortest "$fixture_dir/smoke.mp4"
-ffprobe -v error -show_entries stream=codec_type -of csv=p=0 "$fixture_dir/smoke.mp4" > "$fixture_dir/streams.txt"
+ffprobe -v error -show_entries stream=codec_type -of csv=p=0 "$fixture_dir/short.mp4" > "$fixture_dir/streams.txt"
 test "$(wc -l < "$fixture_dir/streams.txt")" -eq 2
-ffmpeg -hide_banner -loglevel error -i "$fixture_dir/smoke.mp4" -f null -
+ffmpeg -hide_banner -loglevel error -i "$fixture_dir/short.mp4" -f null -
