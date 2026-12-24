@@ -38,6 +38,7 @@ async function applyMigrations(db: ReturnType<typeof postgres>): Promise<void> {
     'migrations/0002_manual_results.sql',
     'migrations/0003_work_artifacts.sql',
     'migrations/0004_upload_sessions.sql',
+    'migrations/0005_render_origin.sql',
   ]) {
     const migration = await readFile(file, 'utf8');
     for (const statement of migration
