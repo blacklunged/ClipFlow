@@ -50,6 +50,26 @@ test('builds exact half-open video and audio trims', () => {
   );
 });
 
+test('applies rotation once and preserves a square-pixel letterboxed frame', () => {
+  const rotated = {
+    ...probe,
+    streams: [
+      { ...probe.streams[0], rotationDegrees: 90, sampleAspectRatio: '4:3' },
+    ],
+  };
+  const filter = buildVideoFilter(
+    RENDER_PROFILES['vertical-360-preview'],
+    0,
+    1000,
+    rotated,
+  );
+  assert.match(filter, /transpose=clockwise/);
+  assert.equal((filter.match(/transpose=/g) ?? []).length, 1);
+  assert.match(filter, /setsar=1/);
+  assert.match(filter, /scale=360:640:force_original_aspect_ratio=decrease/);
+  assert.match(filter, /pad=360:640:\(ow-iw\)\/2:\(oh-ih\)\/2:color=black/);
+});
+
 test('rejects invalid render boundaries', async () => {
   const { ClipRenderer } = await import('./clip-renderer.js');
   await assert.rejects(
