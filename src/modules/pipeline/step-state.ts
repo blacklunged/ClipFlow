@@ -229,6 +229,70 @@ export class PipelineStepStateService {
     );
   }
 
+  async provideManualResult(
+    stepId: string,
+    resultRef: PipelineInputRef,
+    now: Date = requireClockValue(this.clock),
+  ): Promise<PipelineStepTransitionResult> {
+    if (!(now instanceof Date) || !Number.isFinite(now.getTime()))
+      throw new PipelineStepTransitionError('INVALID_TRANSITION');
+    const normalizedResultRef = parseInputRef(resultRef);
+
+    return this.db.begin(async (tx) => {
+      const row = await this.readStepForUpdate(tx, stepId);
+      if (!row) throw new PipelineStepTransitionError('STEP_NOT_FOUND');
+      const current = toView(row);
+
+      if (current.status === 'succeeded') {
+        if (
+          current.acceptedResultRef?.id === normalizedResultRef.id &&
+          current.acceptedResultRef.revision === normalizedResultRef.revision
+        )
+          return { step: current, missingInputRefs: [] };
+        throw new PipelineStepTransitionError('RESULT_ALREADY_ACCEPTED');
+      }
+      if (current.status === 'cancelled' || current.status === 'skipped')
+        throw new PipelineStepTransitionError('INVALID_TRANSITION');
+
+      if (
+        current.status !== 'waiting_manual' &&
+        current.status !== 'waiting_review'
+      )
+        await this.transitionInTransaction(
+          tx,
+          stepId,
+          { type: 'waiting_manual' },
+          now,
+        );
+
+      return this.transitionInTransaction(
+        tx,
+        stepId,
+        { type: 'succeed', resultRef: normalizedResultRef },
+        now,
+      );
+    });
+  }
+
+  async cancel(
+    stepId: string,
+    now: Date = requireClockValue(this.clock),
+  ): Promise<PipelineStepTransitionResult> {
+    if (!(now instanceof Date) || !Number.isFinite(now.getTime()))
+      throw new PipelineStepTransitionError('INVALID_TRANSITION');
+
+    return this.db.begin(async (tx) => {
+      const row = await this.readStepForUpdate(tx, stepId);
+      if (!row) throw new PipelineStepTransitionError('STEP_NOT_FOUND');
+      const current = toView(row);
+      if (current.status === 'cancelled')
+        return { step: current, missingInputRefs: [] };
+      if (current.status === 'succeeded' || current.status === 'skipped')
+        throw new PipelineStepTransitionError('INVALID_TRANSITION');
+      return this.transitionInTransaction(tx, stepId, { type: 'cancel' }, now);
+    });
+  }
+
   async transitionInTransaction(
     tx: TransactionSql,
     stepId: string,
@@ -237,15 +301,7 @@ export class PipelineStepStateService {
   ): Promise<PipelineStepTransitionResult> {
     if (!(now instanceof Date) || !Number.isFinite(now.getTime()))
       throw new PipelineStepTransitionError('INVALID_TRANSITION');
-    const rows = await tx<StepRow[]>`
-        SELECT s.id, s.run_id, s.stage, s.input_refs, s.mode, s.status,
-               s.active_attempt_id, s.next_attempt_at,
-               s.accepted_result_ref, r.work_id
-        FROM pipeline_steps s
-        JOIN pipeline_runs r ON r.id = s.run_id
-        WHERE s.id = ${stepId}
-        FOR UPDATE OF s`;
-    const row = rows[0];
+    const row = await this.readStepForUpdate(tx, stepId);
     if (!row) throw new PipelineStepTransitionError('STEP_NOT_FOUND');
     const current = toView(row);
     const target = nextStatus(current.status, command);
@@ -307,6 +363,21 @@ export class PipelineStepStateService {
       step: toView(updated[0]),
       missingInputRefs,
     };
+  }
+
+  private async readStepForUpdate(
+    tx: TransactionSql,
+    stepId: string,
+  ): Promise<StepRow | undefined> {
+    const rows = await tx<StepRow[]>`
+        SELECT s.id, s.run_id, s.stage, s.input_refs, s.mode, s.status,
+               s.active_attempt_id, s.next_attempt_at,
+               s.accepted_result_ref, r.work_id
+        FROM pipeline_steps s
+        JOIN pipeline_runs r ON r.id = s.run_id
+        WHERE s.id = ${stepId}
+        FOR UPDATE OF s`;
+    return rows[0];
   }
 
   private async findMissingInputs(
