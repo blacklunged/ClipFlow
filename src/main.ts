@@ -26,7 +26,14 @@ import {
 } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import postgres from 'postgres';
-import { apiPort, positiveInteger } from './config.js';
+import {
+  apiPort,
+  positiveInteger,
+  remoteSourceConfig,
+  sourceUrlKey,
+  sourceUrlKeyId,
+} from './config.js';
+import { HttpsSourceUrlNormalizer } from './infrastructure/http/source-url.js';
 import { ClipyyyAdapter } from './infrastructure/media/clipyyy-adapter.js';
 import { FfmpegClipRenderer } from './infrastructure/media/ffmpeg-clip-renderer.js';
 import { FfmpegDecoder } from './infrastructure/media/ffmpeg-decoder.js';
@@ -46,6 +53,10 @@ import { S3ObjectClient } from './infrastructure/storage/s3-object-client.js';
 import { SqlArtifactRegistry } from './infrastructure/storage/sql-artifact-registry.js';
 import { SqlHighlightRepository } from './infrastructure/storage/sql-highlight-repository.js';
 import { SqlHighlightSourceCatalog } from './infrastructure/storage/sql-highlight-source-catalog.js';
+import {
+  AesGcmSourceCredentialCodec,
+  SqlSourceRepository,
+} from './infrastructure/storage/sql-source-repository.js';
 import { SqlUploadSessionRepository } from './infrastructure/storage/sql-upload-session-repository.js';
 import { SqlWorkArtifactRepository } from './infrastructure/storage/sql-work-artifact-repository.js';
 import { OperatorSession } from './modules/access/session.js';
@@ -110,6 +121,20 @@ import {
   S3MediaImporter,
   S3SourceError,
 } from './modules/sources/s3-import.js';
+import { GenericHttpsDirectAdapter } from './modules/sources/adapters/generic-https-direct.js';
+import {
+  UnknownServiceAdapter,
+  UnsupportedPageAdapter,
+} from './modules/sources/adapters/unsupported-page.js';
+import {
+  parseCreateRemoteSourceRequest,
+  SourceRequestError,
+} from './contracts/source.js';
+import {
+  RemoteSourceError,
+  RemoteSourceService,
+  SourceAdapterRegistry,
+} from './modules/sources/remote-source.js';
 import { StageError } from './modules/sources/stage-object.js';
 import type {
   MediaRole,
@@ -117,6 +142,23 @@ import type {
 } from './modules/sources/work-artifacts.js';
 
 function mapDomainError(error: unknown): never {
+  if (error instanceof SourceRequestError)
+    throw new BadRequestException({
+      message: error.code,
+      code: error.code,
+      field: error.field,
+    });
+  if (error instanceof RemoteSourceError) {
+    const payload = { message: error.code, code: error.code };
+    if (error.code === 'SOURCE_NOT_FOUND') throw new NotFoundException(payload);
+    if (error.code === 'SOURCE_IDEMPOTENCY_CONFLICT')
+      throw new ConflictException(payload);
+    if (error.code === 'SOURCE_NOT_CONFIGURED')
+      throw new ServiceUnavailableException(payload);
+    if (error.code === 'SOURCE_LIMIT_EXCEEDED')
+      throw new PayloadTooLargeException(payload);
+    throw new BadRequestException(payload);
+  }
   if (error instanceof PipelineRunConflict)
     throw new ConflictException(error.message);
   if (error instanceof HighlightRevisionConflict)
@@ -347,6 +389,8 @@ class WorksController {
     @Inject('COPY') private readonly copy: BackgroundCopyService,
     @Inject('BACKGROUND_RENDERS')
     private readonly backgroundRenders: BackgroundRenderService,
+    @Inject('REMOTE_SOURCES')
+    private readonly remoteSources: RemoteSourceService,
     @Inject('HIGHLIGHTS') private readonly highlights: HighlightService,
     @Inject('HIGHLIGHT_FRAMES')
     private readonly highlightFrames: HighlightFrameService,
@@ -375,6 +419,54 @@ class WorksController {
     const work = await this.works.get(id, actorId);
     if (!work) throw new NotFoundException();
     return work;
+  }
+
+  @Post(':id/sources')
+  async createSource(
+    @Req() request: IncomingMessage,
+    @Res({ passthrough: true }) response: ServerResponse,
+    @Param('id') id: string,
+    @Body() body: unknown,
+  ) {
+    const { actorId } = this.session.require(request, true);
+    const rawIdempotencyKey = request.headers['idempotency-key'];
+    const idempotencyHeader = Array.isArray(rawIdempotencyKey)
+      ? rawIdempotencyKey[0]
+      : rawIdempotencyKey;
+    try {
+      const parsed = parseCreateRemoteSourceRequest(body, idempotencyHeader);
+      const result = await this.remoteSources.create(id, actorId, parsed);
+      response.statusCode = result.statusCode;
+      if (result.source.statusUrl)
+        response.setHeader('Location', result.source.statusUrl);
+      return result.source;
+    } catch (error) {
+      mapDomainError(error);
+    }
+  }
+
+  @Get(':id/sources')
+  async listSources(@Req() request: IncomingMessage, @Param('id') id: string) {
+    const { actorId } = this.session.require(request);
+    try {
+      return await this.remoteSources.list(id, actorId);
+    } catch (error) {
+      mapDomainError(error);
+    }
+  }
+
+  @Get(':id/sources/:sourceId')
+  async getSource(
+    @Req() request: IncomingMessage,
+    @Param('id') id: string,
+    @Param('sourceId') sourceId: string,
+  ) {
+    const { actorId } = this.session.require(request);
+    try {
+      return await this.remoteSources.get(id, sourceId, actorId);
+    } catch (error) {
+      mapDomainError(error);
+    }
   }
 
   @Get(':id/highlights')
@@ -1061,6 +1153,7 @@ async function bootstrap(): Promise<void> {
     60_000,
     'CLIPFLOW_S3_TIMEOUT_MS',
   );
+  const remoteConfig = remoteSourceConfig(env);
 
   const db = postgres(databaseUrl);
   const session = new OperatorSession(actorId, token);
@@ -1168,6 +1261,24 @@ async function bootstrap(): Promise<void> {
   const runs = new PipelineRunService(db);
   const copy = new BackgroundCopyService(uploads, runs);
   const backgroundRenders = new BackgroundRenderService(renders, runs);
+  const sourceCredentials = new AesGcmSourceCredentialCodec({
+    key: sourceUrlKey(env),
+    keyId: sourceUrlKeyId(env),
+  });
+  const sourceRepository = new SqlSourceRepository(db, sourceCredentials);
+  const remoteSources = new RemoteSourceService(
+    works,
+    sourceRepository,
+    new SourceAdapterRegistry([
+      new GenericHttpsDirectAdapter(),
+      new UnsupportedPageAdapter(),
+      new UnknownServiceAdapter(),
+    ]),
+    new HttpsSourceUrlNormalizer(),
+    sourceRepository,
+    () => new Date(),
+    remoteConfig.credentialTtlMs,
+  );
   const exchange = new WorkExchange(works, artifacts);
   @Module({
     controllers: [
@@ -1190,6 +1301,7 @@ async function bootstrap(): Promise<void> {
       { provide: 'RUNS', useValue: runs },
       { provide: 'COPY', useValue: copy },
       { provide: 'BACKGROUND_RENDERS', useValue: backgroundRenders },
+      { provide: 'REMOTE_SOURCES', useValue: remoteSources },
       { provide: 'HIGHLIGHTS', useValue: highlights },
       { provide: 'HIGHLIGHT_FRAMES', useValue: highlightFrames },
       ...(s3Importer ? [{ provide: 'S3_IMPORTER', useValue: s3Importer }] : []),
