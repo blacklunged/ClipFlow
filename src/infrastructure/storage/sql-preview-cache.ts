@@ -104,6 +104,7 @@ export class SqlPreviewCache implements PreviewCacheRepository {
     const rows = await this.sql<PreviewRow[]>`
       ${selectPreview(this.sql)}
       where cache_key = ${cacheKey} and state = 'ready'
+        and (expires_at is null or expires_at > now())
       limit 1
     `;
     return rows[0] ? toRecord(rows[0]) : undefined;
@@ -113,6 +114,7 @@ export class SqlPreviewCache implements PreviewCacheRepository {
     const rows = await this.sql<PreviewRow[]>`
       ${selectPreview(this.sql)}
       where id = ${id} and state = 'ready'
+        and (expires_at is null or expires_at > now())
       limit 1
     `;
     return rows[0] ? toRecord(rows[0]) : undefined;
@@ -121,33 +123,85 @@ export class SqlPreviewCache implements PreviewCacheRepository {
   async insertReady(
     record: PreviewCacheRecord,
   ): Promise<PreviewCacheInsertResult> {
-    const rows = await this.sql<{ id: string }[]>`
-      insert into media_previews
-        (id, work_id, source_artifact_id, source_sha256, kind, cache_key,
-         storage_key, media_type, size_bytes, offset_ms, duration_ms, width,
-         height, quality_profile, extractor_version, video_bitrate_kbps,
-         audio_bitrate_kbps, has_audio, sha256, etag, state, expires_at,
-         created_at)
-      values
-        (${record.id}, ${record.workId}, ${record.sourceArtifactId},
-         ${record.sourceSha256}, ${record.kind}, ${record.cacheKey},
-         ${record.storageKey}, ${record.mediaType}, ${record.sizeBytes},
-         ${record.offsetMs}, ${record.durationMs}, ${record.width},
-         ${record.height}, ${record.qualityProfile}, ${record.extractorVersion},
-         ${record.videoBitrateKbps}, ${record.audioBitrateKbps},
-         ${record.hasAudio}, ${record.sha256}, ${record.etag}, ${record.state},
-         ${record.expiresAt}, ${record.createdAt})
-      on conflict (cache_key) do nothing
-      returning id
+    const rows = await this.sql<Array<PreviewRow & { inserted: boolean }>>`
+      with upserted as (
+        insert into media_previews
+          (id, work_id, source_artifact_id, source_sha256, kind, cache_key,
+           storage_key, media_type, size_bytes, offset_ms, duration_ms, width,
+           height, quality_profile, extractor_version, video_bitrate_kbps,
+           audio_bitrate_kbps, has_audio, sha256, etag, state, expires_at,
+           created_at)
+        values
+          (${record.id}, ${record.workId}, ${record.sourceArtifactId},
+           ${record.sourceSha256}, ${record.kind}, ${record.cacheKey},
+           ${record.storageKey}, ${record.mediaType}, ${record.sizeBytes},
+           ${record.offsetMs}, ${record.durationMs}, ${record.width},
+           ${record.height}, ${record.qualityProfile}, ${record.extractorVersion},
+           ${record.videoBitrateKbps}, ${record.audioBitrateKbps},
+           ${record.hasAudio}, ${record.sha256}, ${record.etag}, ${record.state},
+           ${record.expiresAt}, ${record.createdAt})
+        on conflict (cache_key) do update
+        set
+          id = excluded.id,
+          work_id = excluded.work_id,
+          source_artifact_id = excluded.source_artifact_id,
+          source_sha256 = excluded.source_sha256,
+          kind = excluded.kind,
+          storage_key = excluded.storage_key,
+          media_type = excluded.media_type,
+          size_bytes = excluded.size_bytes,
+          offset_ms = excluded.offset_ms,
+          duration_ms = excluded.duration_ms,
+          width = excluded.width,
+          height = excluded.height,
+          quality_profile = excluded.quality_profile,
+          extractor_version = excluded.extractor_version,
+          video_bitrate_kbps = excluded.video_bitrate_kbps,
+          audio_bitrate_kbps = excluded.audio_bitrate_kbps,
+          has_audio = excluded.has_audio,
+          sha256 = excluded.sha256,
+          etag = excluded.etag,
+          state = excluded.state,
+          expires_at = excluded.expires_at,
+          created_at = excluded.created_at
+        where media_previews.expires_at is not null
+          and media_previews.expires_at <= now()
+        returning id, work_id as "workId",
+          source_artifact_id as "sourceArtifactId",
+          source_sha256 as "sourceSha256", kind,
+          cache_key as "cacheKey", storage_key as "storageKey",
+          media_type as "mediaType", size_bytes as "sizeBytes",
+          offset_ms as "offsetMs", duration_ms as "durationMs", width, height,
+          quality_profile as "qualityProfile",
+          extractor_version as "extractorVersion",
+          video_bitrate_kbps as "videoBitrateKbps",
+          audio_bitrate_kbps as "audioBitrateKbps",
+          has_audio as "hasAudio", sha256, etag, state,
+          expires_at as "expiresAt", created_at as "createdAt",
+          true as inserted
+      )
+      select * from upserted
+      union all
+      select id, work_id as "workId", source_artifact_id as "sourceArtifactId",
+        source_sha256 as "sourceSha256", kind, cache_key as "cacheKey",
+        storage_key as "storageKey", media_type as "mediaType",
+        size_bytes as "sizeBytes", offset_ms as "offsetMs",
+        duration_ms as "durationMs", width, height,
+        quality_profile as "qualityProfile",
+        extractor_version as "extractorVersion",
+        video_bitrate_kbps as "videoBitrateKbps",
+        audio_bitrate_kbps as "audioBitrateKbps", has_audio as "hasAudio",
+        sha256, etag, state, expires_at as "expiresAt",
+        created_at as "createdAt", false as inserted
+      from media_previews
+      where cache_key = ${record.cacheKey} and state = 'ready'
+        and (expires_at is null or expires_at > now())
+        and not exists (select 1 from upserted)
+      limit 1
     `;
-    if (rows[0]) {
-      const inserted = await this.findById(rows[0].id);
-      if (!inserted) throw new Error('PREVIEW_CACHE_INSERT_LOST');
-      return { record: inserted, inserted: true };
-    }
-    const existing = await this.findByCacheKey(record.cacheKey);
-    if (!existing) throw new Error('PREVIEW_CACHE_CONFLICT');
-    return { record: existing, inserted: false };
+    const row = rows[0];
+    if (!row) throw new Error('PREVIEW_CACHE_INSERT_LOST');
+    return { record: toRecord(row), inserted: row.inserted };
   }
 }
 
@@ -178,11 +232,44 @@ export class PreviewStorageKeyError extends Error {
   }
 }
 
+type DirectorySync = (directory: string) => Promise<void>;
+
+const UNSUPPORTED_DIRECTORY_SYNC_CODES = new Set([
+  'EBADF',
+  'EISDIR',
+  'EINVAL',
+  'ENOSYS',
+  'ENOTSUP',
+  'EOPNOTSUPP',
+  'EPERM',
+]);
+
+async function syncDirectory(directory: string): Promise<void> {
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(directory, 'r');
+    await handle.sync();
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (typeof code === 'string' && UNSUPPORTED_DIRECTORY_SYNC_CODES.has(code))
+      return;
+    throw error;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+export interface FilePreviewBlobStoreOptions {
+  readonly syncDirectory?: DirectorySync;
+}
+
 export class FilePreviewBlobStore implements PreviewBlobStorage {
   private readonly rootDirectory: string;
+  private readonly syncDirectory: DirectorySync;
 
-  constructor(directory: string) {
+  constructor(directory: string, options: FilePreviewBlobStoreOptions = {}) {
     this.rootDirectory = resolve(directory);
+    this.syncDirectory = options.syncDirectory ?? syncDirectory;
   }
 
   async write(key: string, bytes: Uint8Array): Promise<StoredPreviewBlob> {
@@ -241,6 +328,7 @@ export class FilePreviewBlobStore implements PreviewBlobStorage {
     const handle = await open(temporary, 'wx', 0o600);
     const hash = createHash('sha256');
     let sizeBytes = 0;
+    let linked = false;
     try {
       for await (const chunk of chunks) {
         if (!(chunk instanceof Uint8Array))
@@ -254,11 +342,14 @@ export class FilePreviewBlobStore implements PreviewBlobStorage {
       await handle.sync();
       await handle.close();
       await link(temporary, target);
+      linked = true;
+      await this.syncDirectory(parent);
       await unlink(temporary);
       return { sizeBytes, sha256: hash.digest('hex') };
     } catch (error) {
       await handle.close().catch(() => undefined);
       await unlink(temporary).catch(() => undefined);
+      if (linked) await unlink(target).catch(() => undefined);
       throw error;
     }
   }

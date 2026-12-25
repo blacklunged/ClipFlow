@@ -29,10 +29,12 @@ import {
   type PreviewSource,
   type PreviewSourceCatalog,
   type PreviewWorkAccess,
+  isPreviewCacheExpired,
   quotedEtag,
+  resolvePreviewCacheTtlMs,
   type SourceFrameMedia,
 } from './preview-media.js';
-import { SingleFlight } from './single-flight.js';
+import { SingleFlight, type SingleFlightOutcome } from './single-flight.js';
 
 const FRAME_INDEX_PROFILE = 'source-vfr-index';
 
@@ -45,6 +47,7 @@ export interface SourcePreviewServiceDependencies {
   readonly singleFlight?: SingleFlight;
   readonly newId?: () => string;
   readonly now?: () => Date;
+  readonly cacheTtlMs?: number;
 }
 
 export interface SourcePreviewFrameResult extends PreviewFrameMetadata {
@@ -78,11 +81,13 @@ export class SourcePreviewService {
   private readonly singleFlight: SingleFlight;
   private readonly newId: () => string;
   private readonly now: () => Date;
+  private readonly cacheTtlMs: number;
 
   constructor(private readonly dependencies: SourcePreviewServiceDependencies) {
     this.singleFlight = dependencies.singleFlight ?? new SingleFlight();
     this.newId = dependencies.newId ?? (() => `preview-${randomUUID()}`);
     this.now = dependencies.now ?? (() => new Date());
+    this.cacheTtlMs = resolvePreviewCacheTtlMs(dependencies.cacheTtlMs);
   }
 
   async frame(input: PreviewFrameInput): Promise<SourcePreviewFrameResult> {
@@ -214,9 +219,16 @@ export class SourcePreviewService {
     const record = await this.dependencies.cache.findById(previewId);
     if (
       !record ||
-      record.workId !== workId ||
+      isPreviewCacheExpired(record, this.now().getTime()) ||
       (record.kind !== 'frame' && record.kind !== 'thumbnail')
     )
+      throw new PreviewError('PREVIEW_NOT_FOUND');
+    const source = await this.dependencies.sources.findVideo(
+      workId,
+      record.sourceArtifactId,
+      actorId,
+    );
+    if (!source || source.sha256 !== record.sourceSha256)
       throw new PreviewError('PREVIEW_NOT_FOUND');
     return this.contentResource(record);
   }
@@ -240,13 +252,14 @@ export class SourcePreviewService {
         timestampMs: selected.timestampMs,
       },
     });
-    const existing = await this.dependencies.cache.findByCacheKey(cacheKey);
+    const existing = await this.activeCachedRecord(cacheKey);
     if (existing) return { record: existing, cached: true };
 
-    const outcome = await this.singleFlight.run(
+    const outcome = await this.runSingleFlight(
       `preview-asset:${cacheKey}`,
-      async () => {
-        const repeated = await this.dependencies.cache.findByCacheKey(cacheKey);
+      signal,
+      async (sharedSignal) => {
+        const repeated = await this.activeCachedRecord(cacheKey);
         if (repeated) return { record: repeated, cached: true as const };
         const kind = maxHeight === null ? 'frame' : 'thumbnail';
         let generated: Awaited<ReturnType<SourceFrameMedia['extractFrame']>>;
@@ -256,10 +269,14 @@ export class SourcePreviewService {
             frame: selected,
             maxWidth,
             maxHeight,
-            signal,
+            signal: sharedSignal,
           });
         } catch (error) {
-          this.rethrowMediaError(error, signal, 'FRAME_EXTRACTION_FAILED');
+          this.rethrowMediaError(
+            error,
+            sharedSignal,
+            'FRAME_EXTRACTION_FAILED',
+          );
         }
         const id = this.newId();
         const storageKey = `${kind}/${cacheKey}/${id}.jpg`;
@@ -276,6 +293,7 @@ export class SourcePreviewService {
         } finally {
           await generated.cleanup().catch(() => undefined);
         }
+        const createdAt = this.now();
         const record: PreviewCacheRecord = {
           id,
           workId,
@@ -298,8 +316,10 @@ export class SourcePreviewService {
           sha256: stored.sha256,
           etag: quotedEtag(stored.sha256),
           state: 'ready',
-          expiresAt: null,
-          createdAt: this.now().toISOString(),
+          expiresAt: new Date(
+            createdAt.getTime() + this.cacheTtlMs,
+          ).toISOString(),
+          createdAt: createdAt.toISOString(),
         };
         try {
           const saved = await this.dependencies.cache.insertReady(record);
@@ -336,19 +356,27 @@ export class SourcePreviewService {
       profile: FRAME_INDEX_PROFILE,
       params: {},
     });
-    const existing = await this.dependencies.cache.findByCacheKey(cacheKey);
+    const existing = await this.activeCachedRecord(cacheKey);
     if (existing) return this.readFrameIndexRecord(existing);
 
-    const outcome = await this.singleFlight.run(
+    const outcome = await this.runSingleFlight(
       `frame-index:${cacheKey}`,
-      async () => {
-        const repeated = await this.dependencies.cache.findByCacheKey(cacheKey);
+      signal,
+      async (sharedSignal) => {
+        const repeated = await this.activeCachedRecord(cacheKey);
         if (repeated) return this.readFrameIndexRecord(repeated);
         let index: FrameIndex;
         try {
-          index = await this.dependencies.media.readFrameIndex(source, signal);
+          index = await this.dependencies.media.readFrameIndex(
+            source,
+            sharedSignal,
+          );
         } catch (error) {
-          this.rethrowMediaError(error, signal, 'FRAME_EXTRACTION_FAILED');
+          this.rethrowMediaError(
+            error,
+            sharedSignal,
+            'FRAME_EXTRACTION_FAILED',
+          );
         }
         let bytes: Buffer;
         try {
@@ -368,6 +396,7 @@ export class SourcePreviewService {
             reason: error instanceof Error ? error.message : 'write_failed',
           });
         }
+        const createdAt = this.now();
         const record: PreviewCacheRecord = {
           id,
           workId,
@@ -390,8 +419,10 @@ export class SourcePreviewService {
           sha256: stored.sha256,
           etag: quotedEtag(stored.sha256),
           state: 'ready',
-          expiresAt: null,
-          createdAt: this.now().toISOString(),
+          expiresAt: new Date(
+            createdAt.getTime() + this.cacheTtlMs,
+          ).toISOString(),
+          createdAt: createdAt.toISOString(),
         };
         try {
           const saved = await this.dependencies.cache.insertReady(record);
@@ -489,6 +520,29 @@ export class SourcePreviewService {
     );
     if (!source) throw new PreviewError('SOURCE_NOT_FOUND');
     return source;
+  }
+
+  private async activeCachedRecord(
+    cacheKey: string,
+  ): Promise<PreviewCacheRecord | undefined> {
+    const record = await this.dependencies.cache.findByCacheKey(cacheKey);
+    if (!record) return undefined;
+    return isPreviewCacheExpired(record, this.now().getTime())
+      ? undefined
+      : record;
+  }
+
+  private async runSingleFlight<T>(
+    key: string,
+    signal: AbortSignal | undefined,
+    operation: (sharedSignal: AbortSignal) => Promise<T> | T,
+  ): Promise<SingleFlightOutcome<T>> {
+    try {
+      return await this.singleFlight.run(key, operation, { signal });
+    } catch (error) {
+      if (signal?.aborted) throw new PreviewError('ABORTED');
+      throw error;
+    }
   }
 
   private validateFrameInput(input: PreviewFrameInput): void {

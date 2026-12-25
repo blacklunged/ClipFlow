@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { test } from 'node:test';
 import {
+  PREVIEW_CACHE_MAX_TTL_MS,
   SOURCE_WINDOW_MAX_DURATION_MS,
   SOURCE_WINDOW_MIN_DURATION_MS,
 } from '../../../contracts/preview.js';
@@ -54,25 +55,56 @@ class MemoryStorage implements PreviewBlobStorage {
 class MemoryCache implements PreviewCacheRepository {
   private readonly byKey = new Map<string, PreviewCacheRecord>();
   private readonly byId = new Map<string, PreviewCacheRecord>();
+  rejectNextInsert = false;
+
+  constructor(private readonly nowMs: () => number = Date.now) {}
+
+  private active(record: PreviewCacheRecord): boolean {
+    return (
+      record.expiresAt === null || Date.parse(record.expiresAt) > this.nowMs()
+    );
+  }
+
+  private removeExpired(record: PreviewCacheRecord): void {
+    if (this.active(record)) return;
+    this.byKey.delete(record.cacheKey);
+    this.byId.delete(record.id);
+  }
 
   async findByCacheKey(
     cacheKey: string,
   ): Promise<PreviewCacheRecord | undefined> {
-    return this.byKey.get(cacheKey);
+    const record = this.byKey.get(cacheKey);
+    if (!record) return undefined;
+    this.removeExpired(record);
+    return this.active(record) ? record : undefined;
   }
 
   async findById(id: string): Promise<PreviewCacheRecord | undefined> {
-    return this.byId.get(id);
+    const record = this.byId.get(id);
+    if (!record) return undefined;
+    this.removeExpired(record);
+    return this.active(record) ? record : undefined;
   }
 
   async insertReady(
     record: PreviewCacheRecord,
   ): Promise<PreviewCacheInsertResult> {
+    if (this.rejectNextInsert) {
+      this.rejectNextInsert = false;
+      throw new Error('cache insert failed');
+    }
     const existing = this.byKey.get(record.cacheKey);
-    if (existing) return { record: existing, inserted: false };
+    if (existing && this.active(existing))
+      return { record: existing, inserted: false };
+    if (existing) this.removeExpired(existing);
     this.byKey.set(record.cacheKey, record);
     this.byId.set(record.id, record);
     return { record, inserted: true };
+  }
+
+  get size(): number {
+    return this.byKey.size;
   }
 }
 
@@ -114,6 +146,61 @@ class FakeWindowMedia implements SourceWindowMedia {
   }
 }
 
+class ControlledWindowMedia implements SourceWindowMedia {
+  readonly generatorVersion = 'controlled-window-v1';
+  readonly signals: AbortSignal[] = [];
+  readonly started: Promise<void>;
+  runs = 0;
+  private resolveStarted!: () => void;
+  private resolveGate!: () => void;
+  private readonly gate: Promise<void>;
+
+  constructor(private readonly rootDirectory: string) {
+    this.gate = new Promise((resolve) => {
+      this.resolveGate = resolve;
+    });
+    this.started = new Promise((resolve) => {
+      this.resolveStarted = resolve;
+    });
+  }
+
+  release(): void {
+    this.resolveGate();
+  }
+
+  async generate(
+    request: SourceWindowGenerationRequest,
+  ): Promise<GeneratedWindowFile> {
+    this.runs += 1;
+    if (request.signal) this.signals.push(request.signal);
+    this.resolveStarted();
+    await Promise.race([
+      this.gate,
+      new Promise<never>((_resolve, reject) => {
+        if (request.signal?.aborted) reject(new Error('aborted'));
+        request.signal?.addEventListener(
+          'abort',
+          () => reject(new Error('aborted')),
+          { once: true },
+        );
+      }),
+    ]);
+    const directory = await mkdtemp(join(this.rootDirectory, 'generated-'));
+    const filePath = join(directory, 'window.mp4');
+    await writeFile(filePath, Buffer.from('controlled-window'));
+    return {
+      filePath,
+      width: 640,
+      height: 360,
+      mediaType: 'video/mp4',
+      hasAudio: true,
+      videoBitrateKbps: 400,
+      audioBitrateKbps: 96,
+      cleanup: () => rm(directory, { recursive: true, force: true }),
+    };
+  }
+}
+
 function source(
   sha256 = 'a'.repeat(64),
   durationMs: number | null = 60_000,
@@ -131,10 +218,10 @@ function source(
   };
 }
 
-async function setup() {
+async function setup(nowMs: () => number = Date.now) {
   const root = await mkdtemp(join(tmpdir(), 'clipflow-window-service-'));
   const storage = new MemoryStorage();
-  const cache = new MemoryCache();
+  const cache = new MemoryCache(nowMs);
   let id = 0;
   return { root, storage, cache, newId: () => `window-${++id}` };
 }
@@ -388,6 +475,270 @@ test('keeps source checksum isolation and reports absent audio', async () => {
     });
     assert.notEqual(first.previewId, second.previewId);
     assert.equal(media.runs, 2);
+  } finally {
+    await rm(state.root, { recursive: true, force: true });
+  }
+});
+
+test('reuses shared artifact windows across works with per-work source access', async () => {
+  const state = await setup();
+  try {
+    const media = new FakeWindowMedia(state.root);
+    const service = new SourceWindowService({
+      workAccess: {
+        hasWork: async (workId, actorId) =>
+          ['work-1', 'work-2'].includes(workId) && actorId === 'operator-1',
+      },
+      sources: {
+        findVideo: async (workId, artifactId, actorId) =>
+          ['work-1', 'work-2'].includes(workId) &&
+          artifactId === 'artifact-video' &&
+          actorId === 'operator-1'
+            ? source()
+            : undefined,
+      },
+      cache: state.cache,
+      storage: state.storage,
+      media,
+      newId: state.newId,
+    });
+    const input = {
+      actorId: 'operator-1',
+      sourceArtifactId: 'artifact-video',
+      startMs: 1000,
+      endMs: 2000,
+    };
+    const first = await service.createWindow({ ...input, workId: 'work-1' });
+    const second = await service.createWindow({ ...input, workId: 'work-2' });
+    assert.equal(first.cached, false);
+    assert.equal(second.cached, true);
+    assert.equal(second.previewId, first.previewId);
+    assert.equal(second.sourceArtifactId, 'artifact-video');
+    assert.match(
+      second.contentUrl,
+      /^\/api\/v1\/works\/work-2\/previews\/source-windows\/window-1\/content$/,
+    );
+    assert.equal(media.runs, 1);
+    const content = await service.openWindowContent(
+      'work-2',
+      'operator-1',
+      second.previewId,
+    );
+    assert.equal(content.sizeBytes, second.sizeBytes);
+  } finally {
+    await rm(state.root, { recursive: true, force: true });
+  }
+});
+
+test('expires window cache entries according to the configured TTL', async () => {
+  let nowMs = Date.parse('2026-01-01T00:00:00.000Z');
+  const state = await setup(() => nowMs);
+  try {
+    const media = new FakeWindowMedia(state.root);
+    const dependencies = {
+      workAccess: { hasWork: async () => true },
+      sources: { findVideo: async () => source() },
+      cache: state.cache,
+      storage: state.storage,
+      media,
+      newId: state.newId,
+      now: () => new Date(nowMs),
+      cacheTtlMs: 1000,
+    };
+    const service = new SourceWindowService(dependencies);
+    const input = {
+      workId: 'work-1',
+      actorId: 'operator-1',
+      sourceArtifactId: 'artifact-video',
+      startMs: 1000,
+      endMs: 2000,
+    };
+    const first = await service.createWindow(input);
+    const record = await state.cache.findById(first.previewId);
+    assert.ok(record?.expiresAt);
+    assert.equal(
+      Date.parse(record.expiresAt) - Date.parse(record.createdAt),
+      1000,
+    );
+
+    nowMs += 1000;
+    await assert.rejects(
+      () => service.openWindowContent('work-1', 'operator-1', first.previewId),
+      (error: unknown) =>
+        error instanceof PreviewError && error.code === 'PREVIEW_NOT_FOUND',
+    );
+    const refreshed = await service.createWindow(input);
+    assert.equal(refreshed.cached, false);
+    assert.notEqual(refreshed.previewId, first.previewId);
+    assert.equal(media.runs, 2);
+
+    assert.throws(
+      () =>
+        new SourceWindowService({
+          ...dependencies,
+          cacheTtlMs: PREVIEW_CACHE_MAX_TTL_MS + 1,
+        }),
+      RangeError,
+    );
+  } finally {
+    await rm(state.root, { recursive: true, force: true });
+  }
+});
+
+test('keeps shared window generation alive when the first waiter cancels', async () => {
+  const state = await setup();
+  try {
+    const media = new ControlledWindowMedia(state.root);
+    const service = new SourceWindowService({
+      workAccess: { hasWork: async () => true },
+      sources: { findVideo: async () => source() },
+      cache: state.cache,
+      storage: state.storage,
+      media,
+      newId: state.newId,
+    });
+    const input = {
+      workId: 'work-1',
+      actorId: 'operator-1',
+      sourceArtifactId: 'artifact-video',
+      startMs: 1000,
+      endMs: 2000,
+    };
+    const firstAbort = new AbortController();
+    const secondAbort = new AbortController();
+    const first = service.createWindow({ ...input, signal: firstAbort.signal });
+    await media.started;
+    const second = service.createWindow({
+      ...input,
+      signal: secondAbort.signal,
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    firstAbort.abort();
+    await assert.rejects(
+      () => first,
+      (error: unknown) =>
+        error instanceof PreviewError && error.code === 'ABORTED',
+    );
+    assert.equal(media.signals[0]?.aborted, false);
+    media.release();
+    const result = await second;
+    assert.equal(result.cached, true);
+    assert.equal(media.runs, 1);
+  } finally {
+    await rm(state.root, { recursive: true, force: true });
+  }
+});
+
+test('stops a later canceled waiter without canceling the shared window', async () => {
+  const state = await setup();
+  try {
+    const media = new ControlledWindowMedia(state.root);
+    const service = new SourceWindowService({
+      workAccess: { hasWork: async () => true },
+      sources: { findVideo: async () => source() },
+      cache: state.cache,
+      storage: state.storage,
+      media,
+      newId: state.newId,
+    });
+    const input = {
+      workId: 'work-1',
+      actorId: 'operator-1',
+      sourceArtifactId: 'artifact-video',
+      startMs: 1000,
+      endMs: 2000,
+    };
+    const first = service.createWindow(input);
+    await media.started;
+    const secondAbort = new AbortController();
+    const second = service.createWindow({
+      ...input,
+      signal: secondAbort.signal,
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    secondAbort.abort();
+    await assert.rejects(
+      () => second,
+      (error: unknown) =>
+        error instanceof PreviewError && error.code === 'ABORTED',
+    );
+    assert.equal(media.signals[0]?.aborted, false);
+    media.release();
+    const result = await first;
+    assert.equal(result.cached, false);
+    assert.equal(media.runs, 1);
+  } finally {
+    await rm(state.root, { recursive: true, force: true });
+  }
+});
+
+test('cancels shared window work only after every waiter aborts', async () => {
+  const state = await setup();
+  try {
+    const media = new ControlledWindowMedia(state.root);
+    const service = new SourceWindowService({
+      workAccess: { hasWork: async () => true },
+      sources: { findVideo: async () => source() },
+      cache: state.cache,
+      storage: state.storage,
+      media,
+      newId: state.newId,
+    });
+    const input = {
+      workId: 'work-1',
+      actorId: 'operator-1',
+      sourceArtifactId: 'artifact-video',
+      startMs: 1000,
+      endMs: 2000,
+    };
+    const firstAbort = new AbortController();
+    const secondAbort = new AbortController();
+    const first = service.createWindow({ ...input, signal: firstAbort.signal });
+    await media.started;
+    const second = service.createWindow({
+      ...input,
+      signal: secondAbort.signal,
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    firstAbort.abort();
+    await assert.rejects(() => first);
+    assert.equal(media.signals[0]?.aborted, false);
+    secondAbort.abort();
+    await assert.rejects(() => second);
+    assert.equal(media.signals[0]?.aborted, true);
+  } finally {
+    await rm(state.root, { recursive: true, force: true });
+  }
+});
+
+test('removes a generated window blob when cache insertion fails', async () => {
+  const state = await setup();
+  try {
+    state.cache.rejectNextInsert = true;
+    const service = new SourceWindowService({
+      workAccess: { hasWork: async () => true },
+      sources: { findVideo: async () => source() },
+      cache: state.cache,
+      storage: state.storage,
+      media: new FakeWindowMedia(state.root),
+      newId: state.newId,
+    });
+    await assert.rejects(
+      () =>
+        service.createWindow({
+          workId: 'work-1',
+          actorId: 'operator-1',
+          sourceArtifactId: 'artifact-video',
+          startMs: 1000,
+          endMs: 2000,
+        }),
+      /cache insert failed/,
+    );
+    assert.equal(state.cache.size, 0);
+    assert.equal(state.storage.blobs.size, 0);
   } finally {
     await rm(state.root, { recursive: true, force: true });
   }

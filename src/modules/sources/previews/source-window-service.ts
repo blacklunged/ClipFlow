@@ -18,10 +18,12 @@ import {
   type PreviewSource,
   type PreviewSourceCatalog,
   type PreviewWorkAccess,
+  isPreviewCacheExpired,
   quotedEtag,
+  resolvePreviewCacheTtlMs,
   type SourceWindowMedia,
 } from './preview-media.js';
-import { SingleFlight } from './single-flight.js';
+import { SingleFlight, type SingleFlightOutcome } from './single-flight.js';
 
 export interface SourceWindowServiceDependencies {
   readonly workAccess: PreviewWorkAccess;
@@ -32,6 +34,7 @@ export interface SourceWindowServiceDependencies {
   readonly singleFlight?: SingleFlight;
   readonly newId?: () => string;
   readonly now?: () => Date;
+  readonly cacheTtlMs?: number;
 }
 
 export interface CreateSourceWindowInput extends SourceWindowRequest {
@@ -44,11 +47,13 @@ export class SourceWindowService {
   private readonly singleFlight: SingleFlight;
   private readonly newId: () => string;
   private readonly now: () => Date;
+  private readonly cacheTtlMs: number;
 
   constructor(private readonly dependencies: SourceWindowServiceDependencies) {
     this.singleFlight = dependencies.singleFlight ?? new SingleFlight();
     this.newId = dependencies.newId ?? (() => `preview-${randomUUID()}`);
     this.now = dependencies.now ?? (() => new Date());
+    this.cacheTtlMs = resolvePreviewCacheTtlMs(dependencies.cacheTtlMs);
   }
 
   async createWindow(
@@ -100,7 +105,7 @@ export class SourceWindowService {
       profile,
       params: actual,
     });
-    const existing = await this.dependencies.cache.findByCacheKey(cacheKey);
+    const existing = await this.activeCachedRecord(cacheKey);
     if (existing)
       return this.toMetadata(
         input.workId,
@@ -110,10 +115,11 @@ export class SourceWindowService {
         true,
       );
 
-    const outcome = await this.singleFlight.run(
+    const outcome = await this.runSingleFlight(
       `source-window:${cacheKey}`,
-      async () => {
-        const repeated = await this.dependencies.cache.findByCacheKey(cacheKey);
+      input.signal,
+      async (sharedSignal) => {
+        const repeated = await this.activeCachedRecord(cacheKey);
         if (repeated) return { record: repeated, cached: true as const };
         let generated: Awaited<ReturnType<SourceWindowMedia['generate']>>;
         try {
@@ -122,10 +128,10 @@ export class SourceWindowService {
             startMs: actualStartMs,
             endMs: actualEndMs,
             profile,
-            signal: input.signal,
+            signal: sharedSignal,
           });
         } catch (error) {
-          this.rethrowGenerationError(error, input.signal);
+          this.rethrowGenerationError(error, sharedSignal);
         }
         if (
           generated.mediaType !== 'video/mp4' ||
@@ -150,6 +156,7 @@ export class SourceWindowService {
         } finally {
           await generated.cleanup().catch(() => undefined);
         }
+        const createdAt = this.now();
         const record: PreviewCacheRecord = {
           id,
           workId: input.workId,
@@ -172,8 +179,10 @@ export class SourceWindowService {
           sha256: stored.sha256,
           etag: quotedEtag(stored.sha256),
           state: 'ready',
-          expiresAt: null,
-          createdAt: this.now().toISOString(),
+          expiresAt: new Date(
+            createdAt.getTime() + this.cacheTtlMs,
+          ).toISOString(),
+          createdAt: createdAt.toISOString(),
         };
         try {
           const saved = await this.dependencies.cache.insertReady(record);
@@ -208,7 +217,18 @@ export class SourceWindowService {
   ): Promise<PreviewContentResource> {
     await this.assertWork(workId, actorId);
     const record = await this.dependencies.cache.findById(previewId);
-    if (!record || record.workId !== workId || record.kind !== 'source_window')
+    if (
+      !record ||
+      isPreviewCacheExpired(record, this.now().getTime()) ||
+      record.kind !== 'source_window'
+    )
+      throw new PreviewError('PREVIEW_NOT_FOUND');
+    const source = await this.dependencies.sources.findVideo(
+      workId,
+      record.sourceArtifactId,
+      actorId,
+    );
+    if (!source || source.sha256 !== record.sourceSha256)
       throw new PreviewError('PREVIEW_NOT_FOUND');
     return {
       mediaType: record.mediaType,
@@ -309,6 +329,29 @@ export class SourceWindowService {
     );
     if (!source) throw new PreviewError('SOURCE_NOT_FOUND');
     return source;
+  }
+
+  private async activeCachedRecord(
+    cacheKey: string,
+  ): Promise<PreviewCacheRecord | undefined> {
+    const record = await this.dependencies.cache.findByCacheKey(cacheKey);
+    if (!record) return undefined;
+    return isPreviewCacheExpired(record, this.now().getTime())
+      ? undefined
+      : record;
+  }
+
+  private async runSingleFlight<T>(
+    key: string,
+    signal: AbortSignal | undefined,
+    operation: (sharedSignal: AbortSignal) => Promise<T> | T,
+  ): Promise<SingleFlightOutcome<T>> {
+    try {
+      return await this.singleFlight.run(key, operation, { signal });
+    } catch (error) {
+      if (signal?.aborted) throw new PreviewError('ABORTED');
+      throw error;
+    }
   }
 
   private rethrowGenerationError(error: unknown, signal?: AbortSignal): never {

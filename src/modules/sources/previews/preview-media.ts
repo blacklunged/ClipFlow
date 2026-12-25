@@ -1,8 +1,11 @@
 import { createHash } from 'node:crypto';
 import type { Readable } from 'node:stream';
-import type {
-  PreviewKind,
-  SourceWindowProfile,
+import {
+  PREVIEW_CACHE_DEFAULT_TTL_MS,
+  PREVIEW_CACHE_MAX_TTL_MS,
+  PREVIEW_CACHE_MIN_TTL_MS,
+  type PreviewKind,
+  type SourceWindowProfile,
 } from '../../../contracts/preview.js';
 import type { FrameIndex, IndexedFrame } from './frame-index.js';
 
@@ -83,6 +86,26 @@ export interface PreviewCacheRepository {
   findByCacheKey(cacheKey: string): Promise<PreviewCacheRecord | undefined>;
   findById(id: string): Promise<PreviewCacheRecord | undefined>;
   insertReady(record: PreviewCacheRecord): Promise<PreviewCacheInsertResult>;
+}
+
+export function resolvePreviewCacheTtlMs(value: number | undefined): number {
+  const ttlMs = value ?? PREVIEW_CACHE_DEFAULT_TTL_MS;
+  if (
+    !Number.isSafeInteger(ttlMs) ||
+    ttlMs < PREVIEW_CACHE_MIN_TTL_MS ||
+    ttlMs > PREVIEW_CACHE_MAX_TTL_MS
+  )
+    throw new RangeError('invalid preview cache TTL');
+  return ttlMs;
+}
+
+export function isPreviewCacheExpired(
+  record: Pick<PreviewCacheRecord, 'expiresAt'>,
+  nowMs: number,
+): boolean {
+  if (record.expiresAt === null) return false;
+  const expiresAtMs = Date.parse(record.expiresAt);
+  return !Number.isFinite(expiresAtMs) || expiresAtMs <= nowMs;
 }
 
 export interface PreviewContentResource {

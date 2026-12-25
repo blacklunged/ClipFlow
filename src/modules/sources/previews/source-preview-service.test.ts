@@ -52,21 +52,43 @@ class MemoryCache implements PreviewCacheRepository {
   private readonly byKey = new Map<string, PreviewCacheRecord>();
   private readonly byId = new Map<string, PreviewCacheRecord>();
 
+  constructor(private readonly nowMs: () => number = Date.now) {}
+
+  private active(record: PreviewCacheRecord): boolean {
+    return (
+      record.expiresAt === null || Date.parse(record.expiresAt) > this.nowMs()
+    );
+  }
+
+  private removeExpired(record: PreviewCacheRecord): void {
+    if (this.active(record)) return;
+    this.byKey.delete(record.cacheKey);
+    this.byId.delete(record.id);
+  }
+
   async findByCacheKey(
     cacheKey: string,
   ): Promise<PreviewCacheRecord | undefined> {
-    return this.byKey.get(cacheKey);
+    const record = this.byKey.get(cacheKey);
+    if (!record) return undefined;
+    this.removeExpired(record);
+    return this.active(record) ? record : undefined;
   }
 
   async findById(id: string): Promise<PreviewCacheRecord | undefined> {
-    return this.byId.get(id);
+    const record = this.byId.get(id);
+    if (!record) return undefined;
+    this.removeExpired(record);
+    return this.active(record) ? record : undefined;
   }
 
   async insertReady(
     record: PreviewCacheRecord,
   ): Promise<PreviewCacheInsertResult> {
     const existing = this.byKey.get(record.cacheKey);
-    if (existing) return { record: existing, inserted: false };
+    if (existing && this.active(existing))
+      return { record: existing, inserted: false };
+    if (existing) this.removeExpired(existing);
     this.byKey.set(record.cacheKey, record);
     this.byId.set(record.id, record);
     return { record, inserted: true };
@@ -126,10 +148,10 @@ function source(sha256 = 'a'.repeat(64)): PreviewSource {
   };
 }
 
-async function setup() {
+async function setup(nowMs: () => number = Date.now) {
   const root = await mkdtemp(join(tmpdir(), 'clipflow-preview-service-'));
   const storage = new MemoryStorage();
-  const cache = new MemoryCache();
+  const cache = new MemoryCache(nowMs);
   let id = 0;
   const newId = () => `preview-${++id}`;
   return { root, storage, cache, newId };
@@ -208,6 +230,7 @@ test('returns exact VFR neighbors and reuses persistent cache across service ins
     assert.equal(previous.timestampMs, 0);
     assert.equal(previous.frameIndex, 0);
     assert.equal(previous.totalFrames, 3);
+    assert.equal(previous.sourceArtifactId, 'artifact-video');
     assert.equal(previous.cached, false);
     const next = await service.frame({
       workId: 'work-1',
@@ -239,6 +262,103 @@ test('returns exact VFR neighbors and reuses persistent cache across service ins
     assert.deepEqual(repeated.bytes, previous.bytes);
     assert.equal(restartedMedia.frameIndexRuns, 0);
     assert.equal(restartedMedia.extractionRuns, 0);
+  } finally {
+    await rm(state.root, { recursive: true, force: true });
+  }
+});
+
+test('reuses shared artifact frames across works with per-work source access', async () => {
+  const state = await setup();
+  try {
+    const media = new FakeFrameMedia(state.root);
+    const service = new SourcePreviewService({
+      workAccess: {
+        hasWork: async (workId, actorId) =>
+          ['work-1', 'work-2'].includes(workId) && actorId === 'operator-1',
+      },
+      sources: {
+        findVideo: async (workId, artifactId, actorId) =>
+          ['work-1', 'work-2'].includes(workId) &&
+          artifactId === 'artifact-video' &&
+          actorId === 'operator-1'
+            ? source()
+            : undefined,
+      },
+      cache: state.cache,
+      storage: state.storage,
+      media,
+      newId: state.newId,
+    });
+    const input = {
+      actorId: 'operator-1',
+      sourceArtifactId: 'artifact-video',
+      positionMs: 900,
+      direction: 'previous' as const,
+    };
+    const first = await service.frame({ ...input, workId: 'work-1' });
+    const second = await service.frame({ ...input, workId: 'work-2' });
+    assert.equal(first.cached, false);
+    assert.equal(second.cached, true);
+    assert.equal(second.previewId, first.previewId);
+    assert.equal(second.sourceArtifactId, 'artifact-video');
+    assert.equal(
+      second.contentUrl,
+      `/api/v1/works/work-2/previews/assets/${second.previewId}/content`,
+    );
+    assert.equal(media.frameIndexRuns, 1);
+    assert.equal(media.extractionRuns, 1);
+    const content = await service.openAssetContent(
+      'work-2',
+      'operator-1',
+      second.previewId,
+    );
+    assert.equal(content.sizeBytes, second.sizeBytes);
+  } finally {
+    await rm(state.root, { recursive: true, force: true });
+  }
+});
+
+test('expires frame indexes and frames according to the configured TTL', async () => {
+  let nowMs = Date.parse('2026-01-01T00:00:00.000Z');
+  const state = await setup(() => nowMs);
+  try {
+    const media = new FakeFrameMedia(state.root);
+    const service = new SourcePreviewService({
+      workAccess: { hasWork: async () => true },
+      sources: { findVideo: async () => source() },
+      cache: state.cache,
+      storage: state.storage,
+      media,
+      newId: state.newId,
+      now: () => new Date(nowMs),
+      cacheTtlMs: 1000,
+    });
+    const input = {
+      workId: 'work-1',
+      actorId: 'operator-1',
+      sourceArtifactId: 'artifact-video',
+      positionMs: 900,
+      direction: 'previous' as const,
+    };
+    const first = await service.frame(input);
+    const record = await state.cache.findById(first.previewId);
+    assert.ok(record?.expiresAt);
+    assert.equal(
+      Date.parse(record.expiresAt) - Date.parse(record.createdAt),
+      1000,
+    );
+
+    nowMs += 1000;
+    await assert.rejects(
+      () => service.openAssetContent('work-1', 'operator-1', first.previewId),
+      (error: unknown) =>
+        error instanceof PreviewError && error.code === 'PREVIEW_NOT_FOUND',
+    );
+    const refreshed = await service.frame(input);
+    assert.equal(refreshed.cached, false);
+    assert.notEqual(refreshed.previewId, first.previewId);
+    assert.equal(media.frameIndexRuns, 2);
+    assert.equal(media.extractionRuns, 2);
   } finally {
     await rm(state.root, { recursive: true, force: true });
   }
