@@ -2,6 +2,33 @@ import type { SourceWindowInput, SourceWindowPreviewView } from './api.js';
 
 export const SOURCE_WINDOW_PROFILE = 'source-window-360p';
 
+export interface SourceWindowContext {
+  sourceArtifactId: string;
+  sourceDurationMs: number | null;
+  startMs: number | null;
+  punchlineMs: number | null;
+  endMs: number | null;
+}
+
+export interface SourceWindowApi {
+  createSourceWindow(
+    workId: string,
+    input: SourceWindowInput,
+    csrfToken: string,
+    signal?: AbortSignal,
+  ): Promise<SourceWindowPreviewView>;
+  getPreviewContent(
+    workId: string,
+    contentUrl: string,
+    signal?: AbortSignal,
+  ): Promise<Blob>;
+  getSourceWindowContent(
+    workId: string,
+    previewId: string,
+    signal?: AbortSignal,
+  ): Promise<Blob>;
+}
+
 export interface SourceWindowTransport {
   create(
     input: SourceWindowInput,
@@ -17,6 +44,14 @@ export interface SourceWindowControllerOptions {
   maxCacheEntries?: number;
   createObjectUrl?: (blob: Blob) => string;
   revokeObjectUrl?: (url: string) => void;
+}
+
+export interface SourceWindowControllerState {
+  contextKey: string | null;
+  previewGeneration: number;
+  contentGeneration: number;
+  activeKey: string | null;
+  hasContentUrl: boolean;
 }
 
 export type SourceWindowPreparation =
@@ -47,6 +82,35 @@ export function sourceWindowKey(input: SourceWindowInput): string {
     input.endMs,
     input.profile ?? SOURCE_WINDOW_PROFILE,
   ]);
+}
+
+export function sourceWindowContextKey(context: SourceWindowContext): string {
+  return JSON.stringify([
+    context.sourceArtifactId,
+    context.sourceDurationMs,
+    context.startMs,
+    context.punchlineMs,
+    context.endMs,
+  ]);
+}
+
+export function createSourceWindowController(
+  api: SourceWindowApi,
+  workId: string,
+  csrfToken: string,
+  options: SourceWindowControllerOptions = {},
+): SourceWindowController {
+  return new SourceWindowController(
+    {
+      create: (input, signal) =>
+        api.createSourceWindow(workId, input, csrfToken, signal),
+      loadContent: (preview, signal) =>
+        preview.contentUrl
+          ? api.getPreviewContent(workId, preview.contentUrl, signal)
+          : api.getSourceWindowContent(workId, preview.previewId, signal),
+    },
+    options,
+  );
 }
 
 export function absoluteSourceMs(offsetMs: number, windowMs: number): number {
@@ -124,6 +188,7 @@ export class SourceWindowController {
   private contentAbort: AbortController | null = null;
   private previewGeneration = 0;
   private contentGeneration = 0;
+  private contextKey: string | null = null;
   private activeKey: string | null = null;
   private currentUrl: string | null = null;
 
@@ -139,7 +204,28 @@ export class SourceWindowController {
       options.revokeObjectUrl ?? ((url) => URL.revokeObjectURL(url));
   }
 
-  async prepare(input: SourceWindowInput): Promise<SourceWindowPreparation> {
+  get state(): SourceWindowControllerState {
+    return {
+      contextKey: this.contextKey,
+      previewGeneration: this.previewGeneration,
+      contentGeneration: this.contentGeneration,
+      activeKey: this.activeKey,
+      hasContentUrl: this.currentUrl !== null,
+    };
+  }
+
+  setContext(contextKey: string): boolean {
+    if (this.contextKey === contextKey) return false;
+    this.contextKey = contextKey;
+    this.cancel();
+    return true;
+  }
+
+  async prepare(
+    input: SourceWindowInput,
+    contextKey?: string,
+  ): Promise<SourceWindowPreparation> {
+    if (contextKey !== undefined) this.setContext(contextKey);
     if (
       !Number.isSafeInteger(input.startMs) ||
       !Number.isSafeInteger(input.endMs) ||
@@ -171,6 +257,7 @@ export class SourceWindowController {
       if (
         abort.signal.aborted ||
         generation !== this.previewGeneration ||
+        (contextKey !== undefined && this.contextKey !== contextKey) ||
         this.activeKey !== key
       )
         return { applied: false };
@@ -180,6 +267,7 @@ export class SourceWindowController {
       if (
         abort.signal.aborted ||
         generation !== this.previewGeneration ||
+        (contextKey !== undefined && this.contextKey !== contextKey) ||
         this.activeKey !== key ||
         isAbortError(error)
       )
@@ -193,7 +281,12 @@ export class SourceWindowController {
   async loadContent(
     key: string,
     preview: SourceWindowPreviewView,
+    contextKey?: string,
   ): Promise<SourceWindowContentLoad> {
+    if (contextKey !== undefined && this.contextKey !== contextKey) {
+      this.setContext(contextKey);
+      return { applied: false };
+    }
     if (key !== this.activeKey) return { applied: false };
     this.contentGeneration += 1;
     const generation = this.contentGeneration;
@@ -214,6 +307,7 @@ export class SourceWindowController {
       if (
         abort.signal.aborted ||
         generation !== this.contentGeneration ||
+        (contextKey !== undefined && this.contextKey !== contextKey) ||
         key !== this.activeKey
       )
         return { applied: false };
@@ -225,6 +319,7 @@ export class SourceWindowController {
       if (
         abort.signal.aborted ||
         generation !== this.contentGeneration ||
+        (contextKey !== undefined && this.contextKey !== contextKey) ||
         key !== this.activeKey ||
         isAbortError(error)
       )

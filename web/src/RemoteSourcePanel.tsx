@@ -1,17 +1,18 @@
-import { type FormEvent, useEffect, useRef, useState } from 'react';
+import {
+  type FormEvent,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import {
   ClipFlowApi,
   formatBytes,
   type RemoteSourceAction,
-  type RemoteSourceCreateInput,
-  type RemoteSourceKind,
   type RemoteSourceView,
-  SourceRevisionConflictError,
-  type UploadRole,
 } from './api.js';
 import {
-  isTerminalSourceStatus,
-  pollRemoteSource,
+  RemoteSourceController,
   remoteSourceErrorMessage,
   remoteSourceFailureMessage,
   remoteSourceProgressPercent,
@@ -29,38 +30,10 @@ interface RemoteSourcePanelProps {
   onAccepted?: (source: RemoteSourceView) => void;
 }
 
-function isHttpsUrl(value: string): boolean {
-  try {
-    const url = new URL(value);
-    return url.protocol === 'https:' && !url.username && !url.password;
-  } catch {
-    return false;
-  }
-}
-
-function abortError(): Error {
-  const error = new Error('Polling aborted.');
-  error.name = 'AbortError';
-  return error;
-}
-
 function dateText(value: string | null): string {
   if (!value) return '—';
   const date = new Date(value);
   return Number.isNaN(date.valueOf()) ? '—' : date.toLocaleString('ru-RU');
-}
-
-async function fingerprint(value: string): Promise<string> {
-  const bytes = new TextEncoder().encode(value);
-  if (!globalThis.crypto?.subtle) {
-    let hash = 2_166_136_261;
-    for (const byte of bytes) hash = Math.imul(hash ^ byte, 16_777_619) >>> 0;
-    return `fallback-${bytes.length}-${hash.toString(16)}`;
-  }
-  const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
-  return Array.from(new Uint8Array(digest), (byte) =>
-    byte.toString(16).padStart(2, '0'),
-  ).join('');
 }
 
 export function RemoteSourcePanel({
@@ -69,125 +42,35 @@ export function RemoteSourcePanel({
   onLocalFileRequest,
   onAccepted,
 }: RemoteSourcePanelProps) {
-  const [sources, setSources] = useState<RemoteSourceView[]>([]);
-  const [selectedId, setSelectedId] = useState('');
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
-  const [notice, setNotice] = useState('');
-  const [url, setUrl] = useState('');
-  const [kind, setKind] = useState<RemoteSourceKind>('auto');
-  const [role, setRole] = useState<UploadRole>('video');
-  const [filename, setFilename] = useState('');
-  const [creating, setCreating] = useState(false);
-  const [replaceUrl, setReplaceUrl] = useState('');
-  const [replaceOpen, setReplaceOpen] = useState(false);
-  const [replacing, setReplacing] = useState(false);
-  const [polling, setPolling] = useState(false);
-  const [pollError, setPollError] = useState('');
-  const createAttemptRef = useRef<{ parameters: string; key: string } | null>(
-    null,
-  );
-  const replaceAttemptRef = useRef<{
-    parameters: string;
-    key: string;
-  } | null>(null);
-  const pollGenerationRef = useRef(0);
-  const notifiedAcceptedRef = useRef(new Set<string>());
+  const localFileRequestRef = useRef(onLocalFileRequest);
+  localFileRequestRef.current = onLocalFileRequest;
   const acceptedCallbackRef = useRef(onAccepted);
   acceptedCallbackRef.current = onAccepted;
+  const [controller] = useState(
+    () =>
+      new RemoteSourceController({
+        client,
+        workId,
+        csrfToken,
+        onLocalFileRequest: () => localFileRequestRef.current?.(),
+      }),
+  );
+  const state = useSyncExternalStore(
+    controller.subscribe,
+    controller.getSnapshot,
+    controller.getSnapshot,
+  );
+  const notifiedAcceptedRef = useRef(new Set<string>());
 
   const selectedSource =
-    sources.find((source) => source.sourceId === selectedId) ??
-    sources[0] ??
+    state.sources.find((source) => source.sourceId === state.selectedId) ??
+    state.sources[0] ??
     null;
 
-  function upsertSource(source: RemoteSourceView): void {
-    setSources((current) =>
-      current.some((item) => item.sourceId === source.sourceId)
-        ? current.map((item) =>
-            item.sourceId === source.sourceId ? source : item,
-          )
-        : [source, ...current],
-    );
-  }
-
   useEffect(() => {
-    const abort = new AbortController();
-    let active = true;
-    setLoading(true);
-    setError('');
-    client
-      .listSources(workId, abort.signal)
-      .then((list) => {
-        if (!active) return;
-        setSources(list);
-        const preferred =
-          list.find((source) => !isTerminalSourceStatus(source.status)) ??
-          list[0];
-        setSelectedId((current) =>
-          current && list.some((source) => source.sourceId === current)
-            ? current
-            : (preferred?.sourceId ?? ''),
-        );
-      })
-      .catch((loadError: unknown) => {
-        if (!active || abort.signal.aborted) return;
-        setError(remoteSourceErrorMessage(loadError));
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-      abort.abort();
-    };
-  }, [workId]);
-
-  useEffect(() => {
-    const source = selectedSource;
-    if (!source || isTerminalSourceStatus(source.status)) return;
-    const generation = pollGenerationRef.current + 1;
-    pollGenerationRef.current = generation;
-    const abort = new AbortController();
-    setPolling(true);
-    setPollError('');
-    void pollRemoteSource({
-      initial: source,
-      expectedRevision: source.revision,
-      signal: abort.signal,
-      load: async (signal) => {
-        const latest = await client.getSource(workId, source.sourceId, signal);
-        if (pollGenerationRef.current !== generation) throw abortError();
-        return latest;
-      },
-      onUpdate: (latest) => {
-        if (pollGenerationRef.current !== generation) return;
-        upsertSource(latest);
-      },
-    })
-      .then((result) => {
-        if (pollGenerationRef.current !== generation) return;
-        if (result.revisionChanged) {
-          upsertSource(result.source);
-          setNotice(
-            'Карточка источника изменилась в другом запросе. Показана актуальная редакция.',
-          );
-        }
-      })
-      .catch((pollFailure: unknown) => {
-        if (abort.signal.aborted || pollGenerationRef.current !== generation)
-          return;
-        setPollError(remoteSourceErrorMessage(pollFailure));
-      })
-      .finally(() => {
-        if (pollGenerationRef.current === generation) setPolling(false);
-      });
-    return () => {
-      abort.abort();
-      if (pollGenerationRef.current === generation)
-        pollGenerationRef.current += 1;
-    };
-  }, [workId, selectedSource?.sourceId, selectedSource?.revision]);
+    controller.start();
+    return () => controller.stop();
+  }, [controller]);
 
   useEffect(() => {
     const media = selectedSource?.media;
@@ -196,140 +79,26 @@ export function RemoteSourcePanel({
     acceptedCallbackRef.current?.(selectedSource);
   }, [selectedSource]);
 
-  async function createSource(
-    event: FormEvent<HTMLFormElement>,
-  ): Promise<void> {
+  function submitCreate(event: FormEvent<HTMLFormElement>): void {
     event.preventDefault();
-    if (creating) return;
-    const submittedUrl = url.trim();
-    if (!isHttpsUrl(submittedUrl)) {
-      setError(
-        'Укажите прямую HTTPS-ссылку. Локальный файл не подставляется автоматически.',
-      );
-      return;
-    }
-    const input: RemoteSourceCreateInput = {
-      kind,
-      url: submittedUrl,
-      role,
-      ...(filename.trim() ? { filename: filename.trim() } : {}),
-    };
-    setCreating(true);
-    setError('');
-    setNotice('');
-    setPollError('');
-    setUrl('');
-    try {
-      const parameters = await fingerprint(
-        JSON.stringify({
-          kind,
-          url: submittedUrl,
-          role,
-          filename: filename.trim(),
-        }),
-      );
-      if (createAttemptRef.current?.parameters !== parameters)
-        createAttemptRef.current = { parameters, key: crypto.randomUUID() };
-      input.idempotencyKey = createAttemptRef.current.key;
-      const accepted = await client.createSource(workId, input, csrfToken);
-      const source = await client.getSource(workId, accepted.sourceId);
-      upsertSource(source);
-      setSelectedId(source.sourceId);
-      createAttemptRef.current = null;
-      setNotice(
-        accepted.status === 'needs_manual_upload'
-          ? 'Сервис не распознан. Карточка создана без run и Artifact; выберите явное действие.'
-          : 'Ссылка принята сервером. Браузер не скачивает оригинал; статус обновляется опросом.',
-      );
-    } catch (createError) {
-      setError(remoteSourceErrorMessage(createError));
-    } finally {
-      setCreating(false);
-    }
+    void controller.submitCreate();
   }
 
-  async function replaceSourceUrl(
-    event: FormEvent<HTMLFormElement>,
-  ): Promise<void> {
+  function submitReplace(event: FormEvent<HTMLFormElement>): void {
     event.preventDefault();
-    if (!selectedSource || replacing) return;
-    const submittedUrl = replaceUrl.trim();
-    if (!isHttpsUrl(submittedUrl)) {
-      setError('Для замены укажите новую HTTPS-ссылку.');
-      return;
-    }
-    setReplacing(true);
-    setError('');
-    setNotice('');
-    setPollError('');
-    setReplaceUrl('');
-    try {
-      const parameters = await fingerprint(
-        JSON.stringify({
-          sourceId: selectedSource.sourceId,
-          revision: selectedSource.revision,
-          url: submittedUrl,
-        }),
-      );
-      if (replaceAttemptRef.current?.parameters !== parameters)
-        replaceAttemptRef.current = { parameters, key: crypto.randomUUID() };
-      const accepted = await client.replaceSourceUrl(
-        workId,
-        selectedSource.sourceId,
-        selectedSource.revision,
-        {
-          url: submittedUrl,
-          idempotencyKey: replaceAttemptRef.current.key,
-        },
-        csrfToken,
-      );
-      const updated = await client.getSource(workId, accepted.sourceId);
-      upsertSource(updated);
-      setSelectedId(updated.sourceId);
-      setReplaceOpen(false);
-      replaceAttemptRef.current = null;
-      setNotice(
-        `Адрес заменён. Карточка ${updated.sourceId} сохранена, редакция ${updated.revision}.`,
-      );
-    } catch (replaceError) {
-      if (replaceError instanceof SourceRevisionConflictError) {
-        let current = replaceError.current;
-        if (!current) {
-          try {
-            current = await client.getSource(workId, selectedSource.sourceId);
-          } catch {
-            /* The original card remains visible without overwriting it. */
-          }
-        }
-        if (current) {
-          upsertSource(current);
-          setSelectedId(current.sourceId);
-        }
-        replaceAttemptRef.current = null;
-        setNotice(
-          `Конфликт редакции: адрес не заменён, сохранена карточка ${selectedSource.sourceId}. Загружена серверная редакция ${current?.revision ?? replaceError.currentRevision ?? selectedSource.revision}.`,
-        );
-      } else {
-        setError(remoteSourceErrorMessage(replaceError));
-      }
-    } finally {
-      setReplacing(false);
-    }
+    void controller.submitReplace();
   }
 
   function handleAction(action: RemoteSourceAction): void {
     if (action === 'replace_url') {
-      setReplaceOpen(true);
-      setError('');
+      controller.openReplace();
       return;
     }
-    if (action === 'upload_local_file') {
-      onLocalFileRequest?.();
-    }
+    if (action === 'upload_local_file') controller.requestLocalFile();
   }
 
   const replaceVisible =
-    replaceOpen ||
+    state.replaceOpen ||
     selectedSource?.status === 'expired' ||
     selectedSource?.failure?.code === 'SOURCE_URL_EXPIRED';
   const availableActions = selectedSource
@@ -363,7 +132,7 @@ export function RemoteSourcePanel({
         отправкой локального файла.
       </p>
 
-      <form onSubmit={(event) => void createSource(event)} autoComplete="off">
+      <form onSubmit={submitCreate} autoComplete="off">
         <div className="split">
           <div>
             <label htmlFor="remote-source-url">Прямая HTTPS-ссылка</label>
@@ -373,9 +142,11 @@ export function RemoteSourcePanel({
               inputMode="url"
               autoComplete="off"
               placeholder="https://cdn.example/episode.mp4"
-              value={url}
-              disabled={creating}
-              onChange={(event) => setUrl(event.target.value)}
+              value={state.url}
+              disabled={state.creating}
+              onChange={(event) =>
+                controller.setCreateDraft({ url: event.target.value })
+              }
             />
             <p className="meta">
               Подписанная ссылка остаётся только в памяти формы и очищается
@@ -387,10 +158,12 @@ export function RemoteSourcePanel({
             <label htmlFor="remote-source-kind">Тип ссылки</label>
             <select
               id="remote-source-kind"
-              value={kind}
-              disabled={creating}
+              value={state.kind}
+              disabled={state.creating}
               onChange={(event) =>
-                setKind(event.target.value as RemoteSourceKind)
+                controller.setCreateDraft({
+                  kind: event.target.value as typeof state.kind,
+                })
               }
             >
               <option value="auto">Определить автоматически</option>
@@ -401,9 +174,13 @@ export function RemoteSourcePanel({
             <label htmlFor="remote-source-role">Роль</label>
             <select
               id="remote-source-role"
-              value={role}
-              disabled={creating}
-              onChange={(event) => setRole(event.target.value as UploadRole)}
+              value={state.role}
+              disabled={state.creating}
+              onChange={(event) =>
+                controller.setCreateDraft({
+                  role: event.target.value as typeof state.role,
+                })
+              }
             >
               <option value="video">Видео</option>
               <option value="audio">Аудио</option>
@@ -414,49 +191,48 @@ export function RemoteSourcePanel({
             </label>
             <input
               id="remote-source-filename"
-              value={filename}
-              disabled={creating}
-              onChange={(event) => setFilename(event.target.value)}
+              value={state.filename}
+              disabled={state.creating}
+              onChange={(event) =>
+                controller.setCreateDraft({ filename: event.target.value })
+              }
             />
           </div>
         </div>
         <div className="actions">
-          <button type="submit" disabled={creating || !url.trim()}>
-            {creating ? 'Сервер получает ссылку…' : 'Передать ссылку серверу'}
+          <button type="submit" disabled={state.creating || !state.url.trim()}>
+            {state.creating
+              ? 'Сервер получает ссылку…'
+              : 'Передать ссылку серверу'}
           </button>
         </div>
       </form>
 
-      {error && (
+      {state.error && (
         <p role="alert" className="error">
-          {error}
+          {state.error}
         </p>
       )}
-      {notice && <p className="status">{notice}</p>}
-      {pollError && <p className="error">{pollError}</p>}
-      {loading && <p className="meta">Загружаем карточки источников…</p>}
+      {state.notice && <p className="status">{state.notice}</p>}
+      {state.pollError && <p className="error">{state.pollError}</p>}
+      {state.loading && <p className="meta">Загружаем карточки источников…</p>}
 
-      {!loading && sources.length === 0 && (
+      {!state.loading && state.sources.length === 0 && (
         <p className="meta">
           В работе пока нет удалённых источников. Можно также явно выбрать файл
           с компьютера в отдельном блоке или импортировать S3.
         </p>
       )}
 
-      {sources.length > 0 && (
+      {state.sources.length > 0 && (
         <>
           <label htmlFor="remote-source-card">Карточка источника</label>
           <select
             id="remote-source-card"
             value={selectedSource?.sourceId ?? ''}
-            onChange={(event) => {
-              setSelectedId(event.target.value);
-              setReplaceOpen(false);
-              setError('');
-              setNotice('');
-            }}
+            onChange={(event) => controller.selectSource(event.target.value)}
           >
-            {sources.map((source) => (
+            {state.sources.map((source) => (
               <option key={source.sourceId} value={source.sourceId}>
                 {source.sourceId} · {sourceStatusLabel(source.status)} · рев.{' '}
                 {source.revision}
@@ -521,7 +297,9 @@ export function RemoteSourcePanel({
                 · попытка {selectedSource.progress.attemptNo}
               </p>
               {percent !== null && <progress max={100} value={percent} />}
-              {polling && <span className="meta"> · опрашиваем статус</span>}
+              {state.polling && (
+                <span className="meta"> · опрашиваем статус</span>
+              )}
             </div>
           )}
 
@@ -571,7 +349,7 @@ export function RemoteSourcePanel({
           {replaceVisible && (
             <form
               className="replace-source-form"
-              onSubmit={(event) => void replaceSourceUrl(event)}
+              onSubmit={submitReplace}
               autoComplete="off"
             >
               <label htmlFor="replace-source-url">
@@ -583,9 +361,11 @@ export function RemoteSourcePanel({
                 inputMode="url"
                 autoComplete="off"
                 placeholder="https://cdn.example/new-signed-url.mp4"
-                value={replaceUrl}
-                disabled={replacing}
-                onChange={(event) => setReplaceUrl(event.target.value)}
+                value={state.replaceUrl}
+                disabled={state.replacing}
+                onChange={(event) =>
+                  controller.setReplaceUrl(event.target.value)
+                }
               />
               <p className="meta">
                 Карточка {selectedSource.sourceId} и история импортов
@@ -595,17 +375,14 @@ export function RemoteSourcePanel({
               <div className="actions">
                 <button
                   type="submit"
-                  disabled={replacing || !replaceUrl.trim()}
+                  disabled={state.replacing || !state.replaceUrl.trim()}
                 >
-                  {replacing ? 'Заменяем адрес…' : 'Заменить адрес'}
+                  {state.replacing ? 'Заменяем адрес…' : 'Заменить адрес'}
                 </button>
                 <button
                   type="button"
-                  disabled={replacing}
-                  onClick={() => {
-                    setReplaceOpen(false);
-                    setReplaceUrl('');
-                  }}
+                  disabled={state.replacing}
+                  onClick={() => controller.closeReplace()}
                 >
                   Отмена
                 </button>

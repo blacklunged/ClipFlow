@@ -23,10 +23,12 @@ import {
 } from './highlights.js';
 import {
   absoluteSourceMs,
+  createSourceWindowController,
   localWindowMs,
   previewErrorMessage,
   SOURCE_WINDOW_PROFILE,
-  SourceWindowController,
+  type SourceWindowController,
+  sourceWindowContextKey,
   sourceWindowHasAudio,
   sourceWindowQualityText,
 } from './source-preview.js';
@@ -102,20 +104,6 @@ function emptyDraft(videos: WorkArtifactView[]): HighlightDraft {
 
 function storageKey(workId: string): string {
   return `clipflow:highlight-draft:${workId}`;
-}
-
-function createWindowController(
-  workId: string,
-  csrfToken: string,
-): SourceWindowController {
-  return new SourceWindowController({
-    create: (input, signal) =>
-      client.createSourceWindow(workId, input, csrfToken, signal),
-    loadContent: (preview, signal) =>
-      preview.contentUrl
-        ? client.getPreviewContent(workId, preview.contentUrl, signal)
-        : client.getSourceWindowContent(workId, preview.previewId, signal),
-  });
 }
 
 function readStoredDraft(workId: string): StoredHighlightDraft | null {
@@ -308,6 +296,13 @@ export function HighlightEditor({
         })
       : null;
   const dirty = selectedScene ? !sameAsScene(draft, selectedScene) : true;
+  const windowContext = sourceWindowContextKey({
+    sourceArtifactId: draft.sourceArtifactId,
+    sourceDurationMs: previewDuration,
+    startMs: parsedStart,
+    punchlineMs: parsedPunchline,
+    endMs: parsedEnd,
+  });
 
   useEffect(() => {
     let cancelled = false;
@@ -371,6 +366,13 @@ export function HighlightEditor({
       // Draft persistence is best effort; the in-memory form stays intact.
     }
   }, [hydrated, workId, selectedId, draft]);
+
+  useEffect(() => {
+    const controller = previewControllerRef.current;
+    if (!controller?.setContext(windowContext)) return;
+    previewOperationRef.current += 1;
+    resetWindowView();
+  }, [windowContext]);
 
   useEffect(
     () => () => {
@@ -447,6 +449,10 @@ export function HighlightEditor({
     } else {
       previewControllerRef.current?.cancel();
     }
+    resetWindowView();
+  }
+
+  function resetWindowView(): void {
     setSourceWindow(null);
     setSourceWindowKey('');
     setSourceWindowBusy(false);
@@ -603,15 +609,19 @@ export function HighlightEditor({
     try {
       let controller = previewControllerRef.current;
       if (!controller) {
-        controller = createWindowController(workId, csrfToken);
+        controller = createSourceWindowController(client, workId, csrfToken);
         previewControllerRef.current = controller;
       }
-      const result = await controller.prepare({
-        sourceArtifactId: sourceVideo.artifact.id,
-        startMs: range.startMs,
-        endMs: range.endMs,
-        profile: SOURCE_WINDOW_PROFILE,
-      });
+      controller.setContext(windowContext);
+      const result = await controller.prepare(
+        {
+          sourceArtifactId: sourceVideo.artifact.id,
+          startMs: range.startMs,
+          endMs: range.endMs,
+          profile: SOURCE_WINDOW_PROFILE,
+        },
+        windowContext,
+      );
       if (operation !== previewOperationRef.current || !result.applied) return;
       setSourceWindowKey(result.key);
       setSourceWindow(result.preview);
@@ -650,6 +660,7 @@ export function HighlightEditor({
       const result = await controller.loadContent(
         sourceWindowKey,
         sourceWindow,
+        windowContext,
       );
       if (operation !== previewOperationRef.current || !result.applied) return;
       setSourceWindowContentUrl(result.url);
