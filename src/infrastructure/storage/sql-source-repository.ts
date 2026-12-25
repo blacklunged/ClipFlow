@@ -7,6 +7,7 @@ import {
 import type { ISql, Sql } from 'postgres';
 import type {
   CreateManualSourceRecord,
+  ReplaceSourceUrlRecord,
   RemoteImportEnqueuer,
   SourceCredentialCodec,
   SourceCredentialMaterial,
@@ -22,6 +23,7 @@ import type {
 import type { SourceFailureView } from '../../contracts/source.js';
 import {
   RemoteSourceError,
+  SourceRevisionConflict,
   sourceAllowedActions,
   sourceFailureView,
 } from '../../modules/sources/remote-source.js';
@@ -202,6 +204,11 @@ interface CredentialRow
   ciphertext: Uint8Array;
 }
 
+interface PipelineRequestRow {
+  requestFingerprint: string;
+  payload: unknown;
+}
+
 const sourceSelection = (sql: ISql) => sql`
   select s.id, s.work_id as "workId", s.actor_id as "actorId",
          s.input_kind as "inputKind", s.provider,
@@ -241,6 +248,12 @@ function mediaDuration(metadata: Record<string, unknown>): number | null {
   return typeof duration === 'number' && Number.isFinite(duration)
     ? duration
     : null;
+}
+
+function pipelinePayloadSourceId(value: unknown): string | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const sourceId = (value as Record<string, unknown>).sourceId;
+  return typeof sourceId === 'string' && sourceId.length > 0 ? sourceId : null;
 }
 
 export class SqlSourceRepository
@@ -463,6 +476,135 @@ export class SqlSourceRepository
     }
   }
 
+  async replaceUrl(input: ReplaceSourceUrlRecord): Promise<SourceView> {
+    try {
+      return await this.sql.begin(async (tx) => {
+        const sources = await tx<SourceRow[]>`
+          ${sourceSelection(tx)}
+          where s.work_id = ${input.workId}
+            and s.id = ${input.sourceId}
+            and w.owner_id = ${input.actorId}
+          for update of s`;
+        const current = sources[0];
+        if (!current) throw new RemoteSourceError('SOURCE_NOT_FOUND');
+
+        if (input.requestKey) {
+          const existing = await this.findPipelineRequest(tx, input);
+          if (existing) {
+            if (
+              existing.requestFingerprint !== input.requestFingerprint ||
+              existing.sourceId !== input.sourceId
+            )
+              throw new RemoteSourceError('SOURCE_IDEMPOTENCY_CONFLICT');
+            return this.toSourceView(tx, current);
+          }
+        }
+
+        if (
+          current.revision !== input.expectedRevision ||
+          (input.ifMatchRevision !== null &&
+            current.revision !== input.ifMatchRevision)
+        )
+          throw new SourceRevisionConflict(
+            current.revision,
+            await this.toSourceView(tx, current),
+          );
+
+        const nextRevision = current.revision + 1;
+        const credentialId = `credential-${this.newId()}`;
+        const importId = `import-${this.newId()}`;
+        const runId = `run-${this.newId()}`;
+        const stepId = `step-${this.newId()}`;
+        const material = this.codec.encrypt({
+          plaintext: input.fetchUrl,
+          sourceId: input.sourceId,
+          sourceRevision: nextRevision,
+          urlFingerprint: input.urlFingerprint,
+        });
+
+        const updated = await tx<{ id: string }[]>`
+          update sources
+          set input_kind = ${input.inputKind},
+              provider = ${input.provider},
+              adapter_version = ${input.adapterVersion},
+              status = 'queued', revision = revision + 1,
+              url_fingerprint = ${input.urlFingerprint}, host = ${input.host},
+              filename = ${input.filename},
+              credential_expires_at = ${input.credentialExpiresAt},
+              artifact_id = null, failure_code = null,
+              updated_at = clock_timestamp()
+          where id = ${input.sourceId} and work_id = ${input.workId}
+            and revision = ${input.expectedRevision}
+          returning id`;
+        if (!updated[0]) throw new RemoteSourceError('SOURCE_IMPORT_NOT_FOUND');
+
+        await tx`
+          update source_url_credentials
+          set revoked_at = coalesce(revoked_at, clock_timestamp())
+          where source_id = ${input.sourceId} and revoked_at is null`;
+        await tx`
+          insert into source_url_credentials
+            (id, source_id, source_revision, key_id, nonce, ciphertext,
+             url_fingerprint, expires_at)
+          values
+            (${credentialId}, ${input.sourceId}, ${nextRevision},
+             ${material.keyId}, ${Buffer.from(material.nonce)},
+             ${Buffer.from(material.ciphertext)}, ${input.urlFingerprint},
+             ${input.credentialExpiresAt})`;
+        const requestPayload = {
+          kind: 'remoteFetch',
+          sourceId: input.sourceId,
+          importId,
+          sourceRevision: nextRevision,
+        };
+        await tx`
+          insert into pipeline_runs
+            (id, work_id, operation, request_key, request_fingerprint,
+             initiator_id, request_payload)
+          values
+            (${runId}, ${input.workId}, 'remoteFetch', ${input.requestKey},
+             ${input.requestFingerprint}, ${input.actorId},
+             ${tx.json(requestPayload)})`;
+        await tx`
+          insert into pipeline_steps
+            (id, run_id, stage, mode, status)
+          values
+            (${stepId}, ${runId}, 'remoteFetch', 'automatic', 'queued')`;
+        await tx`
+          insert into remote_imports
+            (id, source_id, work_id, actor_id, credential_id, role, status,
+             run_id, step_id)
+          values
+            (${importId}, ${input.sourceId}, ${input.workId}, ${input.actorId},
+             ${credentialId}, ${current.role}, 'queued', ${runId}, ${stepId})`;
+
+        const row = await this.findSource(tx, input.workId, input.sourceId);
+        if (!row) throw new Error('SOURCE_NOT_FOUND');
+        return this.toSourceView(tx, row);
+      });
+    } catch (error) {
+      if (
+        input.requestKey &&
+        (error as { code?: string } | null)?.code === '23505'
+      ) {
+        const existing = await this.findPipelineRequest(this.sql, input);
+        if (
+          !existing ||
+          existing.requestFingerprint !== input.requestFingerprint ||
+          existing.sourceId !== input.sourceId
+        )
+          throw new RemoteSourceError('SOURCE_IDEMPOTENCY_CONFLICT');
+        const sources = await this.sql<SourceRow[]>`
+          ${sourceSelection(this.sql)}
+          where s.work_id = ${input.workId} and s.id = ${input.sourceId}
+            and w.owner_id = ${input.actorId}`;
+        if (!sources[0]) throw new RemoteSourceError('SOURCE_NOT_FOUND');
+        return this.toSourceView(this.sql, sources[0]);
+      }
+      throw error;
+    }
+  }
+
   async get(
     workId: string,
     sourceId: string,
@@ -519,6 +661,35 @@ export class SqlSourceRepository
         and s.request_key = ${requestKey}
       limit 1`;
     return rows[0];
+  }
+
+  private async findPipelineRequest(
+    sql: ISql,
+    input: {
+      workId: string;
+      actorId: string;
+      requestKey: string | null;
+    },
+  ): Promise<
+    { requestFingerprint: string; sourceId: string | null } | undefined
+  > {
+    if (!input.requestKey) return undefined;
+    const rows = await sql<PipelineRequestRow[]>`
+      select request_fingerprint as "requestFingerprint",
+             request_payload as payload
+      from pipeline_runs
+      where work_id = ${input.workId}
+        and operation = 'remoteFetch'
+        and initiator_id = ${input.actorId}
+        and request_key = ${input.requestKey}
+      limit 1`;
+    const row = rows[0];
+    return row
+      ? {
+          requestFingerprint: row.requestFingerprint,
+          sourceId: pipelinePayloadSourceId(row.payload),
+        }
+      : undefined;
   }
 
   private async findSource(

@@ -91,6 +91,13 @@ export interface CreateRemoteSourceRequest {
   readonly idempotencyKey?: string;
 }
 
+export interface ReplaceRemoteSourceRequest {
+  readonly url: string;
+  readonly expectedRevision: number;
+  readonly ifMatchRevision?: number;
+  readonly idempotencyKey?: string;
+}
+
 export class SourceRequestError extends Error {
   constructor(
     readonly code: 'INVALID_SOURCE_REQUEST',
@@ -105,6 +112,12 @@ const requestKeys = new Set([
   'url',
   'role',
   'filename',
+  'idempotencyKey',
+]);
+
+const replaceRequestKeys = new Set([
+  'url',
+  'expectedRevision',
   'idempotencyKey',
 ]);
 
@@ -163,6 +176,64 @@ export function parseCreateRemoteSourceRequest(
     ...(input.filename === undefined
       ? {}
       : { filename: input.filename as string }),
+    ...(bodyKey || headerKey
+      ? { idempotencyKey: (bodyKey ?? headerKey) as string }
+      : {}),
+  };
+}
+
+function parsePositiveRevision(value: unknown, field: string): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1)
+    invalid(field);
+  return value;
+}
+
+function parseIfMatchRevision(value: string): number {
+  const match = /^"([1-9][0-9]*)"$/.exec(value.trim());
+  if (!match) invalid('ifMatch');
+  return parsePositiveRevision(Number(match[1]), 'ifMatch');
+}
+
+export function parseReplaceRemoteSourceRequest(
+  value: unknown,
+  headerIdempotencyKey?: string,
+  ifMatchHeader?: string,
+): ReplaceRemoteSourceRequest {
+  if (!value || typeof value !== 'object' || Array.isArray(value))
+    invalid('body');
+  const input = value as Record<string, unknown>;
+  for (const key of Object.keys(input))
+    if (!replaceRequestKeys.has(key)) invalid(key);
+  if (typeof input.url !== 'string' || input.url.length === 0) invalid('url');
+  const expectedRevision = parsePositiveRevision(
+    input.expectedRevision,
+    'expectedRevision',
+  );
+  if (
+    input.idempotencyKey !== undefined &&
+    (typeof input.idempotencyKey !== 'string' ||
+      !input.idempotencyKey.trim() ||
+      input.idempotencyKey.length > 128)
+  )
+    invalid('idempotencyKey');
+  if (headerIdempotencyKey !== undefined) {
+    if (!headerIdempotencyKey.trim() || headerIdempotencyKey.length > 128)
+      invalid('idempotencyKey');
+  }
+  const bodyKey =
+    typeof input.idempotencyKey === 'string'
+      ? input.idempotencyKey.trim()
+      : undefined;
+  const headerKey = headerIdempotencyKey?.trim();
+  if (bodyKey && headerKey && bodyKey !== headerKey) invalid('idempotencyKey');
+  const ifMatchRevision =
+    ifMatchHeader === undefined
+      ? undefined
+      : parseIfMatchRevision(ifMatchHeader);
+  return {
+    url: input.url,
+    expectedRevision,
+    ...(ifMatchRevision === undefined ? {} : { ifMatchRevision }),
     ...(bodyKey || headerKey
       ? { idempotencyKey: (bodyKey ?? headerKey) as string }
       : {}),

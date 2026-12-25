@@ -17,6 +17,7 @@ import {
   Patch,
   PayloadTooLargeException,
   Post,
+  PreconditionFailedException,
   Put,
   Query,
   Req,
@@ -128,12 +129,14 @@ import {
 } from './modules/sources/adapters/unsupported-page.js';
 import {
   parseCreateRemoteSourceRequest,
+  parseReplaceRemoteSourceRequest,
   SourceRequestError,
 } from './contracts/source.js';
 import {
   RemoteSourceError,
   RemoteSourceService,
   SourceAdapterRegistry,
+  SourceRevisionConflict,
 } from './modules/sources/remote-source.js';
 import { StageError } from './modules/sources/stage-object.js';
 import type {
@@ -159,6 +162,13 @@ function mapDomainError(error: unknown): never {
       throw new PayloadTooLargeException(payload);
     throw new BadRequestException(payload);
   }
+  if (error instanceof SourceRevisionConflict)
+    throw new PreconditionFailedException({
+      message: error.code,
+      code: error.code,
+      currentRevision: error.currentRevision,
+      current: error.current,
+    });
   if (error instanceof PipelineRunConflict)
     throw new ConflictException(error.message);
   if (error instanceof HighlightRevisionConflict)
@@ -281,6 +291,17 @@ function mapDomainError(error: unknown): never {
     throw new BadGatewayException(`clipyyy failed: ${error.code}`);
   }
   throw error;
+}
+
+function singleHeader(
+  request: IncomingMessage,
+  name: 'if-match' | 'idempotency-key',
+): string | undefined {
+  const value = request.headers[name];
+  if (!Array.isArray(value)) return value;
+  if (value.length !== 1)
+    throw new SourceRequestError('INVALID_SOURCE_REQUEST', name);
+  return value[0];
 }
 
 function prefersRespondAsync(request: IncomingMessage): boolean {
@@ -436,6 +457,36 @@ class WorksController {
     try {
       const parsed = parseCreateRemoteSourceRequest(body, idempotencyHeader);
       const result = await this.remoteSources.create(id, actorId, parsed);
+      response.statusCode = result.statusCode;
+      if (result.source.statusUrl)
+        response.setHeader('Location', result.source.statusUrl);
+      return result.source;
+    } catch (error) {
+      mapDomainError(error);
+    }
+  }
+
+  @Post(':id/sources/:sourceId/url')
+  async replaceSourceUrl(
+    @Req() request: IncomingMessage,
+    @Res({ passthrough: true }) response: ServerResponse,
+    @Param('id') id: string,
+    @Param('sourceId') sourceId: string,
+    @Body() body: unknown,
+  ) {
+    const { actorId } = this.session.require(request, true);
+    try {
+      const parsed = parseReplaceRemoteSourceRequest(
+        body,
+        singleHeader(request, 'idempotency-key'),
+        singleHeader(request, 'if-match'),
+      );
+      const result = await this.remoteSources.replace(
+        id,
+        sourceId,
+        actorId,
+        parsed,
+      );
       response.statusCode = result.statusCode;
       if (result.source.statusUrl)
         response.setHeader('Location', result.source.statusUrl);

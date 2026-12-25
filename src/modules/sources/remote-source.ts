@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { basename } from 'node:path';
 import type {
   CreateRemoteSourceRequest,
+  ReplaceRemoteSourceRequest,
   SourceAllowedAction,
   SourceCreateResponse,
   SourceFailureView,
@@ -70,6 +71,17 @@ export class RemoteSourceError extends Error {
   ) {
     super(code);
     this.retryable = options.retryable ?? transientCodes.has(code);
+  }
+}
+
+export class SourceRevisionConflict extends Error {
+  readonly code = 'SOURCE_REVISION_CONFLICT';
+
+  constructor(
+    readonly currentRevision: number,
+    readonly current: SourceView,
+  ) {
+    super('SOURCE_REVISION_CONFLICT');
   }
 }
 
@@ -198,6 +210,24 @@ export interface CreateManualSourceRecord {
   readonly requestFingerprint: string;
 }
 
+export interface ReplaceSourceUrlRecord {
+  readonly sourceId: string;
+  readonly workId: string;
+  readonly actorId: string;
+  readonly expectedRevision: number;
+  readonly ifMatchRevision: number | null;
+  readonly inputKind: SourceInputKind;
+  readonly provider: string;
+  readonly adapterVersion: string;
+  readonly host: string;
+  readonly urlFingerprint: string;
+  readonly filename: string;
+  readonly requestKey: string | null;
+  readonly requestFingerprint: string;
+  readonly fetchUrl: string;
+  readonly credentialExpiresAt: Date;
+}
+
 export interface SourceRepository {
   createManual(input: CreateManualSourceRecord): Promise<{
     source: SourceView;
@@ -211,6 +241,7 @@ export interface SourceRepository {
   list(workId: string, actorId: string): Promise<SourceView[]>;
   getCredential(id: string): Promise<SourceCredentialRecord | undefined>;
   revokeCredential(id: string): Promise<void>;
+  replaceUrl?(input: ReplaceSourceUrlRecord): Promise<SourceView>;
 }
 
 export interface RemoteImportJob {
@@ -379,6 +410,22 @@ function requestFingerprint(input: {
     .digest('hex');
 }
 
+function replaceRequestFingerprint(input: {
+  sourceId: string;
+  expectedRevision: number;
+  ifMatchRevision: number | null;
+  inputKind: SourceInputKind;
+  urlFingerprint: string;
+  fetchUrlFingerprint: string;
+  filename: string;
+  provider: string | null;
+  adapterVersion: string | null;
+}): string {
+  return createHash('sha256')
+    .update(JSON.stringify({ version: 1, operation: 'replaceUrl', ...input }))
+    .digest('hex');
+}
+
 export interface CreateSourceResult {
   readonly statusCode: 201 | 202;
   readonly source: SourceCreateResponse;
@@ -490,6 +537,66 @@ export class RemoteSourceService {
     const source = await this.sources.get(workId, sourceId, actorId);
     if (!source) throw new RemoteSourceError('SOURCE_NOT_FOUND');
     return source;
+  }
+
+  async replace(
+    workId: string,
+    sourceId: string,
+    actorId: string,
+    request: ReplaceRemoteSourceRequest,
+  ): Promise<{ statusCode: 202; source: SourceCreateResponse }> {
+    if (!(await this.works.hasWork(workId, actorId)))
+      throw new RemoteSourceError('SOURCE_NOT_FOUND');
+    if (!this.sources.replaceUrl)
+      throw new RemoteSourceError('SOURCE_NOT_CONFIGURED');
+    const normalized = this.urls.normalize(request.url);
+    const resolution = this.adapters.resolve({
+      requestedKind: 'directFile',
+      url: normalized,
+    });
+    if (
+      resolution.outcome !== 'fetch' ||
+      resolution.provider === null ||
+      resolution.adapterVersion === null
+    )
+      throw new RemoteSourceError('SOURCE_NOT_CONFIGURED');
+    const effective = this.urls.normalize(
+      resolution.fetchUrl ?? normalized.url,
+    );
+    const filename =
+      (resolution.filename ? normalizeFilename(resolution.filename) : null) ??
+      'remote-source.bin';
+    const fingerprint = replaceRequestFingerprint({
+      sourceId,
+      expectedRevision: request.expectedRevision,
+      ifMatchRevision: request.ifMatchRevision ?? null,
+      inputKind: resolution.inputKind,
+      urlFingerprint: normalized.fingerprint,
+      fetchUrlFingerprint: effective.fingerprint,
+      filename,
+      provider: resolution.provider,
+      adapterVersion: resolution.adapterVersion,
+    });
+    const source = await this.sources.replaceUrl({
+      sourceId,
+      workId,
+      actorId,
+      expectedRevision: request.expectedRevision,
+      ifMatchRevision: request.ifMatchRevision ?? null,
+      inputKind: resolution.inputKind,
+      provider: resolution.provider,
+      adapterVersion: resolution.adapterVersion,
+      host: normalized.host,
+      urlFingerprint: normalized.fingerprint,
+      filename,
+      requestKey: request.idempotencyKey ?? null,
+      requestFingerprint: fingerprint,
+      fetchUrl: effective.url,
+      credentialExpiresAt: new Date(
+        this.now().getTime() + this.credentialTtlMs,
+      ),
+    });
+    return { statusCode: 202, source: sourceCreateResponse(source) };
   }
 
   async list(workId: string, actorId: string): Promise<SourceView[]> {
