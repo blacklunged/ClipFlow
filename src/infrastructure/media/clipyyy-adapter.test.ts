@@ -2,10 +2,13 @@ import assert from 'node:assert/strict';
 import {
   chmod,
   lstat,
+  mkdir,
   mkdtemp,
   readFile,
   readlink,
   rm,
+  stat,
+  utimes,
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -13,9 +16,10 @@ import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import {
   ClipEngineError,
-  PRIMARY_CLIP_MODEL,
   type ClipEngineRequest,
+  PRIMARY_CLIP_MODEL,
 } from '../../modules/sources/clip-production.js';
+import { MediaResourceManager } from '../process/media-resources.js';
 import { ClipyyyAdapter } from './clipyyy-adapter.js';
 
 type FakeMode =
@@ -253,6 +257,56 @@ describe('clipyyy adapter', () => {
         (error: unknown) =>
           error instanceof ClipEngineError && error.code === 'CANCELLED',
       );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects insufficient disk space before starting the binary', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'clipflow-clipyyy-'));
+    try {
+      const fake = await fakeScript(root, 'ok');
+      const resources = new MediaResourceManager({
+        minFreeBytes: 100,
+        freeBytes: async () => 0,
+      });
+      await assert.rejects(
+        () =>
+          new ClipyyyAdapter({ binaryPath: fake.path, resources }).produce(
+            requestFor(root),
+          ),
+        (error: unknown) =>
+          error instanceof ClipEngineError &&
+          error.code === 'OUTPUT_LIMIT' &&
+          error.detail === 'DISK_SPACE_INSUFFICIENT',
+      );
+      assert.equal(await stat(fake.debugArgs).catch(() => null), null);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('removes only stale orphaned job directories before a run', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'clipflow-clipyyy-'));
+    try {
+      const fake = await fakeScript(root, 'ok');
+      const jobs = join(root, 'jobs');
+      const jobDirectory = join(jobs, '00000000-0000-4000-8000-000000000001');
+      const orphan = join(jobs, '00000000-0000-4000-8000-000000000002');
+      const unrelated = join(jobs, 'notes');
+      await mkdir(orphan, { recursive: true });
+      await mkdir(unrelated, { recursive: true });
+      await writeFile(join(orphan, 'old.tmp'), 'old');
+      await writeFile(join(unrelated, 'keep.txt'), 'keep');
+      const oldSeconds = (Date.now() - 2 * 60 * 60_000) / 1000;
+      await utimes(orphan, oldSeconds, oldSeconds);
+      await new ClipyyyAdapter({ binaryPath: fake.path }).produce({
+        ...requestFor(root),
+        jobDirectory,
+      });
+      await assert.rejects(() => stat(orphan));
+      await stat(unrelated);
+      await stat(jobDirectory);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

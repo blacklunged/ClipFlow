@@ -1,7 +1,15 @@
 import { spawn } from 'node:child_process';
+import {
+  MediaResourceError,
+  type MediaResourceManager,
+} from './media-resources.js';
 
 export type BoundedProcessErrorCode =
-  'SPAWN_FAILED' | 'TIMEOUT' | 'ABORTED' | 'OUTPUT_LIMIT';
+  | 'SPAWN_FAILED'
+  | 'TIMEOUT'
+  | 'ABORTED'
+  | 'OUTPUT_LIMIT'
+  | 'DISK_SPACE_INSUFFICIENT';
 
 export class BoundedProcessError extends Error {
   constructor(
@@ -20,6 +28,9 @@ export interface BoundedProcessOptions {
   maxStdoutBytes?: number;
   maxStderrBytes?: number;
   killGraceMs?: number;
+  mediaResources?: MediaResourceManager;
+  resourcePath?: string;
+  minFreeDiskBytes?: number;
   onStdout?: (chunk: Buffer) => void;
   onStderr?: (chunk: Buffer) => void;
 }
@@ -59,6 +70,43 @@ export function runBoundedProcess(
     return Promise.reject(new RangeError('timeoutMs must be positive'));
   if (options.signal?.aborted)
     return Promise.reject(new BoundedProcessError('ABORTED'));
+
+  const start = () =>
+    spawnBoundedProcess(command, args, {
+      ...options,
+      timeoutMs,
+      maxStdoutBytes,
+      maxStderrBytes,
+      killGraceMs,
+    });
+  if (!options.mediaResources) return start();
+  return options.mediaResources
+    .run(start, {
+      path: options.resourcePath ?? options.cwd ?? process.cwd(),
+      signal: options.signal,
+      minFreeBytes: options.minFreeDiskBytes,
+    })
+    .catch((error: unknown) => {
+      if (error instanceof MediaResourceError) {
+        if (error.code === 'CANCELLED')
+          throw new BoundedProcessError('ABORTED');
+        throw new BoundedProcessError(error.code, error.message);
+      }
+      throw error;
+    });
+}
+
+function spawnBoundedProcess(
+  command: string,
+  args: readonly string[],
+  options: BoundedProcessOptions & {
+    timeoutMs: number;
+    maxStdoutBytes: number;
+    maxStderrBytes: number;
+    killGraceMs: number;
+  },
+): Promise<BoundedProcessResult> {
+  const { timeoutMs, maxStdoutBytes, maxStderrBytes, killGraceMs } = options;
 
   return new Promise((resolve, reject) => {
     let settled = false;
