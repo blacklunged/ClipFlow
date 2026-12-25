@@ -200,6 +200,90 @@ test('chunked upload resumes missing parts and reports progress', async () => {
   );
 });
 
+test('background upload accepts a durable run and polls status by ID', async () => {
+  const bytes = new Uint8Array([1, 2, 3, 4]);
+  const session = {
+    id: 'upload-bg',
+    workId: 'work-1',
+    direction: 'upload',
+    filename: 'clip.mp4',
+    role: 'video',
+    sizeBytes: 4,
+    chunkSizeBytes: 4,
+    totalChunks: 1,
+    receivedBytes: 4,
+    missingChunks: [],
+    status: 'uploading',
+    artifactId: null,
+    createdAt: '2026-12-25T00:00:00.000Z',
+    updatedAt: '2026-12-25T00:00:00.000Z',
+  };
+  let runReads = 0;
+  const calls = [];
+  const request = async (path, init) => {
+    calls.push({ path, init });
+    if (path.endsWith('/complete')) {
+      assert.equal(init.headers.Prefer, 'respond-async');
+      return Response.json(
+        {
+          runId: 'run-bg',
+          stepId: 'step-bg',
+          status: 'queued',
+          statusUrl: '/api/v1/runs/run-bg',
+        },
+        { status: 202 },
+      );
+    }
+    if (path === '/api/v1/runs/run-bg') {
+      runReads += 1;
+      return Response.json({
+        id: 'run-bg',
+        workId: 'work-1',
+        operation: 'copy',
+        status: runReads === 1 ? 'running' : 'succeeded',
+        statusUrl: '/api/v1/runs/run-bg',
+        steps: [
+          {
+            id: 'step-bg',
+            status: runReads === 1 ? 'running' : 'succeeded',
+            acceptedResultRef:
+              runReads === 1 ? null : { id: 'artifact-bg', revision: 1 },
+            latestAttempt: { failureCode: null },
+          },
+        ],
+      });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  const api = new ClipFlowApi(request);
+  const file = {
+    name: 'clip.mp4',
+    size: bytes.length,
+    slice(start, end) {
+      return new Blob([bytes.slice(start, end)]);
+    },
+  };
+  const result = await api.uploadFileBackground(
+    'work-1',
+    file,
+    'video',
+    'csrf-1',
+    { session, pollIntervalMs: 1, timeoutMs: 1_000 },
+  );
+  assert.equal(result.accepted.runId, 'run-bg');
+  assert.equal(result.run.status, 'succeeded');
+  assert.equal(result.run.steps[0].acceptedResultRef.id, 'artifact-bg');
+  assert.equal(runReads, 2);
+  assert.deepEqual(
+    calls.map((call) => call.path),
+    [
+      '/api/v1/works/work-1/uploads/upload-bg/complete',
+      '/api/v1/runs/run-bg',
+      '/api/v1/runs/run-bg',
+    ],
+  );
+});
+
 test('S3 import, clip run and artifact list keep explicit provenance', async () => {
   const calls = [];
   const request = async (path, init) => {
@@ -363,6 +447,78 @@ test('manual render posts millisecond bounds and exposes an explicit download UR
   assert.equal(
     api.artifactContentUrl(result.artifact.id, true),
     '/api/v1/artifacts/export%2F1/content?download=1',
+  );
+});
+
+test('background render accepts a durable run and polls its status by ID', async () => {
+  const input = {
+    sourceArtifactId: 'video-1',
+    startMs: 0,
+    endMs: 1_000,
+    profile: 'vertical-360-preview',
+    idempotencyKey: 'background-1',
+  };
+  const calls = [];
+  let runReads = 0;
+  let accepted;
+  const api = new ClipFlowApi(async (path, init) => {
+    calls.push({ path, init });
+    if (path === '/api/v1/works/work-1/renders') {
+      assert.equal(init.method, 'POST');
+      assert.equal(init.headers.Prefer, 'respond-async');
+      assert.equal(init.headers['X-CSRF-Token'], 'csrf');
+      assert.deepEqual(JSON.parse(init.body), input);
+      return Response.json(
+        {
+          runId: 'run-render',
+          stepId: 'step-render',
+          status: 'queued',
+          statusUrl: '/api/v1/runs/run-render',
+        },
+        { status: 202 },
+      );
+    }
+    if (path === '/api/v1/runs/run-render') {
+      runReads += 1;
+      return Response.json({
+        id: 'run-render',
+        workId: 'work-1',
+        operation: 'render',
+        status: runReads === 1 ? 'running' : 'succeeded',
+        statusUrl: '/api/v1/runs/run-render',
+        steps: [
+          {
+            id: 'step-render',
+            status: runReads === 1 ? 'running' : 'succeeded',
+            acceptedResultRef:
+              runReads === 1 ? null : { id: 'render-artifact', revision: 1 },
+            latestAttempt: { failureCode: null },
+          },
+        ],
+      });
+    }
+    throw new Error(`unexpected ${path}`);
+  });
+
+  const result = await api.renderClipBackground('work-1', input, 'csrf', {
+    pollIntervalMs: 1,
+    timeoutMs: 1_000,
+    onAccepted: (value) => {
+      accepted = value;
+    },
+  });
+
+  assert.equal(accepted.runId, 'run-render');
+  assert.equal(result.run.status, 'succeeded');
+  assert.equal(result.run.steps[0].acceptedResultRef.id, 'render-artifact');
+  assert.equal(runReads, 2);
+  assert.deepEqual(
+    calls.map((call) => call.path),
+    [
+      '/api/v1/works/work-1/renders',
+      '/api/v1/runs/run-render',
+      '/api/v1/runs/run-render',
+    ],
   );
 });
 

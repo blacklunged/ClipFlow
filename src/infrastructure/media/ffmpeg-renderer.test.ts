@@ -3,6 +3,10 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import {
+  MediaResourceError,
+  MediaResourceManager,
+} from '../process/media-resources.js';
 import { FfmpegClipRenderer } from './ffmpeg-clip-renderer.js';
 
 const probe = {
@@ -51,6 +55,45 @@ test('propagates timeout and commits a same-filesystem temporary output', async 
     );
     assert.equal(timeout, 12345);
     assert.equal(await readFile(outputPath, 'utf8'), 'rendered');
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('does not probe or create output files when disk space is insufficient', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'clipflow-adapter-test-'));
+  const inputPath = join(directory, 'input.mp4');
+  const outputPath = join(directory, 'output.mp4');
+  let probed = false;
+  let executed = false;
+  await writeFile(inputPath, 'input');
+  const resources = new MediaResourceManager({
+    minFreeBytes: 100,
+    freeBytes: async () => 0,
+  });
+  try {
+    await assert.rejects(
+      () =>
+        new FfmpegClipRenderer(
+          {
+            run: async () => {
+              executed = true;
+            },
+          },
+          {
+            probe: async () => {
+              probed = true;
+              return probe;
+            },
+          },
+          resources,
+        ).render({ inputPath, outputPath, startMs: 0, endMs: 1000 }),
+      (error: unknown) =>
+        error instanceof MediaResourceError &&
+        error.code === 'DISK_SPACE_INSUFFICIENT',
+    );
+    assert.equal(probed, false);
+    assert.equal(executed, false);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

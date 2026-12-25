@@ -1,19 +1,35 @@
-import { lstat, mkdir, realpath, stat, symlink } from 'node:fs/promises';
-import { isAbsolute, join, relative } from 'node:path';
+import {
+  lstat,
+  mkdir,
+  realpath,
+  stat,
+  symlink,
+  utimes,
+} from 'node:fs/promises';
+import { dirname, isAbsolute, join, relative } from 'node:path';
 import {
   CLIPYYY_REVISION,
-  ClipEngineError,
-  isAllowedClipModel,
   type ClipCost,
   type ClipEngine,
+  ClipEngineError,
   type ClipEngineRequest,
   type ClipEngineResult,
+  isAllowedClipModel,
   type ProducedClip,
 } from '../../modules/sources/clip-production.js';
 import {
   BoundedProcessError,
   runBoundedProcess,
 } from '../process/bounded-process.js';
+import {
+  getDefaultMediaResourceManager,
+  MediaResourceError,
+  type MediaResourceManager,
+} from '../process/media-resources.js';
+import {
+  cleanupOrphanedTemporaryDirectories,
+  markTemporaryPathActive,
+} from '../process/temporary-artifacts.js';
 
 export interface ClipyyyAdapterOptions {
   binaryPath?: string;
@@ -24,6 +40,8 @@ export interface ClipyyyAdapterOptions {
   maxStderrBytes?: number;
   maxFileBytes?: number;
   killGraceMs?: number;
+  minFreeDiskBytes?: number;
+  resources?: MediaResourceManager;
 }
 
 const INHERITED_ENV = [
@@ -78,6 +96,8 @@ export class ClipyyyAdapter implements ClipEngine {
   private readonly maxStderrBytes: number;
   private readonly maxFileBytes: number;
   private readonly killGraceMs: number;
+  private readonly minFreeDiskBytes?: number;
+  private readonly resources: MediaResourceManager;
   private versionPromise?: Promise<string>;
 
   constructor(private readonly options: ClipyyyAdapterOptions = {}) {
@@ -89,14 +109,43 @@ export class ClipyyyAdapter implements ClipEngine {
     this.maxStderrBytes = options.maxStderrBytes ?? 1024 * 1024;
     this.maxFileBytes = options.maxFileBytes ?? 2 * 1024 * 1024 * 1024;
     this.killGraceMs = options.killGraceMs ?? 5_000;
+    this.minFreeDiskBytes = options.minFreeDiskBytes;
+    this.resources = options.resources ?? getDefaultMediaResourceManager();
   }
 
   async produce(request: ClipEngineRequest): Promise<ClipEngineResult> {
     if (!isAllowedClipModel(request.model))
       throw new ClipEngineError('FORBIDDEN_MODEL', request.model);
+    const releaseActive = markTemporaryPathActive(request.jobDirectory);
+    try {
+      return await this.resources.run(() => this.produceAdmitted(request), {
+        path: request.jobDirectory,
+        signal: request.signal,
+        minFreeBytes: this.minFreeDiskBytes,
+      });
+    } catch (error) {
+      if (error instanceof MediaResourceError) {
+        if (error.code === 'CANCELLED')
+          throw new ClipEngineError('CANCELLED', 'clipyyy was cancelled');
+        throw new ClipEngineError('OUTPUT_LIMIT', 'DISK_SPACE_INSUFFICIENT');
+      }
+      throw error;
+    } finally {
+      releaseActive();
+    }
+  }
+
+  private async produceAdmitted(
+    request: ClipEngineRequest,
+  ): Promise<ClipEngineResult> {
     const version = await this.version(request.signal);
     const homeDirectory = join(request.jobDirectory, 'clipyyy-home');
     const outputDirectory = join(request.jobDirectory, 'output');
+    await cleanupOrphanedTemporaryDirectories({
+      rootDirectory: dirname(request.jobDirectory),
+      kind: 'job',
+      protectedPaths: [request.jobDirectory],
+    });
     await mkdir(homeDirectory, { recursive: true, mode: 0o700 });
     await mkdir(outputDirectory, { recursive: true, mode: 0o700 });
     await this.linkModelCache(homeDirectory, request.modelCacheDirectory);
@@ -130,6 +179,8 @@ export class ClipyyyAdapter implements ClipEngine {
         maxStdoutBytes: this.maxStdoutBytes,
         maxStderrBytes: this.maxStderrBytes,
         killGraceMs: this.killGraceMs,
+        mediaResources: this.resources,
+        resourcePath: request.jobDirectory,
       });
     } catch (error) {
       if (error instanceof BoundedProcessError) {
@@ -141,6 +192,8 @@ export class ClipyyyAdapter implements ClipEngine {
           throw new ClipEngineError('CANCELLED', 'clipyyy was cancelled');
         if (error.code === 'OUTPUT_LIMIT')
           throw new ClipEngineError('OUTPUT_LIMIT', 'clipyyy output limit');
+        if (error.code === 'DISK_SPACE_INSUFFICIENT')
+          throw new ClipEngineError('OUTPUT_LIMIT', 'DISK_SPACE_INSUFFICIENT');
       }
       throw error;
     }
@@ -162,7 +215,17 @@ export class ClipyyyAdapter implements ClipEngine {
         redact(detail, this.options.openRouterApiKey),
       );
     }
-    return this.parseResult(payload, request, outputDirectory, version);
+    const parsedResult = await this.parseResult(
+      payload,
+      request,
+      outputDirectory,
+      version,
+    );
+    const completedAt = new Date();
+    await utimes(request.jobDirectory, completedAt, completedAt).catch(
+      () => undefined,
+    );
+    return parsedResult;
   }
 
   private async parseResult(

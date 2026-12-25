@@ -6,7 +6,6 @@ import {
   type Mp4QualityReport,
   manualStep,
   type RenderProfileName,
-  RenderQualityError,
   type RenderResultView,
   type S3ImportView,
   type SessionView,
@@ -101,9 +100,6 @@ function RenderForm({
   const [profile, setProfile] = useState<RenderProfileName>('vertical-1080-v1');
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
-  const [failedQuality, setFailedQuality] = useState<Mp4QualityReport | null>(
-    null,
-  );
   const [result, setResult] = useState<RenderResultView | null>(null);
   const request = useRef<AbortController | null>(null);
   const lastAttempt = useRef<{ parameters: string; key: string } | null>(null);
@@ -117,7 +113,6 @@ function RenderForm({
     event.preventDefault();
     if (request.current || !sourceArtifactId) return;
     setError('');
-    setFailedQuality(null);
     setResult(null);
     const startMs = Math.round(Number(start) * 1000);
     const endMs = Math.round(Number(end) * 1000);
@@ -138,20 +133,50 @@ function RenderForm({
     request.current = abort;
     setPending(true);
     try {
-      const rendered = await api.renderClip(
+      const { run } = await api.renderClipBackground(
         workId,
         { ...input, idempotencyKey: lastAttempt.current.key },
         csrfToken,
-        abort.signal,
+        { signal: abort.signal },
       );
       if (abort.signal.aborted) return;
+      if (run.status !== 'succeeded') {
+        const failureCode =
+          run.steps[0]?.latestAttempt?.failureCode ?? run.status;
+        lastAttempt.current = null;
+        if (failureCode === 'RENDER_QUALITY_CHECK_FAILED')
+          throw new Error('Экспорт не прошёл техническую проверку.');
+        throw new Error(`Фоновый экспорт завершился: ${failureCode}.`);
+      }
+      const resultRef = run.steps[0]?.acceptedResultRef;
+      if (!resultRef)
+        throw new Error('Фоновый экспорт завершён без принятого файла.');
+      const artifacts = await api.listArtifacts(workId);
+      if (abort.signal.aborted) return;
+      const accepted = artifacts.find(
+        ({ artifact }) => artifact.id === resultRef.id,
+      );
+      if (!accepted) throw new Error('Принятый MP4 не найден в работе.');
+      const savedProfile = accepted.link.metadata.profile as
+        | RenderProfileName
+        | undefined;
+      const quality = accepted.link.metadata.quality as
+        | Mp4QualityReport
+        | undefined;
+      if (!savedProfile || !quality)
+        throw new Error('У принятого MP4 отсутствуют данные проверки.');
+      const rendered: RenderResultView = {
+        ...accepted,
+        reused: false,
+        metadata: accepted.link.metadata,
+        profile: savedProfile,
+        quality,
+      };
       setResult(rendered);
       onAccepted(rendered);
     } catch (failure) {
       if (abort.signal.aborted) return;
-      if (failure instanceof RenderQualityError)
-        setFailedQuality(failure.quality);
-      else setError(errorText(failure));
+      setError(errorText(failure));
     } finally {
       request.current = null;
       if (!abort.signal.aborted) setPending(false);
@@ -219,18 +244,13 @@ function RenderForm({
           <option value="vertical-360-preview">Вертикальный 360 × 640</option>
         </select>
         <button type="submit" disabled={pending || !sourceArtifactId}>
-          {pending ? 'Экспортируем MP4…' : 'Экспортировать MP4'}
+          {pending ? 'Экспортируем MP4 в фоне…' : 'Экспортировать MP4'}
         </button>
       </form>
       {error && (
         <p role="alert" className="error">
           {error}
         </p>
-      )}
-      {failedQuality && (
-        <div role="alert">
-          <RenderQuality quality={failedQuality} />
-        </div>
       )}
       {result && (
         <div aria-live="polite">
@@ -298,7 +318,9 @@ export function App() {
     setClipError('');
   }
 
-  async function refreshArtifacts(targetWorkId: string): Promise<void> {
+  async function refreshArtifacts(
+    targetWorkId: string,
+  ): Promise<WorkArtifactView[]> {
     const list = await api.listArtifacts(targetWorkId);
     setArtifacts(list);
     setClipSource((current) => {
@@ -306,6 +328,7 @@ export function App() {
         return current;
       return list.find((item) => item.link.role === 'video')?.artifact.id ?? '';
     });
+    return list;
   }
 
   async function run(action: () => Promise<void>): Promise<void> {
@@ -394,7 +417,7 @@ export function App() {
     setMessage('');
     let latest = uploadSession;
     try {
-      const result = await api.uploadFile(
+      const { run } = await api.uploadFileBackground(
         work.id,
         uploadFile,
         uploadRole,
@@ -409,11 +432,36 @@ export function App() {
             latest = next;
             setUploadSession(next);
           },
+          onAccepted: (accepted) => {
+            setMessage(
+              `Файл передан. Фоновая задача ${accepted.runId} выполняется.`,
+            );
+          },
         },
       );
+      if (run.status !== 'succeeded') {
+        const failureCode =
+          run.steps[0]?.latestAttempt?.failureCode ?? run.status;
+        throw new Error(`Фоновая проверка файла завершилась: ${failureCode}.`);
+      }
+      if (!latest) throw new Error('Сеанс загрузки не найден.');
+      const completedSession = await api.getUpload(work.id, latest.id);
+      const artifactId =
+        run.steps[0]?.acceptedResultRef?.id ?? completedSession.artifactId;
+      const list = await refreshArtifacts(work.id);
+      const accepted = list.find((item) => item.artifact.id === artifactId);
+      if (!accepted) throw new Error('Принятый файл не найден в работе.');
+      const result: UploadCompleteView = {
+        session: completedSession,
+        media: {
+          artifact: accepted.artifact,
+          link: accepted.link,
+          reused: false,
+          metadata: accepted.link.metadata,
+        },
+      };
       setUploadSession(result.session);
       setUploaded(result);
-      await refreshArtifacts(work.id);
       setMessage(
         `Файл ${result.media.link.filename} принят как ${result.media.link.role} (${formatBytes(result.media.artifact.sizeBytes)}).`,
       );
