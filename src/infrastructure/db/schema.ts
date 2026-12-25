@@ -131,6 +131,69 @@ export const workArtifacts = pgTable(
   ],
 );
 
+export const highlightRevisions = pgTable(
+  'highlight_revisions',
+  {
+    highlightId: text('highlight_id').notNull(),
+    revision: integer('revision').notNull(),
+    workId: text('work_id')
+      .notNull()
+      .references(() => works.id, { onDelete: 'restrict' }),
+    sourceArtifactId: text('source_artifact_id').references(
+      () => artifacts.id,
+      { onDelete: 'restrict' },
+    ),
+    sourceDurationMs: integer('source_duration_ms').notNull(),
+    startMs: integer('start_ms').notNull(),
+    punchlineMs: integer('punchline_ms'),
+    endMs: integer('end_ms').notNull(),
+    leadMs: integer('lead_ms').notNull().default(0),
+    origin: text('origin').notNull(),
+    actorId: text('actor_id').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.highlightId, table.revision] }),
+    index('highlight_revisions_work_latest_idx').on(
+      table.workId,
+      table.highlightId,
+      table.revision.desc(),
+    ),
+    index('highlight_revisions_source_idx')
+      .on(table.sourceArtifactId)
+      .where(sql`${table.sourceArtifactId} is not null`),
+    check(
+      'highlight_revisions_id_nonempty',
+      sql`length(${table.highlightId}) > 0`,
+    ),
+    check('highlight_revisions_revision_positive', sql`${table.revision} > 0`),
+    check(
+      'highlight_revisions_source_duration_positive',
+      sql`${table.sourceDurationMs} > 0`,
+    ),
+    check('highlight_revisions_start_nonnegative', sql`${table.startMs} >= 0`),
+    check('highlight_revisions_lead_nonnegative', sql`${table.leadMs} >= 0`),
+    check(
+      'highlight_revisions_range',
+      sql`${table.startMs} < ${table.endMs} AND ${table.endMs} <= ${table.sourceDurationMs}`,
+    ),
+    check(
+      'highlight_revisions_punchline_range',
+      sql`${table.punchlineMs} is null OR (${table.punchlineMs} > ${table.startMs} AND ${table.punchlineMs} < ${table.endMs})`,
+    ),
+    check(
+      'highlight_revisions_origin_valid',
+      sql`${table.origin} in ('manual', 'import')`,
+    ),
+    check(
+      'highlight_revisions_actor_nonempty',
+      sql`length(${table.actorId}) > 0`,
+    ),
+  ],
+);
+
 export const uploadSessions = pgTable(
   'upload_sessions',
   {

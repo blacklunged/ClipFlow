@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { ClipFlowApi, formatBytes, manualStep, uploadPercent } from './api.ts';
+import {
+  ClipFlowApi,
+  formatBytes,
+  HighlightConflictError,
+  manualStep,
+  uploadPercent,
+} from './api.ts';
 
 test('session, create, import and export use cookie and CSRF', async () => {
   const calls = [];
@@ -551,4 +557,111 @@ test('default API client calls browser fetch with its global receiver', async ({
     (await new ClipFlowApi().session('token')).actorId,
     'operator-1',
   );
+});
+
+test('highlight client preserves revisions, CSRF and portable JSON', async () => {
+  const scene = {
+    id: 'scene-1',
+    workId: 'work-1',
+    revision: 2,
+    sourceArtifactId: null,
+    timeBase: 'source',
+    unit: 'ms',
+    sourceDurationMs: 180_000,
+    startMs: 120_000,
+    punchlineMs: 140_000,
+    endMs: 165_000,
+    leadMs: 500,
+    draft: true,
+    origin: 'manual',
+    actorId: 'operator-1',
+    createdAt: '2026-12-25T00:00:00.000Z',
+  };
+  const calls = [];
+  const api = new ClipFlowApi(async (path, init) => {
+    calls.push({ path, init });
+    if (path.endsWith('/highlights/export'))
+      return Response.json({ schemaVersion: 1 });
+    if (path.endsWith('/highlights/import')) return Response.json([scene]);
+    if (path.endsWith('/highlights/scene-1')) return Response.json(scene);
+    if (path.endsWith('/highlights') && init.method === 'POST')
+      return Response.json(scene);
+    return Response.json([scene]);
+  });
+  await api.listHighlights('work-1');
+  await api.createHighlight(
+    'work-1',
+    { sourceDurationMs: 180_000, startMs: 120_000, endMs: 165_000 },
+    'csrf',
+  );
+  await api.updateHighlight('work-1', 'scene-1', 1, { endMs: 170_000 }, 'csrf');
+  await api.exportHighlights('work-1');
+  const manifest = {
+    schemaVersion: 1,
+    kind: 'highlights',
+    timeBase: 'source',
+    mediaRef: 'main',
+    durationMs: 180_000,
+    selections: [],
+  };
+  await api.importHighlights('work-1', manifest, 'csrf', 'video-1');
+  assert.equal(calls[2].init.method, 'PATCH');
+  assert.equal(calls[2].init.headers['X-CSRF-Token'], 'csrf');
+  assert.deepEqual(JSON.parse(calls[2].init.body), {
+    endMs: 170_000,
+    expectedRevision: 1,
+  });
+  assert.deepEqual(JSON.parse(calls[4].init.body), {
+    highlights: manifest,
+    sourceArtifactId: 'video-1',
+  });
+});
+
+test('highlight conflict exposes the server copy for safe recovery', async () => {
+  const current = { id: 'scene-1', revision: 3 };
+  const api = new ClipFlowApi(async () =>
+    Response.json(
+      {
+        code: 'HIGHLIGHT_REVISION_CONFLICT',
+        currentRevision: 3,
+        current,
+      },
+      { status: 409 },
+    ),
+  );
+  await assert.rejects(
+    api.updateHighlight('work-1', 'scene-1', 2, { endMs: 10_000 }, 'csrf'),
+    (error) =>
+      error instanceof HighlightConflictError &&
+      error.currentRevision === 3 &&
+      error.current.id === 'scene-1',
+  );
+});
+
+test('exact frame client exposes the server timestamp and image bytes', async () => {
+  const image = new Blob([new Uint8Array([0xff, 0xd8, 0xff, 0xd9])], {
+    type: 'image/jpeg',
+  });
+  const api = new ClipFlowApi(async (path, init) => {
+    assert.equal(
+      path,
+      '/api/v1/works/work-1/highlights/frames?sourceArtifactId=video-1&positionMs=1300&direction=next',
+    );
+    assert.equal(init.method, 'GET');
+    return new Response(image, {
+      headers: {
+        'Content-Type': 'image/jpeg',
+        'X-ClipFlow-Frame-Timestamp-Ms': '1400',
+        'X-ClipFlow-Frame-Index': '3',
+        'X-ClipFlow-Frame-Total': '5',
+        'X-ClipFlow-Frame-Cached': 'true',
+      },
+    });
+  });
+  const frame = await api.getHighlightFrame('work-1', 'video-1', 1300, 'next');
+  assert.equal(frame.timestampMs, 1400);
+  assert.equal(frame.frameIndex, 3);
+  assert.equal(frame.totalFrames, 5);
+  assert.equal(frame.cached, true);
+  assert.equal(frame.blob.size, 4);
 });
