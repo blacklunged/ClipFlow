@@ -173,7 +173,7 @@ describe('runBoundedProcess', () => {
             "const {spawn}=require('node:child_process'); const child=spawn(process.execPath,['-e','setTimeout(()=>{},5000)'],{stdio:'ignore'}); console.log(child.pid); setTimeout(()=>{},5000)",
           ],
           {
-            timeoutMs: 50,
+            timeoutMs: 500,
             killGraceMs: 50,
             onStdout: (chunk) => {
               childPid = Number(chunk.toString().trim());

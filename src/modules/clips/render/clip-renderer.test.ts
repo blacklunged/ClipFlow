@@ -3,7 +3,6 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { MediaResourceManager } from '../../../infrastructure/process/media-resources.js';
 import type { MediaIntake } from '../../sources/media-intake.js';
 import type {
   ArtifactWithLink,
@@ -191,10 +190,24 @@ test('queues a second render instead of rejecting it as busy', async () => {
         reused: false,
       }),
     } as unknown as MediaIntake;
-    const resources = new MediaResourceManager({
-      minFreeBytes: 0,
-      freeBytes: async () => 1024 * 1024,
-    });
+    let resourceTail = Promise.resolve();
+    const resources = {
+      run: async <T>(operation: () => Promise<T>) => {
+        const previous = resourceTail;
+        let release!: () => void;
+        resourceTail = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        await previous;
+        try {
+          return await operation();
+        } finally {
+          release();
+        }
+      },
+      cleanup: async () => undefined,
+      markActive: () => () => undefined,
+    };
     const service = new WorkRenderService(
       renderer,
       { inspect: async () => quality },

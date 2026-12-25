@@ -34,6 +34,11 @@ import {
 } from './infrastructure/media/ffmpeg-executor.js';
 import { FfmpegSilenceDetector } from './infrastructure/media/ffmpeg-silence-detector.js';
 import { FfprobeMediaProbe } from './infrastructure/media/ffprobe-media-probe.js';
+import { getDefaultMediaResourceManager } from './infrastructure/process/media-resources.js';
+import {
+  cleanupOrphanedTemporaryDirectories,
+  markTemporaryPathActive,
+} from './infrastructure/process/temporary-artifacts.js';
 import { S3ObjectClient } from './infrastructure/storage/s3-object-client.js';
 import { SqlArtifactRegistry } from './infrastructure/storage/sql-artifact-registry.js';
 import { SqlUploadSessionRepository } from './infrastructure/storage/sql-upload-session-repository.js';
@@ -45,7 +50,12 @@ import {
   WorkRenderError,
   WorkRenderService,
 } from './modules/clips/render/work-render.js';
+import { BackgroundCopyService } from './modules/pipeline/background-copy.js';
 import { WorkExchange } from './modules/pipeline/exchange.js';
+import {
+  PipelineRunConflict,
+  PipelineRunService,
+} from './modules/pipeline/run.js';
 import {
   type ManualResult,
   RevisionConflict,
@@ -89,6 +99,8 @@ import type {
 } from './modules/sources/work-artifacts.js';
 
 function mapDomainError(error: unknown): never {
+  if (error instanceof PipelineRunConflict)
+    throw new ConflictException(error.message);
   if (error instanceof WorkRenderError) {
     const payload = {
       message: error.code,
@@ -267,6 +279,7 @@ class WorksController {
     @Inject('UPLOADS') private readonly uploads: ChunkedUploadService,
     @Inject('CLIPS') private readonly clips: ClipProductionService,
     @Inject('RENDERS') private readonly renders: WorkRenderService,
+    @Inject('COPY') private readonly copy: BackgroundCopyService,
     @Optional()
     @Inject('S3_IMPORTER')
     private readonly s3: S3MediaImporter | null,
@@ -497,6 +510,21 @@ class WorksController {
     try {
       const current = await this.uploads.get(sessionId, actorId);
       if (current.workId !== id) throw new NotFoundException();
+      const prefer = request.headers.prefer;
+      const preferValues = Array.isArray(prefer) ? prefer : [prefer ?? ''];
+      const respondAsync = preferValues
+        .flatMap((value) => value.split(','))
+        .some((value) => value.trim().toLowerCase() === 'respond-async');
+      if (respondAsync) {
+        const accepted = await this.copy.enqueueUpload(id, actorId, sessionId);
+        return new Response(JSON.stringify(accepted), {
+          status: 202,
+          headers: {
+            'content-type': 'application/json; charset=utf-8',
+            location: accepted.statusUrl,
+          },
+        });
+      }
       const result = await this.uploads.complete(sessionId, actorId);
       return {
         session: result.session,
@@ -658,6 +686,22 @@ class WorksController {
   }
 }
 
+@Controller('api/v1/runs')
+class RunsController {
+  constructor(
+    @Inject('SESSION') private readonly session: OperatorSession,
+    @Inject('RUNS') private readonly runs: PipelineRunService,
+  ) {}
+
+  @Get(':id')
+  async get(@Req() request: IncomingMessage, @Param('id') id: string) {
+    const { actorId } = this.session.require(request);
+    const run = await this.runs.get(id, actorId);
+    if (!run) throw new NotFoundException();
+    return run;
+  }
+}
+
 @Controller('api/v1/artifacts')
 class ArtifactsController {
   constructor(
@@ -808,6 +852,7 @@ async function bootstrap(): Promise<void> {
   const validator = new RoleMediaValidator(probe, decoder);
   const intake = new MediaIntake(validator, objects, links);
   const executor = new FfmpegExecutor(ffmpegBin);
+  const mediaResources = getDefaultMediaResourceManager();
   const renders = new WorkRenderService(
     new FfmpegClipRenderer(executor, probe),
     new Mp4QualityChecker(
@@ -819,6 +864,15 @@ async function bootstrap(): Promise<void> {
     links,
     intake,
     stagingDir,
+    {
+      run: (operation, options) => mediaResources.run(operation, options),
+      cleanup: (rootDirectory) =>
+        cleanupOrphanedTemporaryDirectories({
+          rootDirectory,
+          kind: 'render',
+        }),
+      markActive: markTemporaryPathActive,
+    },
   );
   const uploads = new ChunkedUploadService(
     new SqlUploadSessionRepository(db),
@@ -868,6 +922,8 @@ async function bootstrap(): Promise<void> {
     jobsDir,
     modelCacheDir,
   );
+  const runs = new PipelineRunService(db);
+  const copy = new BackgroundCopyService(uploads, runs);
   const exchange = new WorkExchange(works, artifacts);
   @Module({
     controllers: [
@@ -875,6 +931,7 @@ async function bootstrap(): Promise<void> {
       SessionController,
       WorksController,
       ArtifactsController,
+      RunsController,
     ],
     providers: [
       { provide: 'SESSION', useValue: session },
@@ -886,6 +943,8 @@ async function bootstrap(): Promise<void> {
       { provide: 'UPLOADS', useValue: uploads },
       { provide: 'CLIPS', useValue: clips },
       { provide: 'RENDERS', useValue: renders },
+      { provide: 'RUNS', useValue: runs },
+      { provide: 'COPY', useValue: copy },
       ...(s3Importer ? [{ provide: 'S3_IMPORTER', useValue: s3Importer }] : []),
     ],
   })

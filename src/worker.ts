@@ -1,14 +1,130 @@
 import 'reflect-metadata';
+import { randomUUID } from 'node:crypto';
+import { hostname } from 'node:os';
+import postgres from 'postgres';
+import { positiveInteger } from './config.js';
+import { FfmpegDecoder } from './infrastructure/media/ffmpeg-decoder.js';
+import { FfprobeMediaProbe } from './infrastructure/media/ffprobe-media-probe.js';
+import { SqlArtifactRegistry } from './infrastructure/storage/sql-artifact-registry.js';
+import { SqlUploadSessionRepository } from './infrastructure/storage/sql-upload-session-repository.js';
+import { SqlWorkArtifactRepository } from './infrastructure/storage/sql-work-artifact-repository.js';
+import { BackgroundCopyHandler } from './modules/pipeline/background-copy.js';
+import { WorkRepository } from './modules/pipeline/work.js';
+import { PipelineWorkerRunner } from './modules/pipeline/worker-runner.js';
+import { LocalAcceptedObjects } from './modules/sources/accepted-object.js';
+import { ChunkedUploadService } from './modules/sources/chunked-upload.js';
+import { MediaIntake } from './modules/sources/media-intake.js';
+import { RoleMediaValidator } from './modules/sources/media-validator.js';
 
-// Processing handlers are registered when their modules are implemented.
-process.stdout.write('ClipFlow worker started; no handlers registered\n');
-const idle = setInterval(() => {}, 60_000);
+const databaseUrl = process.env.DATABASE_URL?.trim();
+if (!databaseUrl)
+  throw new Error('DATABASE_URL is required for the background worker');
 
-const shutdown = (): void => {
-  process.stdout.write('ClipFlow worker stopped\n');
-  clearInterval(idle);
-  process.exitCode = 0;
-};
+const artifactDir = process.env.CLIPFLOW_ARTIFACT_DIR ?? '.clipflow/artifacts';
+const stagingDir = process.env.CLIPFLOW_STAGING_DIR ?? '.clipflow/staging';
+const uploadsDir = process.env.CLIPFLOW_UPLOAD_DIR ?? '.clipflow/uploads';
+const maxUploadBytes = positiveInteger(
+  process.env.CLIPFLOW_MAX_UPLOAD_BYTES,
+  512 * 1024 * 1024,
+  'CLIPFLOW_MAX_UPLOAD_BYTES',
+);
+const chunkSizeBytes = positiveInteger(
+  process.env.CLIPFLOW_CHUNK_SIZE_BYTES,
+  Math.min(8 * 1024 * 1024, maxUploadBytes),
+  'CLIPFLOW_CHUNK_SIZE_BYTES',
+  maxUploadBytes,
+);
+const ffprobeTimeoutMs = positiveInteger(
+  process.env.CLIPFLOW_FFPROBE_TIMEOUT_MS,
+  30_000,
+  'CLIPFLOW_FFPROBE_TIMEOUT_MS',
+);
+const ffmpegTimeoutMs = positiveInteger(
+  process.env.CLIPFLOW_FFMPEG_TIMEOUT_MS,
+  60_000,
+  'CLIPFLOW_FFMPEG_TIMEOUT_MS',
+);
+const leaseDurationMs = positiveInteger(
+  process.env.CLIPFLOW_WORKER_LEASE_MS,
+  30_000,
+  'CLIPFLOW_WORKER_LEASE_MS',
+);
+const heartbeatIntervalMs = positiveInteger(
+  process.env.CLIPFLOW_WORKER_HEARTBEAT_MS,
+  Math.max(1, Math.floor(leaseDurationMs / 3)),
+  'CLIPFLOW_WORKER_HEARTBEAT_MS',
+);
+if (heartbeatIntervalMs >= leaseDurationMs)
+  throw new Error(
+    'CLIPFLOW_WORKER_HEARTBEAT_MS must be less than CLIPFLOW_WORKER_LEASE_MS',
+  );
+const pollIntervalMs = positiveInteger(
+  process.env.CLIPFLOW_WORKER_POLL_MS,
+  1_000,
+  'CLIPFLOW_WORKER_POLL_MS',
+);
+const workerId =
+  process.env.CLIPFLOW_WORKER_ID?.trim() ||
+  `worker-${hostname()}-${process.pid}-${randomUUID().slice(0, 8)}`;
 
-process.once('SIGINT', shutdown);
-process.once('SIGTERM', shutdown);
+const db = postgres(databaseUrl);
+const works = new WorkRepository(db);
+const artifacts = new SqlArtifactRegistry(db, 'video', 'video/mp4');
+const objects = new LocalAcceptedObjects(artifactDir, artifacts);
+const links = new SqlWorkArtifactRepository(db);
+const probe = new FfprobeMediaProbe(
+  process.env.CLIPFLOW_FFPROBE_BIN ?? 'ffprobe',
+  ffprobeTimeoutMs,
+);
+const decoder = new FfmpegDecoder(
+  process.env.CLIPFLOW_FFMPEG_BIN ?? 'ffmpeg',
+  ffmpegTimeoutMs,
+);
+const validator = new RoleMediaValidator(probe, decoder);
+const intake = new MediaIntake(validator, objects, links);
+const uploads = new ChunkedUploadService(
+  new SqlUploadSessionRepository(db),
+  works,
+  links,
+  intake,
+  stagingDir,
+  uploadsDir,
+  { maxUploadBytes, chunkSizeBytes },
+);
+const copy = new BackgroundCopyHandler(db, uploads);
+const runner = new PipelineWorkerRunner(db, {
+  workerId,
+  handlers: {
+    copy: (context) => copy.execute(context),
+  },
+  leaseDurationMs,
+  heartbeatIntervalMs,
+  pollIntervalMs,
+  retryPolicy: () => ({
+    maxAttempts: 5,
+    maxDelayMs: 30_000,
+    backoff: { kind: 'exponential', initialDelayMs: 500, multiplier: 2 },
+  }),
+});
+
+const shutdown = new AbortController();
+const stop = (): void => shutdown.abort();
+process.once('SIGINT', stop);
+process.once('SIGTERM', stop);
+
+process.stdout.write(`ClipFlow worker ${workerId} started\n`);
+async function runWorker(): Promise<void> {
+  try {
+    await runner.run(shutdown.signal);
+  } finally {
+    process.off('SIGINT', stop);
+    process.off('SIGTERM', stop);
+    await db.end();
+    process.stdout.write('ClipFlow worker stopped\n');
+  }
+}
+
+void runWorker().catch((error: unknown) => {
+  process.stderr.write(`ClipFlow worker failed: ${String(error)}\n`);
+  process.exitCode = 1;
+});

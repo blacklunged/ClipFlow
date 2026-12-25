@@ -72,6 +72,41 @@ export interface UploadCompleteView {
   media: AcceptedMediaView;
 }
 
+export interface BackgroundUploadAcceptedView {
+  runId: string;
+  stepId: string;
+  status: string;
+  statusUrl: string;
+}
+
+export interface PipelineRunView {
+  id: string;
+  workId: string;
+  operation: string;
+  status:
+    | 'pending'
+    | 'queued'
+    | 'running'
+    | 'waiting_manual'
+    | 'waiting_review'
+    | 'succeeded'
+    | 'failed'
+    | 'skipped'
+    | 'cancelled';
+  statusUrl: string;
+  steps: Array<{
+    id: string;
+    status: string;
+    acceptedResultRef: { id: string; revision: number } | null;
+    latestAttempt: { failureCode: string | null } | null;
+  }>;
+}
+
+export interface BackgroundUploadResult {
+  accepted: BackgroundUploadAcceptedView;
+  run: PipelineRunView;
+}
+
 export interface S3ImportInput {
   bucket: string;
   key: string;
@@ -368,7 +403,73 @@ export class ClipFlowApi {
       csrfToken,
     );
   }
-  async uploadFile(
+  async completeUploadBackground(
+    workId: string,
+    sessionId: string,
+    csrfToken: string,
+  ): Promise<BackgroundUploadAcceptedView> {
+    const response = await this.send(
+      `/works/${encodeURIComponent(workId)}/uploads/${encodeURIComponent(sessionId)}/complete`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Prefer: 'respond-async',
+          'X-CSRF-Token': csrfToken,
+        },
+        body: '{}',
+      },
+    );
+    return (await response.json()) as BackgroundUploadAcceptedView;
+  }
+  getRun(runId: string, signal?: AbortSignal): Promise<PipelineRunView> {
+    return this.json(
+      `/runs/${encodeURIComponent(runId)}`,
+      'GET',
+      undefined,
+      undefined,
+      signal,
+    );
+  }
+  async waitForRun(
+    runId: string,
+    options: {
+      signal?: AbortSignal;
+      pollIntervalMs?: number;
+      timeoutMs?: number;
+    } = {},
+  ): Promise<PipelineRunView> {
+    const pollIntervalMs = options.pollIntervalMs ?? 250;
+    const timeoutMs = options.timeoutMs ?? 300_000;
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const run = await this.getRun(runId, options.signal);
+      if (
+        !['pending', 'queued', 'running'].includes(run.status) ||
+        run.status === 'waiting_manual' ||
+        run.status === 'waiting_review'
+      )
+        return run;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0)
+        throw new Error('Фоновая задача не завершилась вовремя.');
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(done, Math.min(pollIntervalMs, remaining));
+        function done(): void {
+          options.signal?.removeEventListener('abort', onAbort);
+          resolve();
+        }
+        function onAbort(): void {
+          clearTimeout(timer);
+          options.signal?.removeEventListener('abort', onAbort);
+          reject(new Error('Ожидание фоновой задачи отменено.'));
+        }
+        if (options.signal?.aborted) onAbort();
+        else options.signal?.addEventListener('abort', onAbort, { once: true });
+      });
+    }
+  }
+  private async uploadChunks(
     workId: string,
     file: UploadFileLike,
     role: UploadRole,
@@ -378,7 +479,7 @@ export class ClipFlowApi {
       onProgress?: (session: UploadSessionView) => void;
       onSession?: (session: UploadSessionView) => void;
     } = {},
-  ): Promise<UploadCompleteView> {
+  ): Promise<UploadSessionView> {
     let session = options.session;
     if (
       !session ||
@@ -408,7 +509,62 @@ export class ClipFlowApi {
       options.onSession?.(session);
       options.onProgress?.(session);
     }
+    return session;
+  }
+  async uploadFile(
+    workId: string,
+    file: UploadFileLike,
+    role: UploadRole,
+    csrfToken: string,
+    options: {
+      session?: UploadSessionView;
+      onProgress?: (session: UploadSessionView) => void;
+      onSession?: (session: UploadSessionView) => void;
+    } = {},
+  ): Promise<UploadCompleteView> {
+    const session = await this.uploadChunks(
+      workId,
+      file,
+      role,
+      csrfToken,
+      options,
+    );
     return this.completeUpload(workId, session.id, csrfToken);
+  }
+  async uploadFileBackground(
+    workId: string,
+    file: UploadFileLike,
+    role: UploadRole,
+    csrfToken: string,
+    options: {
+      session?: UploadSessionView;
+      onProgress?: (session: UploadSessionView) => void;
+      onSession?: (session: UploadSessionView) => void;
+      onAccepted?: (accepted: BackgroundUploadAcceptedView) => void;
+      signal?: AbortSignal;
+      pollIntervalMs?: number;
+      timeoutMs?: number;
+    } = {},
+  ): Promise<BackgroundUploadResult> {
+    const session = await this.uploadChunks(
+      workId,
+      file,
+      role,
+      csrfToken,
+      options,
+    );
+    const accepted = await this.completeUploadBackground(
+      workId,
+      session.id,
+      csrfToken,
+    );
+    options.onAccepted?.(accepted);
+    const run = await this.waitForRun(accepted.runId, {
+      signal: options.signal,
+      pollIntervalMs: options.pollIntervalMs,
+      timeoutMs: options.timeoutMs,
+    });
+    return { accepted, run };
   }
   importS3(
     workId: string,

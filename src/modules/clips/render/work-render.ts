@@ -3,14 +3,6 @@ import { createReadStream } from 'node:fs';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
-  getDefaultMediaResourceManager,
-  type MediaResourceManager,
-} from '../../../infrastructure/process/media-resources.js';
-import {
-  cleanupOrphanedTemporaryDirectories,
-  markTemporaryPathActive,
-} from '../../../infrastructure/process/temporary-artifacts.js';
-import {
   type AcceptedMedia,
   type MediaIntake,
   MediaIntakeError,
@@ -62,6 +54,15 @@ export class WorkRenderError extends Error {
   ) {
     super(code, options);
   }
+}
+
+export interface WorkRenderResources {
+  run<T>(
+    operation: () => Promise<T>,
+    options: { path: string; signal?: AbortSignal },
+  ): Promise<T>;
+  cleanup(rootDirectory: string): Promise<unknown>;
+  markActive(path: string): () => void;
 }
 
 function parseRequest(body: unknown) {
@@ -149,7 +150,7 @@ export class WorkRenderService {
     private readonly links: WorkArtifactRepository,
     private readonly intake: MediaIntake,
     private readonly stagingDirectory: string,
-    private readonly resources: MediaResourceManager = getDefaultMediaResourceManager(),
+    private readonly resources: WorkRenderResources,
   ) {}
 
   async render(
@@ -240,12 +241,9 @@ export class WorkRenderService {
     return this.resources.run(
       async () => {
         await mkdir(this.stagingDirectory, { recursive: true, mode: 0o700 });
-        await cleanupOrphanedTemporaryDirectories({
-          rootDirectory: this.stagingDirectory,
-          kind: 'render',
-        });
+        await this.resources.cleanup(this.stagingDirectory);
         const directory = await mkdtemp(join(this.stagingDirectory, 'render-'));
-        const releaseActive = markTemporaryPathActive(directory);
+        const releaseActive = this.resources.markActive(directory);
         const filename = 'render.mp4';
         const outputPath = join(directory, filename);
         const { startMs, endMs, profile } = parameters;

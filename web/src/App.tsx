@@ -298,7 +298,9 @@ export function App() {
     setClipError('');
   }
 
-  async function refreshArtifacts(targetWorkId: string): Promise<void> {
+  async function refreshArtifacts(
+    targetWorkId: string,
+  ): Promise<WorkArtifactView[]> {
     const list = await api.listArtifacts(targetWorkId);
     setArtifacts(list);
     setClipSource((current) => {
@@ -306,6 +308,7 @@ export function App() {
         return current;
       return list.find((item) => item.link.role === 'video')?.artifact.id ?? '';
     });
+    return list;
   }
 
   async function run(action: () => Promise<void>): Promise<void> {
@@ -394,7 +397,7 @@ export function App() {
     setMessage('');
     let latest = uploadSession;
     try {
-      const result = await api.uploadFile(
+      const { run } = await api.uploadFileBackground(
         work.id,
         uploadFile,
         uploadRole,
@@ -409,11 +412,36 @@ export function App() {
             latest = next;
             setUploadSession(next);
           },
+          onAccepted: (accepted) => {
+            setMessage(
+              `Файл передан. Фоновая задача ${accepted.runId} выполняется.`,
+            );
+          },
         },
       );
+      if (run.status !== 'succeeded') {
+        const failureCode =
+          run.steps[0]?.latestAttempt?.failureCode ?? run.status;
+        throw new Error(`Фоновая проверка файла завершилась: ${failureCode}.`);
+      }
+      if (!latest) throw new Error('Сеанс загрузки не найден.');
+      const completedSession = await api.getUpload(work.id, latest.id);
+      const artifactId =
+        run.steps[0]?.acceptedResultRef?.id ?? completedSession.artifactId;
+      const list = await refreshArtifacts(work.id);
+      const accepted = list.find((item) => item.artifact.id === artifactId);
+      if (!accepted) throw new Error('Принятый файл не найден в работе.');
+      const result: UploadCompleteView = {
+        session: completedSession,
+        media: {
+          artifact: accepted.artifact,
+          link: accepted.link,
+          reused: false,
+          metadata: accepted.link.metadata,
+        },
+      };
       setUploadSession(result.session);
       setUploaded(result);
-      await refreshArtifacts(work.id);
       setMessage(
         `Файл ${result.media.link.filename} принят как ${result.media.link.role} (${formatBytes(result.media.artifact.sizeBytes)}).`,
       );

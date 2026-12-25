@@ -221,6 +221,7 @@ export const pipelineRuns = pgTable(
     operation: text('operation').notNull(),
     requestKey: text('request_key'),
     requestFingerprint: text('request_fingerprint').notNull(),
+    requestPayload: jsonb('request_payload').notNull().default({}),
     initiatorId: text('initiator_id').notNull(),
     createdAt: timestamp('created_at', { withTimezone: true })
       .notNull()
@@ -242,6 +243,10 @@ export const pipelineRuns = pgTable(
     check(
       'pipeline_runs_fingerprint_nonempty',
       sql`length(${table.requestFingerprint}) > 0`,
+    ),
+    check(
+      'pipeline_runs_request_payload_object',
+      sql`jsonb_typeof(${table.requestPayload}) = 'object'`,
     ),
     check(
       'pipeline_runs_initiator_nonempty',
