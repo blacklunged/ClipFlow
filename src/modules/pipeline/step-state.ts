@@ -43,6 +43,7 @@ export type PipelineStepTransition =
   | { type: 'waiting_review' }
   | { type: 'succeed'; resultRef: PipelineInputRef }
   | { type: 'retry'; failureCode: string; nextAttemptAt: Date }
+  | { type: 'expire_lease' }
   | { type: 'fail'; failureCode: string }
   | { type: 'skip' }
   | { type: 'cancel' };
@@ -50,6 +51,14 @@ export type PipelineStepTransition =
 export interface PipelineStagePolicy {
   isOptional(stage: string): boolean;
 }
+
+export interface PipelineClock {
+  now(): Date;
+}
+
+export const systemPipelineClock: PipelineClock = {
+  now: () => new Date(),
+};
 
 export class PipelineStepTransitionError extends Error {
   constructor(
@@ -161,7 +170,9 @@ function nextStatus(
   transition: PipelineStepTransition,
 ): PipelineStepStatus {
   const target: PipelineStepStatus =
-    transition.type === 'queue' || transition.type === 'retry'
+    transition.type === 'queue' ||
+    transition.type === 'retry' ||
+    transition.type === 'expire_lease'
       ? 'queued'
       : transition.type === 'start'
         ? 'running'
@@ -176,15 +187,26 @@ function nextStatus(
                 : transition.type;
   if (!transitions[current].includes(target))
     throw new PipelineStepTransitionError('INVALID_TRANSITION');
-  if (transition.type === 'retry' && current !== 'running')
+  if (
+    (transition.type === 'retry' || transition.type === 'expire_lease') &&
+    current !== 'running'
+  )
     throw new PipelineStepTransitionError('INVALID_TRANSITION');
   return target;
+}
+
+function requireClockValue(clock: PipelineClock): Date {
+  const now = clock.now();
+  if (!(now instanceof Date) || !Number.isFinite(now.getTime()))
+    throw new PipelineStepTransitionError('INVALID_TRANSITION');
+  return now;
 }
 
 export class PipelineStepStateService {
   constructor(
     private readonly db: Sql,
     private readonly stagePolicy: PipelineStagePolicy = failClosedStagePolicy,
+    private readonly clock: PipelineClock = systemPipelineClock,
   ) {}
 
   async get(stepId: string): Promise<PipelineStepView | null> {
@@ -211,7 +233,10 @@ export class PipelineStepStateService {
     tx: TransactionSql,
     stepId: string,
     command: PipelineStepTransition,
+    now: Date = requireClockValue(this.clock),
   ): Promise<PipelineStepTransitionResult> {
+    if (!(now instanceof Date) || !Number.isFinite(now.getTime()))
+      throw new PipelineStepTransitionError('INVALID_TRANSITION');
     const rows = await tx<StepRow[]>`
         SELECT s.id, s.run_id, s.stage, s.input_refs, s.mode, s.status,
                s.active_attempt_id, s.next_attempt_at,
@@ -238,7 +263,7 @@ export class PipelineStepStateService {
     }
 
     if (command.type === 'start')
-      await this.activateAttempt(tx, row, command.attemptId);
+      await this.activateAttempt(tx, row, command.attemptId, now);
 
     if (command.type === 'succeed') {
       if (row.accepted_result_ref !== null)
@@ -248,7 +273,7 @@ export class PipelineStepStateService {
     }
 
     if (current.status === 'running' && target !== 'running')
-      await this.finishActiveAttempt(tx, row, command, target);
+      await this.finishActiveAttempt(tx, row, command, target, now);
 
     const actualTarget =
       command.type === 'queue' && missingInputRefs.length > 0
@@ -322,17 +347,18 @@ export class PipelineStepStateService {
     tx: ISql,
     step: StepRow,
     attemptId: string,
+    now: Date,
   ): Promise<void> {
     const rows = await tx`
       SELECT 1 FROM pipeline_attempts
       WHERE id = ${attemptId} AND step_id = ${step.id} AND status = 'running'
-        AND worker_id IS NOT NULL AND lease_until > clock_timestamp()
+        AND worker_id IS NOT NULL AND lease_until > ${now}
       FOR UPDATE`;
     if (!rows[0]) throw new PipelineStepTransitionError('ATTEMPT_NOT_ACTIVE');
     const dispatchable = await tx`
       SELECT 1 FROM pipeline_steps
       WHERE id = ${step.id} AND status = 'queued'
-        AND (next_attempt_at IS NULL OR next_attempt_at <= clock_timestamp())
+        AND (next_attempt_at IS NULL OR next_attempt_at <= ${now})
       FOR UPDATE`;
     if (!dispatchable[0])
       throw new PipelineStepTransitionError('INVALID_TRANSITION');
@@ -343,23 +369,43 @@ export class PipelineStepStateService {
     step: StepRow,
     command: PipelineStepTransition,
     target: PipelineStepStatus,
+    now: Date,
   ): Promise<void> {
     const attemptId = step.active_attempt_id;
     if (!attemptId) throw new PipelineStepTransitionError('ATTEMPT_NOT_ACTIVE');
 
     const attemptStatus =
-      target === 'succeeded' || target === 'waiting_review'
-        ? 'succeeded'
-        : target === 'failed' || target === 'queued'
-          ? 'failed'
-          : 'cancelled';
+      command.type === 'expire_lease'
+        ? 'expired'
+        : target === 'succeeded' || target === 'waiting_review'
+          ? 'succeeded'
+          : target === 'failed' || target === 'queued'
+            ? 'failed'
+            : 'cancelled';
+    if (command.type === 'expire_lease') {
+      const active = await tx`
+        SELECT lease_until FROM pipeline_attempts
+        WHERE id = ${attemptId} AND step_id = ${step.id} AND status = 'running'
+        FOR UPDATE`;
+      if (!active[0])
+        throw new PipelineStepTransitionError('ATTEMPT_NOT_ACTIVE');
+      if (
+        !(active[0].lease_until instanceof Date) ||
+        active[0].lease_until.getTime() > now.getTime()
+      )
+        throw new PipelineStepTransitionError('INVALID_TRANSITION');
+    }
     let failureCode: string | null = null;
     if (command.type === 'fail' || command.type === 'retry') {
       failureCode = command.failureCode.trim();
       if (!failureCode)
         throw new PipelineStepTransitionError('INVALID_FAILURE_CODE');
     }
-    if (target === 'queued' && command.type !== 'retry')
+    if (
+      target === 'queued' &&
+      command.type !== 'retry' &&
+      command.type !== 'expire_lease'
+    )
       throw new PipelineStepTransitionError('ATTEMPT_OUTCOME_MISMATCH');
 
     const updated = await tx`
