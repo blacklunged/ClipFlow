@@ -126,8 +126,8 @@ K публикует общую схему внутри проекта. Кажд
 | 03.08 | принята | 622f3fcff8edd6e3f9c3eae3c953666506d5a0e0; API/UI экспортируют `[10,40)` в проверенный MP4 30 с 1080×1920, explicit download совпал по SHA-256; invalid source/range, QC failure, idempotency, silent warning и cleanup проверены; полный `integration.sh` прошёл, `pnpm quality` статические проверки и 65/66, известный параллельный флак `bounded-process` последовательно 5/5 |
 | 03.09 | принята | 7e14bf7a9f13d32e52c01c3f731532812cf1b345, 179260b08098f74eb9604e37cc35a2433ea8577; в CI/e2e добавлены 4 реальных FFmpeg-теста; benchmark на Ryzen 5 5500U/Ubuntu 24.04: источник 60 с 1280×720/30, экспорт `[10,40)` `vertical-1080-v1` — wall 8,184 с, FFmpeg 8,001 с (user 58,214 / sys 2,440 с), peak RSS 888 244 КиБ, рабочий диск 19 238 912 B, итог 19 226 826 B; результат 30,000 с, H.264 1080×1920/30, AAC stereo 48 кГц, QC `passed=true`, findings `[]` |
 | 04.01 | принята | 3e7fe1743e21608036ba39c550944c916c15dc68; пустая БД и существующие данные мигрированы; SQL-проверка подтвердила уникальный неизменяемый выход шага, одну активную попытку, `waiting_manual` и `cancelled` без Redis |
-| 04.02 | назначена | Einstein (GPT-6 Luna), /tmp/ClipFlow-wt-a04-state, 3e7fe1743e21608036ba39c550944c916c15dc68 |
-| 04.07 | назначена | Locke (GPT-6 Luna), /tmp/ClipFlow-wt-a04-resources, ca5e007921a307b8e8dc4542cb9bc2b8eb3d2505 |
+| 04.02 | назначена | Raman (DeepSeek V4.1 Flash), /tmp/ClipFlow-wt-a04-state, 3e7fe1743e21608036ba39c550944c916c15dc68 |
+| 04.07 | назначена | Planck (DeepSeek V4.1 Flash), /tmp/ClipFlow-wt-a04-resources-deepseek, ca5e007921a307b8e8dc4542cb9bc2b8eb3d2505 |
 
 ## A01 Основа и ручной обмен
 
