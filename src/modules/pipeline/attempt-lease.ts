@@ -20,6 +20,12 @@ export interface CompletePipelineAttemptCommand {
   resultRef: PipelineInputRef;
 }
 
+export interface RenewPipelineAttemptLeaseCommand {
+  attemptId: string;
+  workerId: string;
+  leaseDurationMs: number;
+}
+
 export interface PipelineAttemptLease {
   stepId: string;
   attemptId: string;
@@ -213,6 +219,56 @@ export class PipelineAttemptLeaseService {
         { type: 'succeed', resultRef: command.resultRef },
         completedAt,
       );
+    });
+  }
+
+  async renew(
+    stepId: string,
+    command: RenewPipelineAttemptLeaseCommand,
+    now: Date = readNow(this.clock),
+  ): Promise<PipelineAttemptLease> {
+    const renewedAt = requireNow(now);
+    const workerId = requireWorkerId(command.workerId);
+    const leaseUntil = leaseDeadline(renewedAt, command.leaseDurationMs);
+
+    return this.db.begin(async (tx) => {
+      const steps = await tx<
+        { status: string; active_attempt_id: string | null }[]
+      >`
+        SELECT status, active_attempt_id
+        FROM pipeline_steps
+        WHERE id = ${stepId}
+        FOR UPDATE`;
+      const step = steps[0];
+      if (!step) throw new PipelineStepTransitionError('STEP_NOT_FOUND');
+      if (
+        step.status !== 'running' ||
+        step.active_attempt_id !== command.attemptId
+      )
+        throw new PipelineStepTransitionError('ATTEMPT_NOT_ACTIVE');
+
+      const attempts = await tx<{ attempt_no: number }[]>`
+        UPDATE pipeline_attempts
+        SET lease_until = ${leaseUntil},
+            heartbeat_at = ${renewedAt},
+            updated_at = clock_timestamp()
+        WHERE id = ${command.attemptId}
+          AND step_id = ${stepId}
+          AND status = 'running'
+          AND worker_id = ${workerId}
+          AND lease_until > ${renewedAt}
+        RETURNING attempt_no`;
+      const attempt = attempts[0];
+      if (!attempt || !Number.isSafeInteger(attempt.attempt_no))
+        throw new PipelineStepTransitionError('ATTEMPT_NOT_ACTIVE');
+
+      return {
+        stepId,
+        attemptId: command.attemptId,
+        attemptNo: attempt.attempt_no,
+        workerId,
+        leaseUntil,
+      };
     });
   }
 }

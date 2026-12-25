@@ -234,3 +234,109 @@ test('pipeline attempt lease admits one concurrent worker and rejects stale comp
     await Promise.all([dbA.end(), dbB.end(), gateDb.end()]);
   }
 });
+
+test('renew extends the active lease and rejects foreign or expired owners', {
+  skip: !databaseUrl,
+}, async () => {
+  const db = postgres(databaseUrl as string);
+  const clock = new ManualClock('2026-12-25T11:00:00.000Z');
+  const state = new PipelineStepStateService(db, undefined, clock);
+  const leases = new PipelineAttemptLeaseService(db, { clock });
+
+  try {
+    const { stepId } = await createStep(db);
+    await state.transition(stepId, { type: 'queue' });
+    const claimed = await leases.claim(stepId, {
+      workerId: 'worker-a',
+      leaseDurationMs: 60_000,
+    });
+    assert.ok(claimed);
+
+    clock.advance(20_000);
+    const renewedAt = clock.now();
+    const renewed = await leases.renew(stepId, {
+      attemptId: claimed.attemptId,
+      workerId: claimed.workerId,
+      leaseDurationMs: 30_000,
+    });
+    assert.equal(renewed.attemptId, claimed.attemptId);
+    assert.equal(renewed.attemptNo, 1);
+    assert.equal(renewed.workerId, claimed.workerId);
+    assert.equal(renewed.leaseUntil.getTime(), renewedAt.getTime() + 30_000);
+
+    await assert.rejects(
+      leases.renew(stepId, {
+        attemptId: claimed.attemptId,
+        workerId: 'worker-b',
+        leaseDurationMs: 30_000,
+      }),
+      isAttemptNotActive,
+    );
+    await assert.rejects(
+      leases.renew(stepId, {
+        attemptId: `attempt-${randomUUID()}`,
+        workerId: claimed.workerId,
+        leaseDurationMs: 30_000,
+      }),
+      isAttemptNotActive,
+    );
+
+    const afterForeignRenewal = await db<
+      { lease_until: Date; heartbeat_at: Date | null }[]
+    >`
+      SELECT lease_until, heartbeat_at
+      FROM pipeline_attempts
+      WHERE id = ${claimed.attemptId}`;
+    assert.equal(
+      afterForeignRenewal[0]?.lease_until.getTime(),
+      renewed.leaseUntil.getTime(),
+    );
+    assert.equal(
+      afterForeignRenewal[0]?.heartbeat_at?.getTime(),
+      renewedAt.getTime(),
+    );
+
+    clock.advance(30_000);
+    await assert.rejects(
+      leases.renew(stepId, {
+        attemptId: claimed.attemptId,
+        workerId: claimed.workerId,
+        leaseDurationMs: 30_000,
+      }),
+      isAttemptNotActive,
+    );
+
+    const afterExpiredRenewal = await db<
+      { lease_until: Date; heartbeat_at: Date | null; status: string }[]
+    >`
+      SELECT lease_until, heartbeat_at, status
+      FROM pipeline_attempts
+      WHERE id = ${claimed.attemptId}`;
+    assert.equal(
+      afterExpiredRenewal[0]?.lease_until.getTime(),
+      renewed.leaseUntil.getTime(),
+    );
+    assert.equal(
+      afterExpiredRenewal[0]?.heartbeat_at?.getTime(),
+      renewedAt.getTime(),
+    );
+    assert.equal(afterExpiredRenewal[0]?.status, 'running');
+
+    const reclaimed = await leases.claim(stepId, {
+      workerId: 'worker-b',
+      leaseDurationMs: 60_000,
+    });
+    assert.ok(reclaimed);
+    assert.equal(reclaimed.attemptNo, 2);
+    await assert.rejects(
+      leases.renew(stepId, {
+        attemptId: claimed.attemptId,
+        workerId: claimed.workerId,
+        leaseDurationMs: 30_000,
+      }),
+      isAttemptNotActive,
+    );
+  } finally {
+    await db.end();
+  }
+});
