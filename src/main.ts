@@ -14,9 +14,11 @@ import {
   NotFoundException,
   Optional,
   Param,
+  Patch,
   PayloadTooLargeException,
   Post,
   Put,
+  Query,
   Req,
   Res,
   ServiceUnavailableException,
@@ -28,6 +30,7 @@ import { apiPort, positiveInteger } from './config.js';
 import { ClipyyyAdapter } from './infrastructure/media/clipyyy-adapter.js';
 import { FfmpegClipRenderer } from './infrastructure/media/ffmpeg-clip-renderer.js';
 import { FfmpegDecoder } from './infrastructure/media/ffmpeg-decoder.js';
+import { FfmpegExactFrameExtractor } from './infrastructure/media/ffmpeg-frame-extractor.js';
 import {
   FfmpegExecutionError,
   FfmpegExecutor,
@@ -41,6 +44,8 @@ import {
 } from './infrastructure/process/temporary-artifacts.js';
 import { S3ObjectClient } from './infrastructure/storage/s3-object-client.js';
 import { SqlArtifactRegistry } from './infrastructure/storage/sql-artifact-registry.js';
+import { SqlHighlightRepository } from './infrastructure/storage/sql-highlight-repository.js';
+import { SqlHighlightSourceCatalog } from './infrastructure/storage/sql-highlight-source-catalog.js';
 import { SqlUploadSessionRepository } from './infrastructure/storage/sql-upload-session-repository.js';
 import { SqlWorkArtifactRepository } from './infrastructure/storage/sql-work-artifact-repository.js';
 import { OperatorSession } from './modules/access/session.js';
@@ -62,6 +67,18 @@ import {
   RevisionConflict,
   WorkRepository,
 } from './modules/pipeline/work.js';
+import {
+  HighlightFrameError,
+  HighlightFrameService,
+  type HighlightFrameDirection,
+} from './modules/highlights/frames.js';
+import {
+  HighlightRevisionConflict,
+  HighlightService,
+  HighlightServiceError,
+  type CreateHighlightInput,
+  type UpdateHighlightInput,
+} from './modules/highlights/service.js';
 import {
   type AcceptedObject,
   LocalAcceptedObjects,
@@ -102,6 +119,45 @@ import type {
 function mapDomainError(error: unknown): never {
   if (error instanceof PipelineRunConflict)
     throw new ConflictException(error.message);
+  if (error instanceof HighlightRevisionConflict)
+    throw new ConflictException({
+      message: error.code,
+      code: error.code,
+      currentRevision: error.currentRevision,
+      current: error.current,
+    });
+  if (error instanceof HighlightServiceError) {
+    const payload = {
+      message: error.code,
+      code: error.code,
+      ...(error.field ? { field: error.field } : {}),
+    };
+    if (
+      error.code === 'WORK_NOT_FOUND' ||
+      error.code === 'HIGHLIGHT_NOT_FOUND' ||
+      error.code === 'SOURCE_NOT_FOUND' ||
+      error.code === 'NO_HIGHLIGHTS'
+    )
+      throw new NotFoundException(payload);
+    if (error.code === 'HIGHLIGHT_EXCEEDS_SOURCE_DURATION')
+      throw new UnprocessableEntityException(payload);
+    throw new BadRequestException(payload);
+  }
+  if (error instanceof HighlightFrameError) {
+    const payload = {
+      message: error.code,
+      code: error.code,
+      ...(error.field ? { field: error.field } : {}),
+    };
+    if (error.code === 'WORK_NOT_FOUND' || error.code === 'SOURCE_NOT_FOUND')
+      throw new NotFoundException(payload);
+    if (
+      error.code === 'FRAME_NOT_FOUND' ||
+      error.code === 'INVALID_FRAME_REQUEST'
+    )
+      throw new UnprocessableEntityException(payload);
+    throw new BadGatewayException(payload);
+  }
   if (error instanceof WorkRenderError) {
     const payload = {
       message: error.code,
@@ -291,6 +347,9 @@ class WorksController {
     @Inject('COPY') private readonly copy: BackgroundCopyService,
     @Inject('BACKGROUND_RENDERS')
     private readonly backgroundRenders: BackgroundRenderService,
+    @Inject('HIGHLIGHTS') private readonly highlights: HighlightService,
+    @Inject('HIGHLIGHT_FRAMES')
+    private readonly highlightFrames: HighlightFrameService,
     @Optional()
     @Inject('S3_IMPORTER')
     private readonly s3: S3MediaImporter | null,
@@ -317,6 +376,148 @@ class WorksController {
     if (!work) throw new NotFoundException();
     return work;
   }
+
+  @Get(':id/highlights')
+  async listHighlights(
+    @Req() request: IncomingMessage,
+    @Param('id') id: string,
+  ) {
+    const { actorId } = this.session.require(request);
+    try {
+      return await this.highlights.list(id, actorId);
+    } catch (error) {
+      mapDomainError(error);
+    }
+  }
+
+  @Post(':id/highlights')
+  async createHighlight(
+    @Req() request: IncomingMessage,
+    @Param('id') id: string,
+    @Body() body: Partial<CreateHighlightInput>,
+  ) {
+    const { actorId } = this.session.require(request, true);
+    try {
+      return await this.highlights.create(
+        id,
+        actorId,
+        body as CreateHighlightInput,
+      );
+    } catch (error) {
+      mapDomainError(error);
+    }
+  }
+
+  @Patch(':id/highlights/:highlightId')
+  async updateHighlight(
+    @Req() request: IncomingMessage,
+    @Param('id') id: string,
+    @Param('highlightId') highlightId: string,
+    @Body() body: Partial<UpdateHighlightInput> & {
+      expectedRevision?: unknown;
+    },
+  ) {
+    const { actorId } = this.session.require(request, true);
+    try {
+      return await this.highlights.update(
+        id,
+        highlightId,
+        actorId,
+        body.expectedRevision as number,
+        body as UpdateHighlightInput,
+      );
+    } catch (error) {
+      mapDomainError(error);
+    }
+  }
+
+  @Get(':id/highlights/export')
+  async exportHighlights(
+    @Req() request: IncomingMessage,
+    @Param('id') id: string,
+  ) {
+    const { actorId } = this.session.require(request);
+    try {
+      return await this.highlights.exportCollection(id, actorId);
+    } catch (error) {
+      mapDomainError(error);
+    }
+  }
+
+  @Post(':id/highlights/import')
+  async importHighlights(
+    @Req() request: IncomingMessage,
+    @Param('id') id: string,
+    @Body() body: unknown,
+  ) {
+    const { actorId } = this.session.require(request, true);
+    const envelope =
+      body !== null && typeof body === 'object' && !Array.isArray(body)
+        ? (body as Record<string, unknown>)
+        : null;
+    const value = envelope?.highlights ?? body;
+    const sourceArtifactId =
+      envelope && 'sourceArtifactId' in envelope
+        ? (envelope.sourceArtifactId as string | null)
+        : undefined;
+    try {
+      return await this.highlights.importCollection(id, actorId, value, {
+        ...(sourceArtifactId === undefined ? {} : { sourceArtifactId }),
+      });
+    } catch (error) {
+      mapDomainError(error);
+    }
+  }
+
+  @Get(':id/highlights/frames')
+  async highlightFrame(
+    @Req() request: IncomingMessage,
+    @Res() response: ServerResponse,
+    @Param('id') id: string,
+    @Query() query: Record<string, unknown>,
+  ): Promise<void> {
+    const { actorId } = this.session.require(request);
+    const positionText = query.positionMs;
+    const positionMs =
+      typeof positionText === 'string' && /^\d+$/.test(positionText)
+        ? Number(positionText)
+        : Number.NaN;
+    const abort = new AbortController();
+    const onClose = () => {
+      if (!response.writableEnded) abort.abort();
+    };
+    response.once('close', onClose);
+    try {
+      const frame = await this.highlightFrames.frame(
+        id,
+        actorId,
+        query.sourceArtifactId as string,
+        positionMs,
+        query.direction as HighlightFrameDirection,
+        abort.signal,
+      );
+      response.setHeader('Content-Type', frame.mediaType);
+      response.setHeader('Content-Length', frame.bytes.byteLength);
+      response.setHeader('Cache-Control', 'private, no-store');
+      response.setHeader('X-Content-Type-Options', 'nosniff');
+      response.setHeader(
+        'X-ClipFlow-Frame-Timestamp-Ms',
+        String(frame.timestampMs),
+      );
+      response.setHeader('X-ClipFlow-Frame-Index', String(frame.frameIndex));
+      response.setHeader('X-ClipFlow-Frame-Total', String(frame.totalFrames));
+      response.setHeader(
+        'X-ClipFlow-Frame-Cached',
+        frame.cached ? 'true' : 'false',
+      );
+      response.end(frame.bytes);
+    } catch (error) {
+      mapDomainError(error);
+    } finally {
+      response.off('close', onClose);
+    }
+  }
+
   @Post(':id/imports') async import(
     @Req() request: IncomingMessage,
     @Param('id') id: string,
@@ -877,6 +1078,24 @@ async function bootstrap(): Promise<void> {
   const intake = new MediaIntake(validator, objects, links);
   const executor = new FfmpegExecutor(ffmpegBin);
   const mediaResources = getDefaultMediaResourceManager();
+  const highlightRepository = new SqlHighlightRepository(db);
+  const highlightSources = new SqlHighlightSourceCatalog(db);
+  const highlights = new HighlightService(
+    highlightRepository,
+    works,
+    highlightSources,
+  );
+  const highlightFrames = new HighlightFrameService(
+    new FfmpegExactFrameExtractor({
+      ffmpegBinary: ffmpegBin,
+      ffprobeBinary: env.CLIPFLOW_FFPROBE_BIN ?? 'ffprobe',
+      ffmpegTimeoutMs,
+      ffprobeTimeoutMs,
+      resources: mediaResources,
+    }),
+    works,
+    highlightSources,
+  );
   const renders = new WorkRenderService(
     new FfmpegClipRenderer(executor, probe),
     new Mp4QualityChecker(
@@ -971,6 +1190,8 @@ async function bootstrap(): Promise<void> {
       { provide: 'RUNS', useValue: runs },
       { provide: 'COPY', useValue: copy },
       { provide: 'BACKGROUND_RENDERS', useValue: backgroundRenders },
+      { provide: 'HIGHLIGHTS', useValue: highlights },
+      { provide: 'HIGHLIGHT_FRAMES', useValue: highlightFrames },
       ...(s3Importer ? [{ provide: 'S3_IMPORTER', useValue: s3Importer }] : []),
     ],
   })

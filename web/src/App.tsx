@@ -16,6 +16,7 @@ import {
   type WorkArtifactView,
   type WorkView,
 } from './api.js';
+import { HighlightEditor } from './HighlightEditor.js';
 
 const api = new ClipFlowApi();
 const PRIMARY_MODEL = 'moonshotai/kimi-k3.1-pro';
@@ -549,6 +550,9 @@ export function App() {
       : 'нет'
     : '—';
   const videoArtifacts = artifacts.filter((item) => item.link.role === 'video');
+  const markupArtifacts = artifacts.filter((item) =>
+    ['video', 'clip'].includes(item.link.role),
+  );
 
   return (
     <main className="shell">
@@ -1044,6 +1048,21 @@ export function App() {
           </div>
         )}
       </section>
+      {work && session && (
+        <section className="panel highlights-panel">
+          <h2>Разметка сцен</h2>
+          <p className="meta">
+            S/M/E в абсолютном времени источника. I/M/O работают вне полей
+            ввода; точные кадры приходят с сервера.
+          </p>
+          <HighlightEditor
+            key={work.id}
+            workId={work.id}
+            csrfToken={session.csrfToken}
+            videos={markupArtifacts}
+          />
+        </section>
+      )}
     </main>
   );
 }

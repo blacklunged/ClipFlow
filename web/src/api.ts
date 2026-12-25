@@ -188,6 +188,77 @@ export interface RenderResultView extends AcceptedMediaView {
   quality: Mp4QualityReport;
 }
 
+export interface HighlightSceneView {
+  id: string;
+  workId: string;
+  revision: number;
+  sourceArtifactId: string | null;
+  timeBase: 'source';
+  unit: 'ms';
+  sourceDurationMs: number;
+  startMs: number;
+  punchlineMs: number | null;
+  endMs: number;
+  leadMs: number;
+  draft: boolean;
+  origin: 'manual' | 'import';
+  actorId: string;
+  createdAt: string;
+}
+
+export interface HighlightSelectionInput {
+  id?: string;
+  startMs: number;
+  endMs: number;
+  punchlineMs?: number | null;
+  leadMs?: number;
+  sourceArtifactId?: string | null;
+  durationMs?: number;
+}
+
+export interface HighlightCollectionView {
+  schemaVersion: 1;
+  kind: 'highlights';
+  timeBase: 'source';
+  mediaRef: string | null;
+  durationMs: number;
+  selections: HighlightSelectionInput[];
+}
+
+export interface HighlightCreateInput {
+  sourceArtifactId?: string | null;
+  sourceDurationMs?: number;
+  startMs: number;
+  punchlineMs?: number | null;
+  endMs: number;
+  leadMs?: number;
+}
+
+export type HighlightUpdateInput = Partial<HighlightCreateInput>;
+
+export type HighlightFrameDirection = 'previous' | 'next';
+
+export interface HighlightFrameResult {
+  timestampMs: number;
+  frameIndex: number;
+  totalFrames: number;
+  cached: boolean;
+  mediaType: string;
+  blob: Blob;
+}
+
+export class HighlightConflictError extends Error {
+  readonly currentRevision: number;
+  readonly current: HighlightSceneView;
+
+  constructor(currentRevision: number, current: HighlightSceneView) {
+    super('Сцена уже изменена. Локальная версия будет сохранена копией.');
+    this.name = 'HighlightConflictError';
+    this.currentRevision = currentRevision;
+    this.current = current;
+  }
+}
+
 export class RenderQualityError extends Error {
   readonly quality: Mp4QualityReport;
 
@@ -302,6 +373,19 @@ export class ClipFlowApi {
       )
         throw new RenderQualityError(error.quality as Mp4QualityReport);
       if (error && typeof error === 'object') {
+        if (
+          'code' in error &&
+          error.code === 'HIGHLIGHT_REVISION_CONFLICT' &&
+          'currentRevision' in error &&
+          typeof error.currentRevision === 'number' &&
+          'current' in error &&
+          error.current !== null &&
+          typeof error.current === 'object'
+        )
+          throw new HighlightConflictError(
+            error.currentRevision,
+            error.current as HighlightSceneView,
+          );
         if ('message' in error && typeof error.message === 'string')
           detail = error.message;
         else if ('code' in error && typeof error.code === 'string')
@@ -313,7 +397,7 @@ export class ClipFlowApi {
   }
   private async json<T>(
     path: string,
-    method: 'GET' | 'POST',
+    method: 'GET' | 'POST' | 'PATCH',
     body?: unknown,
     csrfToken?: string,
     signal?: AbortSignal,
@@ -361,6 +445,94 @@ export class ClipFlowApi {
   }
   listArtifacts(workId: string): Promise<WorkArtifactView[]> {
     return this.json(`/works/${encodeURIComponent(workId)}/artifacts`, 'GET');
+  }
+  listHighlights(workId: string): Promise<HighlightSceneView[]> {
+    return this.json(`/works/${encodeURIComponent(workId)}/highlights`, 'GET');
+  }
+  createHighlight(
+    workId: string,
+    input: HighlightCreateInput,
+    csrfToken: string,
+  ): Promise<HighlightSceneView> {
+    return this.json(
+      `/works/${encodeURIComponent(workId)}/highlights`,
+      'POST',
+      input,
+      csrfToken,
+    );
+  }
+  updateHighlight(
+    workId: string,
+    highlightId: string,
+    expectedRevision: number,
+    input: HighlightUpdateInput,
+    csrfToken: string,
+  ): Promise<HighlightSceneView> {
+    return this.json(
+      `/works/${encodeURIComponent(workId)}/highlights/${encodeURIComponent(highlightId)}`,
+      'PATCH',
+      { ...input, expectedRevision },
+      csrfToken,
+    );
+  }
+  exportHighlights(workId: string): Promise<HighlightCollectionView> {
+    return this.json(
+      `/works/${encodeURIComponent(workId)}/highlights/export`,
+      'GET',
+    );
+  }
+  importHighlights(
+    workId: string,
+    manifest: unknown,
+    csrfToken: string,
+    sourceArtifactId?: string | null,
+  ): Promise<HighlightSceneView[]> {
+    return this.json(
+      `/works/${encodeURIComponent(workId)}/highlights/import`,
+      'POST',
+      sourceArtifactId === undefined
+        ? manifest
+        : { highlights: manifest, sourceArtifactId },
+      csrfToken,
+    );
+  }
+  async getHighlightFrame(
+    workId: string,
+    sourceArtifactId: string,
+    positionMs: number,
+    direction: HighlightFrameDirection,
+    signal?: AbortSignal,
+  ): Promise<HighlightFrameResult> {
+    const query = new URLSearchParams({
+      sourceArtifactId,
+      positionMs: String(positionMs),
+      direction,
+    });
+    const response = await this.send(
+      `/works/${encodeURIComponent(workId)}/highlights/frames?${query.toString()}`,
+      { method: 'GET', signal },
+    );
+    const timestampMs = Number(
+      response.headers.get('X-ClipFlow-Frame-Timestamp-Ms'),
+    );
+    const frameIndex = Number(response.headers.get('X-ClipFlow-Frame-Index'));
+    const totalFrames = Number(response.headers.get('X-ClipFlow-Frame-Total'));
+    if (
+      !Number.isSafeInteger(timestampMs) ||
+      !Number.isSafeInteger(frameIndex) ||
+      !Number.isSafeInteger(totalFrames)
+    )
+      throw new Error('Сервер не вернул точную метку кадра.');
+    return {
+      timestampMs,
+      frameIndex,
+      totalFrames,
+      cached:
+        response.headers.get('X-ClipFlow-Frame-Cached')?.toLowerCase() ===
+        'true',
+      mediaType: response.headers.get('Content-Type') ?? 'image/jpeg',
+      blob: await response.blob(),
+    };
   }
   createUpload(
     workId: string,
