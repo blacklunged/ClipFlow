@@ -1,36 +1,38 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import postgres from 'postgres';
+import postgres, { type Sql } from 'postgres';
+import { SqlRemoteImportRepository } from '../infrastructure/storage/sql-remote-import-repository.js';
 import {
-  encodeVersionIdentity,
-  RemoteSourceService,
-  SourceAdapterRegistry,
-  type RemoteHttpResponse,
-} from '../modules/sources/remote-source.js';
+  AesGcmSourceCredentialCodec,
+  SqlSourceRepository,
+} from '../infrastructure/storage/sql-source-repository.js';
+import { PipelineAttemptLeaseService } from '../modules/pipeline/attempt-lease.js';
+import { BackgroundRemoteImportHandler } from '../modules/pipeline/background-remote-import.js';
+import { PipelineStepStateService } from '../modules/pipeline/step-state.js';
+import { LocalAcceptedObjects } from '../modules/sources/accepted-object.js';
 import { GenericHttpsDirectAdapter } from '../modules/sources/adapters/generic-https-direct.js';
 import {
   UnknownServiceAdapter,
   UnsupportedPageAdapter,
 } from '../modules/sources/adapters/unsupported-page.js';
 import {
-  MediaIntake,
   type MediaDescriptor,
+  MediaIntake,
 } from '../modules/sources/media-intake.js';
-import { LocalAcceptedObjects } from '../modules/sources/accepted-object.js';
 import { RemoteFileImporter } from '../modules/sources/remote-file-import.js';
-import { ResumableObjectStager } from '../modules/sources/resumable-object-stager.js';
-import { BackgroundRemoteImportHandler } from '../modules/pipeline/background-remote-import.js';
 import {
-  AesGcmSourceCredentialCodec,
-  SqlSourceRepository,
-} from '../infrastructure/storage/sql-source-repository.js';
-import { SqlRemoteImportRepository } from '../infrastructure/storage/sql-remote-import-repository.js';
-import { SqlArtifactRegistry } from '../infrastructure/storage/sql-artifact-registry.js';
-import { SqlWorkArtifactRepository } from '../infrastructure/storage/sql-work-artifact-repository.js';
+  encodeVersionIdentity,
+  type RemoteHttpResponse,
+  RemoteImportAttemptInactiveError,
+  RemoteSourceError,
+  RemoteSourceService,
+  SourceAdapterRegistry,
+} from '../modules/sources/remote-source.js';
+import { ResumableObjectStager } from '../modules/sources/resumable-object-stager.js';
 
 const apiUrl = process.env.TEST_API_URL;
 const token = process.env.TEST_OPERATOR_TOKEN;
@@ -51,6 +53,54 @@ async function login(): Promise<{
   assert.ok(cookie);
   const session = (await response.json()) as { csrfToken: string };
   return { cookie, csrf: session.csrfToken };
+}
+
+async function createQueuedRemote(db: Sql, suffix: string) {
+  const actorId = 'operator-1';
+  const workId = `work-${suffix}-${randomUUID()}`;
+  await db`
+    insert into works (id, owner_id, title)
+    values (${workId}, ${actorId}, 'Remote integration fixture')`;
+  const secretUrl = `https://fixture.example/${suffix}.mp4?token=${suffix}-secret`;
+  const codec = new AesGcmSourceCredentialCodec({
+    key: Buffer.alloc(32, 11),
+    keyId: 'integration',
+  });
+  const sources = new SqlSourceRepository(db, codec);
+  const imports = new SqlRemoteImportRepository(db);
+  const service = new RemoteSourceService(
+    { hasWork: async (id, actor) => id === workId && actor === actorId },
+    sources,
+    new SourceAdapterRegistry([
+      new GenericHttpsDirectAdapter(),
+      new UnsupportedPageAdapter(),
+      new UnknownServiceAdapter(),
+    ]),
+    {
+      normalize(value: string) {
+        const parsed = new URL(value);
+        return {
+          url: parsed.href,
+          host: parsed.hostname,
+          port: 443,
+          fingerprint: createHash('sha256').update(parsed.href).digest('hex'),
+        };
+      },
+    },
+    sources,
+  );
+  const created = await service.create(workId, actorId, {
+    kind: 'directFile',
+    url: secretUrl,
+    role: 'video',
+    filename: `${suffix}.mp4`,
+    idempotencyKey: `source-${randomUUID()}`,
+  });
+  const stepId = created.source.run?.stepId;
+  assert.ok(stepId);
+  const job = await imports.findByStepId(stepId);
+  assert.ok(job);
+  return { actorId, workId, secretUrl, codec, sources, imports, created, job };
 }
 
 describe('remote source API', () => {
@@ -289,25 +339,15 @@ describe('remote source API', () => {
       });
       const sources = new SqlSourceRepository(db, codec);
       const imports = new SqlRemoteImportRepository(db);
-      const artifacts = new SqlArtifactRegistry(db, 'video', 'video/mp4');
-      const links = new SqlWorkArtifactRepository(db);
-      const objects = new LocalAcceptedObjects(
-        join(root, 'objects'),
-        artifacts,
-      );
-      const intake = new MediaIntake(
-        {
-          async validate(): Promise<MediaDescriptor> {
-            return {
-              kind: 'video',
-              mediaType: 'video/mp4',
-              metadata: { probeVersion: 1, durationMs: 1000 },
-            };
-          },
+      const validator = {
+        async validate(): Promise<MediaDescriptor> {
+          return {
+            kind: 'video',
+            mediaType: 'video/mp4',
+            metadata: { probeVersion: 1, durationMs: 1000 },
+          };
         },
-        objects,
-        links,
-      );
+      };
       const service = new RemoteSourceService(
         { hasWork: async (id, actor) => id === workId && actor === actorId },
         sources,
@@ -390,7 +430,15 @@ describe('remote source API', () => {
         },
       };
       const remoteImporter = new RemoteFileImporter(
-        intake,
+        (repositories) =>
+          new MediaIntake(
+            validator,
+            new LocalAcceptedObjects(
+              join(root, 'objects'),
+              repositories.artifacts,
+            ),
+            repositories.links,
+          ),
         imports,
         sources,
         codec,
@@ -415,9 +463,17 @@ describe('remote source API', () => {
         imports,
         remoteImporter,
       );
+      const lease = await new PipelineAttemptLeaseService(db).claim(
+        job.stepId,
+        {
+          workerId: 'worker-integration',
+          leaseDurationMs: 60_000,
+        },
+      );
+      assert.ok(lease);
       const context = {
         stepId: job.stepId,
-        attemptId: 'attempt-integration',
+        attemptId: lease.attemptId,
         workerId: 'worker-integration',
         signal: new AbortController().signal,
       };
@@ -436,6 +492,32 @@ describe('remote source API', () => {
       assert.equal(accepted.media?.origin, 'remoteFile');
       assert.equal(accepted.media?.artifactId, firstResult.id);
       assert.equal(JSON.stringify(accepted).includes('secret'), false);
+
+      const atomic = await db`
+          select s.status as "sourceStatus", i.status as "importStatus",
+                 i.artifact_id as "importArtifactId",
+                 wa.id as "linkId", ps.status as "stepStatus",
+                 ps.accepted_result_ref as "acceptedResultRef",
+                 pa.status as "attemptStatus", c.revoked_at as "revokedAt"
+          from sources s
+          join remote_imports i on i.source_id = s.id
+          join pipeline_steps ps on ps.id = i.step_id
+          join pipeline_attempts pa on pa.id = ${lease.attemptId}
+          join source_url_credentials c on c.id = i.credential_id
+          left join work_artifacts wa on wa.artifact_id = i.artifact_id
+          where s.id = ${created.source.sourceId}`;
+      assert.equal(atomic.length, 1);
+      assert.equal(atomic[0]?.sourceStatus, 'accepted');
+      assert.equal(atomic[0]?.importStatus, 'accepted');
+      assert.equal(atomic[0]?.importArtifactId, firstResult.id);
+      assert.ok(atomic[0]?.linkId);
+      assert.equal(atomic[0]?.stepStatus, 'succeeded');
+      assert.deepEqual(atomic[0]?.acceptedResultRef, {
+        id: firstResult.id,
+        revision: 1,
+      });
+      assert.equal(atomic[0]?.attemptStatus, 'succeeded');
+      assert.ok(atomic[0]?.revokedAt);
 
       const persisted = await db`
           select r.request_payload, s.url_fingerprint, s.host,
@@ -457,6 +539,310 @@ describe('remote source API', () => {
         false,
       );
       assert.equal(persisted[0]?.origin_ref, `remote-import:${job.id}`);
+    } finally {
+      await db.end();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('rolls back Source, RemoteImport, Artifact link and step result when finalization is interrupted', {
+    skip: !databaseUrl,
+  }, async () => {
+    if (!databaseUrl)
+      throw new Error('TEST_DATABASE_URL required for remote import test');
+    const db = postgres(databaseUrl);
+    const root = await mkdtemp(join(tmpdir(), 'clipflow-api-remote-atomic-'));
+    try {
+      const fixture = await createQueuedRemote(db, 'atomic-rollback');
+      const stepId = fixture.job.stepId;
+      const lease = await new PipelineAttemptLeaseService(db).claim(stepId, {
+        workerId: 'worker-atomic',
+        leaseDurationMs: 60_000,
+      });
+      assert.ok(lease);
+      await fixture.imports.beginAttempt(fixture.job.id, new Date());
+
+      const staging = join(root, 'staging');
+      await mkdir(staging, { recursive: true });
+      const mediaBytes = Buffer.from('rollback-media');
+      const artifactId = `artifact-${randomUUID()}`;
+      const tempPath = join(staging, 'rollback.part');
+      await writeFile(tempPath, mediaBytes, { mode: 0o600 });
+      const controller = new AbortController();
+
+      await assert.rejects(
+        () =>
+          fixture.imports.finalizeAccepted({
+            importId: fixture.job.id,
+            sourceRevision: fixture.job.sourceRevision,
+            stepId,
+            attemptId: lease.attemptId,
+            workerId: 'worker-atomic',
+            acceptedAt: new Date(),
+            signal: controller.signal,
+            accept: (repositories) =>
+              new MediaIntake(
+                {
+                  async validate(): Promise<MediaDescriptor> {
+                    controller.abort();
+                    return {
+                      kind: 'video',
+                      mediaType: 'video/mp4',
+                      metadata: { probeVersion: 1, durationMs: 1000 },
+                    };
+                  },
+                },
+                new LocalAcceptedObjects(
+                  join(root, 'objects'),
+                  repositories.artifacts,
+                ),
+                repositories.links,
+              ).accept({
+                workId: fixture.workId,
+                actorId: fixture.actorId,
+                role: 'video',
+                origin: 'remoteFile',
+                originRef: `remote-import:${fixture.job.id}`,
+                filename: fixture.job.filename,
+                staged: {
+                  id: artifactId,
+                  status: 'staged',
+                  tempPath,
+                  sizeBytes: mediaBytes.length,
+                  sha256: createHash('sha256').update(mediaBytes).digest('hex'),
+                },
+              }),
+          }),
+        { message: 'SOURCE_ABORTED' },
+      );
+
+      const artifacts = await db`
+        select id from artifacts where id = ${artifactId}`;
+      const links = await db`
+        select id from work_artifacts where artifact_id = ${artifactId}`;
+      const state = await db`
+        select s.status as "sourceStatus", i.status as "importStatus",
+               i.staging_key as "stagingKey", i.artifact_id as "artifactId",
+               ps.status as "stepStatus",
+               ps.accepted_result_ref as "acceptedResultRef",
+               pa.status as "attemptStatus", c.revoked_at as "revokedAt"
+        from sources s
+        join remote_imports i on i.source_id = s.id
+        join pipeline_steps ps on ps.id = i.step_id
+        join pipeline_attempts pa on pa.id = ${lease.attemptId}
+        join source_url_credentials c on c.id = i.credential_id
+        where i.id = ${fixture.job.id}`;
+      assert.equal(artifacts.length, 0);
+      assert.equal(links.length, 0);
+      assert.equal(state[0]?.sourceStatus, 'fetching');
+      assert.equal(state[0]?.importStatus, 'fetching');
+      assert.equal(state[0]?.stagingKey, null);
+      assert.equal(state[0]?.artifactId, null);
+      assert.equal(state[0]?.stepStatus, 'running');
+      assert.equal(state[0]?.acceptedResultRef, null);
+      assert.equal(state[0]?.attemptStatus, 'running');
+      assert.equal(state[0]?.revokedAt, null);
+    } finally {
+      await db.end();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects finalization after cancellation or lease expiry without calling MediaIntake', {
+    skip: !databaseUrl,
+  }, async () => {
+    if (!databaseUrl)
+      throw new Error('TEST_DATABASE_URL required for remote import test');
+    const db = postgres(databaseUrl);
+    try {
+      const leases = new PipelineAttemptLeaseService(db);
+      const cancelledFixture = await createQueuedRemote(db, 'cancelled');
+      const cancelledLease = await leases.claim(cancelledFixture.job.stepId, {
+        workerId: 'worker-cancelled',
+        leaseDurationMs: 60_000,
+      });
+      assert.ok(cancelledLease);
+      await new PipelineStepStateService(db).cancel(
+        cancelledFixture.job.stepId,
+      );
+      let cancelledAcceptCalls = 0;
+      await assert.rejects(
+        () =>
+          cancelledFixture.imports.finalizeAccepted({
+            importId: cancelledFixture.job.id,
+            sourceRevision: cancelledFixture.job.sourceRevision,
+            stepId: cancelledFixture.job.stepId,
+            attemptId: cancelledLease.attemptId,
+            workerId: 'worker-cancelled',
+            acceptedAt: new Date(),
+            accept: async () => {
+              cancelledAcceptCalls += 1;
+              throw new Error('must not accept a cancelled step');
+            },
+          }),
+        (error: unknown) =>
+          error instanceof RemoteImportAttemptInactiveError &&
+          error.reason === 'cancelled',
+      );
+      assert.equal(cancelledAcceptCalls, 0);
+
+      const expiredFixture = await createQueuedRemote(db, 'expired-lease');
+      const claimedAt = new Date();
+      const expiredLease = await leases.claim(
+        expiredFixture.job.stepId,
+        { workerId: 'worker-expired', leaseDurationMs: 1_000 },
+        claimedAt,
+      );
+      assert.ok(expiredLease);
+      let expiredAcceptCalls = 0;
+      await assert.rejects(
+        () =>
+          expiredFixture.imports.finalizeAccepted({
+            importId: expiredFixture.job.id,
+            sourceRevision: expiredFixture.job.sourceRevision,
+            stepId: expiredFixture.job.stepId,
+            attemptId: expiredLease.attemptId,
+            workerId: 'worker-expired',
+            acceptedAt: new Date(claimedAt.getTime() + 1_001),
+            accept: async () => {
+              expiredAcceptCalls += 1;
+              throw new Error('must not accept an expired lease');
+            },
+          }),
+        (error: unknown) =>
+          error instanceof RemoteImportAttemptInactiveError &&
+          error.reason === 'stale',
+      );
+      assert.equal(expiredAcceptCalls, 0);
+      const artifactCount = await db`
+        select count(*)::int as count from artifacts
+        where id in (${`artifact-${cancelledFixture.job.id}`}, ${`artifact-${expiredFixture.job.id}`})`;
+      assert.equal(artifactCount[0]?.count, 0);
+    } finally {
+      await db.end();
+    }
+  });
+
+  it('terminalizes exhausted temporary retries, removes the part file and revokes the credential', {
+    skip: !databaseUrl,
+  }, async () => {
+    if (!databaseUrl)
+      throw new Error('TEST_DATABASE_URL required for remote import test');
+    const db = postgres(databaseUrl);
+    const root = await mkdtemp(join(tmpdir(), 'clipflow-api-remote-retry-'));
+    try {
+      const fixture = await createQueuedRemote(db, 'retry-exhausted');
+      const staging = join(root, 'staging');
+      const mediaBytes = Buffer.from('0123456789abcdef');
+      const validator = {
+        async validate(): Promise<MediaDescriptor> {
+          return {
+            kind: 'video',
+            mediaType: 'video/mp4',
+            metadata: { probeVersion: 1, durationMs: 1000 },
+          };
+        },
+      };
+      const http = {
+        async open(): Promise<RemoteHttpResponse> {
+          return {
+            statusCode: 200,
+            contentType: 'video/mp4',
+            contentLength: mediaBytes.length,
+            contentRange: null,
+            etag: '"retry-v1"',
+            lastModified: null,
+            versionIdentity: encodeVersionIdentity({
+              etag: '"retry-v1"',
+              lastModified: null,
+            }),
+            body: {
+              async *[Symbol.asyncIterator]() {
+                yield mediaBytes.subarray(0, 6);
+                throw new RemoteSourceError('SOURCE_INCOMPLETE');
+              },
+            },
+            dispose() {},
+          };
+        },
+      };
+      const remoteImporter = new RemoteFileImporter(
+        (repositories) =>
+          new MediaIntake(
+            validator,
+            new LocalAcceptedObjects(
+              join(root, 'objects'),
+              repositories.artifacts,
+            ),
+            repositories.links,
+          ),
+        fixture.imports,
+        fixture.sources,
+        fixture.codec,
+        http,
+        {
+          normalize(value: string) {
+            const parsed = new URL(value);
+            return {
+              url: parsed.href,
+              host: parsed.hostname,
+              port: 443,
+              fingerprint: createHash('sha256')
+                .update(parsed.href)
+                .digest('hex'),
+            };
+          },
+        },
+        new ResumableObjectStager(staging),
+        { maxBytes: 1024, timeoutMs: 60_000, idleTimeoutMs: 10_000 },
+      );
+
+      for (let attempt = 1; attempt <= 4; attempt += 1) {
+        const job = await fixture.imports.findByStepId(fixture.job.stepId);
+        assert.ok(job);
+        await assert.rejects(
+          () =>
+            remoteImporter.run(job, {
+              stepId: fixture.job.stepId,
+              attemptId: `attempt-${attempt}`,
+              workerId: 'worker-retry',
+              maxAttempts: 4,
+            }),
+          { message: 'SOURCE_INCOMPLETE' },
+        );
+        const after = await fixture.imports.findByStepId(fixture.job.stepId);
+        assert.ok(after);
+        if (attempt < 4) {
+          assert.equal(after.status, 'queued');
+          assert.ok(after.stagingKey);
+          await stat(
+            new ResumableObjectStager(staging).pathFor(after.stagingKey),
+          );
+        } else {
+          assert.equal(after.status, 'failed');
+          assert.equal(after.failureCode, 'SOURCE_INCOMPLETE');
+          assert.equal(after.stagingKey, null);
+          assert.equal(after.artifactId, null);
+        }
+      }
+
+      const persisted = await db`
+        select s.status as "sourceStatus", i.status as "importStatus",
+               i.staging_key as "stagingKey", c.revoked_at as "revokedAt"
+        from sources s
+        join remote_imports i on i.source_id = s.id
+        join source_url_credentials c on c.id = i.credential_id
+        where i.id = ${fixture.job.id}`;
+      const artifacts = await db`
+        select count(*)::int as count from artifacts a
+        join work_artifacts wa on wa.artifact_id = a.id
+        where wa.work_id = ${fixture.workId}`;
+      assert.equal(persisted[0]?.sourceStatus, 'failed');
+      assert.equal(persisted[0]?.importStatus, 'failed');
+      assert.equal(persisted[0]?.stagingKey, null);
+      assert.ok(persisted[0]?.revokedAt);
+      assert.equal(artifacts[0]?.count, 0);
+      assert.deepEqual(await readdir(staging), []);
     } finally {
       await db.end();
       await rm(root, { recursive: true, force: true });

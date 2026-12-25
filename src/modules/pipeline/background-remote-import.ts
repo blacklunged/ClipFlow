@@ -1,9 +1,9 @@
+import type { RemoteFileImporter } from '../sources/remote-file-import.js';
 import {
-  RemoteSourceError,
   type RemoteImportJob,
   type RemoteImportRepository,
+  RemoteSourceError,
 } from '../sources/remote-source.js';
-import type { RemoteFileImporter } from '../sources/remote-file-import.js';
 import type { PipelineFailureReport } from './step-retry.js';
 import type { PipelineInputRef } from './step-state.js';
 import {
@@ -67,7 +67,11 @@ export class BackgroundRemoteImportHandler {
   constructor(
     private readonly imports: RemoteImportRepository,
     private readonly importer: Pick<RemoteFileImporter, 'run'>,
-  ) {}
+    private readonly maxAttempts: number = 4,
+  ) {
+    if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1)
+      throw new RangeError('maxAttempts must be a positive safe integer');
+  }
 
   async execute(
     context: PipelineStepExecutionContext,
@@ -84,7 +88,13 @@ export class BackgroundRemoteImportHandler {
       throw failureFromTerminalJob(job);
 
     try {
-      const result = await this.importer.run(job, context.signal);
+      const result = await this.importer.run(job, {
+        stepId: context.stepId,
+        attemptId: context.attemptId,
+        workerId: context.workerId,
+        signal: context.signal,
+        maxAttempts: this.maxAttempts,
+      });
       return { id: result.artifactId, revision: 1 };
     } catch (error) {
       throw new PipelineExecutionError(classifyRemoteFailure(error));

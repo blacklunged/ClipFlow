@@ -14,10 +14,10 @@ import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import {
   encodeVersionIdentity,
-  RemoteSourceError,
   type RemoteHttpRequest,
   type RemoteHttpResponse,
   type RemoteImportCheckpoint,
+  RemoteSourceError,
 } from './remote-source.js';
 import { ResumableObjectStager } from './resumable-object-stager.js';
 
@@ -257,7 +257,8 @@ describe('resumable object stager', () => {
           if (calls === 1)
             return response({
               statusCode: 206,
-              chunks: [old.subarray(6)],
+              contentType: 'text/html; charset=utf-8',
+              chunks: [Buffer.from('<html>wrong range</html>')],
               contentRange: {
                 start: 5,
                 end: old.length - 1,
@@ -332,6 +333,50 @@ describe('resumable object stager', () => {
     });
   });
 
+  it('starts a new temp before classifying HTML from a resumed 200 response', async () => {
+    await withRoot(async (_root, staging) => {
+      const prefix = Buffer.from('prefix');
+      const stager = new ResumableObjectStager(
+        staging,
+        keySequence('html-200'),
+      );
+      await mkdir(staging, { recursive: true, mode: 0o700 });
+      await writeFile(stager.pathFor('old-html-key'), prefix, { mode: 0o600 });
+      const updates: RemoteImportCheckpoint[] = [];
+      await assert.rejects(
+        () =>
+          stager.stage(
+            async () =>
+              response({
+                statusCode: 200,
+                contentType: 'text/html; charset=utf-8',
+                chunks: [Buffer.from('<html>login</html>')],
+              }),
+            {
+              checkpoint: {
+                stagingKey: 'old-html-key',
+                bytesCommitted: prefix.length,
+                bytesConsumed: prefix.length,
+                totalBytes: 100,
+                versionIdentity: 'etag:"v1"',
+                sha256: sha256(prefix),
+              },
+              maxBytes: 100,
+              onCheckpoint: async (value) => {
+                updates.push(value);
+              },
+            },
+          ),
+        { message: 'SOURCE_RESPONSE_NOT_MEDIA' },
+      );
+      const replacement = updates.at(-1);
+      assert.ok(replacement);
+      assert.notEqual(replacement.stagingKey, 'old-html-key');
+      assert.equal(replacement.bytesCommitted, 0);
+      await assert.rejects(() => stat(stager.pathFor('old-html-key')));
+    });
+  });
+
   it('starts a new temp when a resumed request receives 416', async () => {
     await withRoot(async (_root, staging) => {
       const prefix = Buffer.from('prefix');
@@ -346,7 +391,12 @@ describe('resumable object stager', () => {
       const staged = await stager.stage(
         async (request) => {
           requests.push(request);
-          if (request.range) return response({ statusCode: 416, chunks: [] });
+          if (request.range)
+            return response({
+              statusCode: 416,
+              contentType: 'text/html; charset=utf-8',
+              chunks: [Buffer.from('<html>range expired</html>')],
+            });
           return response({
             statusCode: 200,
             chunks: [replacement],
@@ -374,6 +424,37 @@ describe('resumable object stager', () => {
       assert.deepEqual(await readFile(staged.tempPath), replacement);
       await assert.rejects(() => stat(stager.pathFor('old-key')));
       await stager.discard(staged.id);
+    });
+  });
+
+  it('classifies error status before treating an HTML body as non-media', async () => {
+    await withRoot(async (_root, staging) => {
+      const cases = [
+        [403, 'SOURCE_URL_EXPIRED'],
+        [404, 'SOURCE_NOT_FOUND'],
+        [410, 'SOURCE_URL_EXPIRED'],
+        [429, 'SOURCE_UPSTREAM_UNAVAILABLE'],
+        [503, 'SOURCE_UPSTREAM_UNAVAILABLE'],
+      ] as const;
+      for (const [statusCode, expectedCode] of cases) {
+        const stager = new ResumableObjectStager(
+          staging,
+          () => `stage-status-${statusCode}`,
+        );
+        await assert.rejects(
+          () =>
+            stager.stage(
+              async () =>
+                response({
+                  statusCode,
+                  contentType: 'text/html; charset=utf-8',
+                  chunks: [Buffer.from('<!doctype html><html>error</html>')],
+                }),
+              { maxBytes: 100, onCheckpoint: async () => undefined },
+            ),
+          { message: expectedCode },
+        );
+      }
     });
   });
 

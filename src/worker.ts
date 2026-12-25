@@ -11,8 +11,8 @@ import {
 import { SourceHttpClient } from './infrastructure/http/source-http-client.js';
 import { SourceNetworkPolicy } from './infrastructure/http/source-network-policy.js';
 import { HttpsSourceUrlNormalizer } from './infrastructure/http/source-url.js';
-import { FfmpegDecoder } from './infrastructure/media/ffmpeg-decoder.js';
 import { FfmpegClipRenderer } from './infrastructure/media/ffmpeg-clip-renderer.js';
+import { FfmpegDecoder } from './infrastructure/media/ffmpeg-decoder.js';
 import { FfmpegExecutor } from './infrastructure/media/ffmpeg-executor.js';
 import { FfmpegSilenceDetector } from './infrastructure/media/ffmpeg-silence-detector.js';
 import { FfprobeMediaProbe } from './infrastructure/media/ffprobe-media-probe.js';
@@ -94,6 +94,7 @@ const workerId =
   process.env.CLIPFLOW_WORKER_ID?.trim() ||
   `worker-${hostname()}-${process.pid}-${randomUUID().slice(0, 8)}`;
 const remoteConfig = remoteSourceConfig(process.env);
+const remoteMaxAttempts = 4;
 
 const db = postgres(databaseUrl);
 const works = new WorkRepository(db);
@@ -126,7 +127,12 @@ const sourceHttpClient = new SourceHttpClient(
   },
 );
 const remoteImporter = new RemoteFileImporter(
-  intake,
+  (repositories) =>
+    new MediaIntake(
+      validator,
+      new LocalAcceptedObjects(artifactDir, repositories.artifacts),
+      repositories.links,
+    ),
   remoteImports,
   sourceRepository,
   sourceCredentials,
@@ -178,6 +184,7 @@ const render = new BackgroundRenderHandler(db, renders);
 const remoteImport = new BackgroundRemoteImportHandler(
   remoteImports,
   remoteImporter,
+  remoteMaxAttempts,
 );
 const runner = new PipelineWorkerRunner(db, {
   workerId,
@@ -190,7 +197,7 @@ const runner = new PipelineWorkerRunner(db, {
   heartbeatIntervalMs,
   pollIntervalMs,
   retryPolicy: ({ operation }) => ({
-    maxAttempts: operation === 'remoteFetch' ? 4 : 5,
+    maxAttempts: operation === 'remoteFetch' ? remoteMaxAttempts : 5,
     maxDelayMs: 30_000,
     backoff: { kind: 'exponential', initialDelayMs: 500, multiplier: 2 },
   }),

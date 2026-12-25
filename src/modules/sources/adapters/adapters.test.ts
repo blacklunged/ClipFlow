@@ -2,14 +2,15 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { describe, it } from 'node:test';
 import {
-  RemoteSourceService,
-  SourceAdapterRegistry,
   type CreateManualSourceRecord,
   type NormalizedSourceUrl,
   type RemoteImportEnqueuer,
+  RemoteSourceService,
   type SourceAdapter,
+  SourceAdapterRegistry,
   type SourceRepository,
   type SourceView,
+  sourceFailureView,
 } from '../remote-source.js';
 import { GenericHttpsDirectAdapter } from './generic-https-direct.js';
 import {
@@ -119,6 +120,19 @@ describe('source adapter registry', () => {
       registry.resolve({ requestedKind: 'taskPage', url }).inputKind,
       'taskPage',
     );
+  });
+});
+
+describe('source failure actions', () => {
+  it('allows retry for retryable DNS and abort failures', () => {
+    for (const code of ['SOURCE_DNS_FAILED', 'SOURCE_ABORTED']) {
+      assert.equal(sourceFailureView('failed', code)?.retryable, true);
+      assert.deepEqual(sourceFailureView('failed', code)?.actions, [
+        'retry',
+        'replace_url',
+        'upload_local_file',
+      ]);
+    }
   });
 });
 

@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
-  RemoteSourceError,
   type RemoteImportJob,
   type RemoteImportRepository,
+  RemoteSourceError,
 } from '../sources/remote-source.js';
 import { BackgroundRemoteImportHandler } from './background-remote-import.js';
 import type { PipelineStepExecutionContext } from './worker-runner.js';
@@ -53,8 +53,9 @@ function repository(value: RemoteImportJob): RemoteImportRepository {
     findByStepId: async () => value,
     beginAttempt: async () => value,
     updateCheckpoint: async () => undefined,
-    markValidating: async () => undefined,
-    markAccepted: async () => undefined,
+    finalizeAccepted: async () => {
+      throw new Error('finalizeAccepted is not expected in this test');
+    },
     markRetryableFailure: async () => undefined,
     markTerminalFailure: async () => undefined,
   };

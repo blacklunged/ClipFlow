@@ -14,6 +14,9 @@ import type {
   SourceStatus,
   SourceView,
 } from '../../contracts/source.js';
+import type { ArtifactRegistry } from './accepted-object.js';
+import type { AcceptedMedia } from './media-intake.js';
+import type { WorkArtifactRepository } from './work-artifacts.js';
 
 export type {
   SourceAllowedAction,
@@ -67,6 +70,14 @@ export class RemoteSourceError extends Error {
   ) {
     super(code);
     this.retryable = options.retryable ?? transientCodes.has(code);
+  }
+}
+
+export type RemoteImportAttemptInactiveReason = 'cancelled' | 'stale';
+
+export class RemoteImportAttemptInactiveError extends Error {
+  constructor(readonly reason: RemoteImportAttemptInactiveReason = 'stale') {
+    super('REMOTE_IMPORT_ATTEMPT_INACTIVE');
   }
 }
 
@@ -239,24 +250,50 @@ export interface RemoteImportCheckpoint {
   readonly sha256: string;
 }
 
+export interface RemoteIntakeRepositories {
+  readonly artifacts: ArtifactRegistry;
+  readonly links: WorkArtifactRepository;
+}
+
+export interface FinalizeRemoteImportInput {
+  readonly importId: string;
+  readonly sourceRevision: number;
+  readonly stepId: string;
+  readonly attemptId: string;
+  readonly workerId: string;
+  readonly acceptedAt: Date;
+  readonly signal?: AbortSignal;
+  readonly accept: (
+    repositories: RemoteIntakeRepositories,
+  ) => Promise<AcceptedMedia>;
+}
+
+export interface FinalizedRemoteImport {
+  readonly media: AcceptedMedia;
+  readonly sha256: string;
+}
+
 export interface RemoteImportRepository {
   findByStepId(stepId: string): Promise<RemoteImportJob | undefined>;
   beginAttempt(importId: string, now: Date): Promise<RemoteImportJob>;
   updateCheckpoint(
     importId: string,
     checkpoint: RemoteImportCheckpoint,
+    expectedAttemptNo?: number,
   ): Promise<void>;
-  markValidating(importId: string): Promise<void>;
-  markAccepted(
+  finalizeAccepted(
+    input: FinalizeRemoteImportInput,
+  ): Promise<FinalizedRemoteImport>;
+  markRetryableFailure(
     importId: string,
-    artifactId: string,
-    sha256: string,
+    failureCode: string,
+    expectedAttemptNo?: number,
   ): Promise<void>;
-  markRetryableFailure(importId: string, failureCode: string): Promise<void>;
   markTerminalFailure(
     importId: string,
     status: 'failed' | 'expired',
     failureCode: string,
+    expectedAttemptNo?: number,
   ): Promise<void>;
 }
 
@@ -497,6 +534,8 @@ export function sourceAllowedActions(
   if (failureCode === 'SOURCE_URL_EXPIRED') return ['replace_url'];
   if (
     failureCode === 'SOURCE_TIMEOUT' ||
+    failureCode === 'SOURCE_DNS_FAILED' ||
+    failureCode === 'SOURCE_ABORTED' ||
     failureCode === 'SOURCE_UPSTREAM_UNAVAILABLE' ||
     failureCode === 'SOURCE_TRANSPORT_ERROR' ||
     failureCode === 'SOURCE_INCOMPLETE'

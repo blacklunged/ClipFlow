@@ -1,12 +1,20 @@
 import type { Sql, TransactionSql } from 'postgres';
+import { PipelineStepStateService } from '../../modules/pipeline/step-state.js';
 import type {
+  FinalizedRemoteImport,
+  FinalizeRemoteImportInput,
   RemoteImportCheckpoint,
   RemoteImportJob,
   RemoteImportRepository,
   SourceRole,
   SourceStatus,
 } from '../../modules/sources/remote-source.js';
-import { RemoteSourceError } from '../../modules/sources/remote-source.js';
+import {
+  RemoteImportAttemptInactiveError,
+  RemoteSourceError,
+} from '../../modules/sources/remote-source.js';
+import { SqlArtifactRegistry } from './sql-artifact-registry.js';
+import { SqlWorkArtifactRepository } from './sql-work-artifact-repository.js';
 
 interface RemoteImportRow {
   id: string;
@@ -34,6 +42,30 @@ interface RemoteImportRow {
   provider: string | null;
   adapterVersion: string | null;
   filename: string | null;
+}
+
+interface FinalizeStepRow {
+  id: string;
+  status: string;
+  activeAttemptId: string | null;
+  acceptedResultRef: unknown;
+  workId: string;
+}
+
+interface FinalizeAttemptRow {
+  status: string;
+  workerId: string | null;
+  leaseUntil: Date | null;
+}
+
+interface FinalizeImportRow {
+  id: string;
+  sourceId: string;
+  credentialId: string;
+  workId: string;
+  stepId: string;
+  status: SourceStatus;
+  sourceRevision: number;
 }
 
 function safeInteger(value: string | number, label: string): number {
@@ -135,6 +167,7 @@ export class SqlRemoteImportRepository implements RemoteImportRepository {
   async updateCheckpoint(
     importId: string,
     checkpoint: RemoteImportCheckpoint,
+    expectedAttemptNo?: number,
   ): Promise<void> {
     if (
       !Number.isSafeInteger(checkpoint.bytesCommitted) ||
@@ -154,50 +187,141 @@ export class SqlRemoteImportRepository implements RemoteImportRepository {
           sha256 = ${checkpoint.sha256},
           updated_at = clock_timestamp()
       where id = ${importId}
+        and status in ('fetching', 'validating')
+        and (${expectedAttemptNo ?? -1} = -1 or attempt_no = ${expectedAttemptNo ?? -1})
       returning id`;
-    if (updated.length === 0)
-      throw new RemoteSourceError('SOURCE_IMPORT_NOT_FOUND');
+    if (updated.length === 0) {
+      const rows = await this.sql<{ status: string; attemptNo: number }[]>`
+        select status, attempt_no as "attemptNo"
+        from remote_imports where id = ${importId}`;
+      if (!rows[0]) throw new RemoteSourceError('SOURCE_IMPORT_NOT_FOUND');
+      throw new RemoteImportAttemptInactiveError('stale');
+    }
   }
 
-  async markValidating(importId: string): Promise<void> {
-    await this.sql.begin(async (tx) => {
-      const rows = await tx<{ sourceId: string }[]>`
-        update remote_imports
-        set status = 'validating', failure_code = null, updated_at = clock_timestamp()
-        where id = ${importId}
-        returning source_id as "sourceId"`;
-      if (!rows[0]) throw new RemoteSourceError('SOURCE_IMPORT_NOT_FOUND');
-      await tx`
-        update sources
-        set status = 'validating', failure_code = null, updated_at = clock_timestamp()
-        where id = ${rows[0].sourceId}`;
-    });
-  }
+  async finalizeAccepted(
+    input: FinalizeRemoteImportInput,
+  ): Promise<FinalizedRemoteImport> {
+    if (
+      !(input.acceptedAt instanceof Date) ||
+      !Number.isFinite(input.acceptedAt.getTime())
+    )
+      throw new RangeError('acceptedAt must be a valid date');
 
-  async markAccepted(
-    importId: string,
-    artifactId: string,
-    sha256: string,
-  ): Promise<void> {
-    await this.sql.begin(async (tx) => {
-      const rows = await tx<{ sourceId: string }[]>`
-        update remote_imports
-        set status = 'accepted', artifact_id = ${artifactId}, sha256 = ${sha256},
-            failure_code = null, staging_key = null, updated_at = clock_timestamp()
-        where id = ${importId}
-        returning source_id as "sourceId"`;
-      if (!rows[0]) throw new RemoteSourceError('SOURCE_IMPORT_NOT_FOUND');
+    return this.sql.begin(async (tx) => {
+      const steps = await tx<FinalizeStepRow[]>`
+        select s.id, s.status, s.active_attempt_id as "activeAttemptId",
+               s.accepted_result_ref as "acceptedResultRef",
+               r.work_id as "workId"
+        from pipeline_steps s
+        join pipeline_runs r on r.id = s.run_id
+        where s.id = ${input.stepId}
+        for update of s`;
+      const step = steps[0];
+      if (!step) throw new RemoteImportAttemptInactiveError('stale');
+      if (step.status === 'cancelled')
+        throw new RemoteImportAttemptInactiveError('cancelled');
+      if (
+        step.status !== 'running' ||
+        step.activeAttemptId !== input.attemptId ||
+        step.acceptedResultRef !== null
+      )
+        throw new RemoteImportAttemptInactiveError('stale');
+
+      const attempts = await tx<FinalizeAttemptRow[]>`
+        select status, worker_id as "workerId", lease_until as "leaseUntil"
+        from pipeline_attempts
+        where id = ${input.attemptId} and step_id = ${input.stepId}
+        for update`;
+      const attempt = attempts[0];
+      if (
+        attempt?.status !== 'running' ||
+        attempt.workerId !== input.workerId ||
+        !(attempt.leaseUntil instanceof Date) ||
+        attempt.leaseUntil.getTime() <= input.acceptedAt.getTime()
+      )
+        throw new RemoteImportAttemptInactiveError('stale');
+
+      const imports = await tx<FinalizeImportRow[]>`
+        select i.id, i.source_id as "sourceId", i.work_id as "workId",
+               i.credential_id as "credentialId", i.step_id as "stepId",
+               i.status, s.revision as "sourceRevision"
+        from remote_imports i
+        join sources s on s.id = i.source_id
+        where i.id = ${input.importId}
+        for update of i, s`;
+      const importRow = imports[0];
+      if (
+        !importRow ||
+        importRow.stepId !== input.stepId ||
+        importRow.workId !== step.workId ||
+        importRow.sourceRevision !== input.sourceRevision ||
+        (importRow.status !== 'fetching' && importRow.status !== 'validating')
+      )
+        throw new RemoteSourceError('SOURCE_IMPORT_NOT_FOUND');
+      if (input.signal?.aborted) throw new RemoteSourceError('SOURCE_ABORTED');
+
       await tx`
-        update sources
-        set status = 'accepted', artifact_id = ${artifactId}, failure_code = null,
+        update remote_imports
+        set status = 'validating', failure_code = null,
             updated_at = clock_timestamp()
-        where id = ${rows[0].sourceId}`;
+        where id = ${importRow.id}`;
+      await tx`
+        update sources
+        set status = 'validating', failure_code = null,
+            updated_at = clock_timestamp()
+        where id = ${importRow.sourceId}`;
+
+      const media = await input.accept({
+        artifacts: new SqlArtifactRegistry(
+          tx as unknown as Sql,
+          'video',
+          'video/mp4',
+        ),
+        links: new SqlWorkArtifactRepository(tx as unknown as Sql),
+      });
+      if (input.signal?.aborted) throw new RemoteSourceError('SOURCE_ABORTED');
+      if (
+        media.link.workId !== importRow.workId ||
+        media.link.origin !== 'remoteFile' ||
+        media.link.originRef !== `remote-import:${importRow.id}` ||
+        media.link.artifactId !== media.artifact.id
+      )
+        throw new RemoteSourceError('SOURCE_INVALID_REQUEST');
+
+      await tx`
+        update remote_imports
+        set status = 'accepted', artifact_id = ${media.artifact.id},
+            sha256 = ${media.artifact.sha256}, failure_code = null,
+            staging_key = null, updated_at = clock_timestamp()
+        where id = ${importRow.id}`;
+      await tx`
+        update sources
+        set status = 'accepted', artifact_id = ${media.artifact.id},
+            failure_code = null, updated_at = clock_timestamp()
+        where id = ${importRow.sourceId}`;
+      await tx`
+        update source_url_credentials
+        set revoked_at = coalesce(revoked_at, clock_timestamp())
+        where id = ${importRow.credentialId}`;
+      const state = new PipelineStepStateService(this.sql);
+      await state.transitionInTransaction(
+        tx,
+        input.stepId,
+        {
+          type: 'succeed',
+          resultRef: { id: media.artifact.id, revision: 1 },
+        },
+        input.acceptedAt,
+      );
+      return { media, sha256: media.artifact.sha256 };
     });
   }
 
   async markRetryableFailure(
     importId: string,
     failureCode: string,
+    expectedAttemptNo?: number,
   ): Promise<void> {
     await this.sql.begin(async (tx) => {
       const rows = await tx<{ sourceId: string }[]>`
@@ -205,8 +329,16 @@ export class SqlRemoteImportRepository implements RemoteImportRepository {
         set status = 'queued', failure_code = ${failureCode},
             updated_at = clock_timestamp()
         where id = ${importId}
+          and status <> 'accepted'
+          and (${expectedAttemptNo ?? -1} = -1 or attempt_no = ${expectedAttemptNo ?? -1})
         returning source_id as "sourceId"`;
-      if (!rows[0]) throw new RemoteSourceError('SOURCE_IMPORT_NOT_FOUND');
+      if (!rows[0]) {
+        const existing = await tx<{ id: string }[]>`
+          select id from remote_imports where id = ${importId}`;
+        if (!existing[0])
+          throw new RemoteSourceError('SOURCE_IMPORT_NOT_FOUND');
+        return;
+      }
       await tx`
         update sources
         set status = 'failed', failure_code = ${failureCode},
@@ -219,20 +351,34 @@ export class SqlRemoteImportRepository implements RemoteImportRepository {
     importId: string,
     status: 'failed' | 'expired',
     failureCode: string,
+    expectedAttemptNo?: number,
   ): Promise<void> {
     await this.sql.begin(async (tx) => {
-      const rows = await tx<{ sourceId: string }[]>`
+      const rows = await tx<{ sourceId: string; credentialId: string }[]>`
         update remote_imports
         set status = ${status}, failure_code = ${failureCode},
             staging_key = null, updated_at = clock_timestamp()
         where id = ${importId}
-        returning source_id as "sourceId"`;
-      if (!rows[0]) throw new RemoteSourceError('SOURCE_IMPORT_NOT_FOUND');
+          and status <> 'accepted'
+          and (${expectedAttemptNo ?? -1} = -1 or attempt_no = ${expectedAttemptNo ?? -1})
+        returning source_id as "sourceId",
+                  credential_id as "credentialId"`;
+      if (!rows[0]) {
+        const existing = await tx<{ id: string }[]>`
+          select id from remote_imports where id = ${importId}`;
+        if (!existing[0])
+          throw new RemoteSourceError('SOURCE_IMPORT_NOT_FOUND');
+        return;
+      }
       await tx`
         update sources
         set status = ${status}, failure_code = ${failureCode},
             updated_at = clock_timestamp()
         where id = ${rows[0].sourceId}`;
+      await tx`
+        update source_url_credentials
+        set revoked_at = coalesce(revoked_at, clock_timestamp())
+        where id = ${rows[0].credentialId}`;
     });
   }
 }

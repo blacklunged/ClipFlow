@@ -1,9 +1,9 @@
 import { createHash, type Hash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import {
+  type FileHandle,
   mkdir,
   open,
-  type FileHandle,
   stat,
   statfs,
   unlink,
@@ -11,10 +11,10 @@ import {
 import { join } from 'node:path';
 import {
   ifRangeForVersion,
-  RemoteSourceError,
   type RemoteHttpRequest,
   type RemoteHttpResponse,
   type RemoteImportCheckpoint,
+  RemoteSourceError,
 } from './remote-source.js';
 import type { StagedObject } from './stage-object.js';
 
@@ -346,16 +346,6 @@ export class ResumableObjectStager {
         };
         const response = await openRemote(request);
         try {
-          if (
-            response.contentType &&
-            /^(?:text\/html|application\/xhtml\+xml)\b/i.test(
-              response.contentType.trim(),
-            )
-          )
-            throw new RemoteSourceError('SOURCE_RESPONSE_NOT_MEDIA', {
-              retryable: false,
-            });
-
           if (response.statusCode === 416 && wantsResume) {
             response.dispose();
             await switchToNew();
@@ -366,6 +356,15 @@ export class ResumableObjectStager {
 
           if (response.statusCode === 200) {
             if (state.bytesCommitted > 0) await switchToNew();
+            if (
+              response.contentType &&
+              /^(?:text\/html|application\/xhtml\+xml)\b/i.test(
+                response.contentType.trim(),
+              )
+            )
+              throw new RemoteSourceError('SOURCE_RESPONSE_NOT_MEDIA', {
+                retryable: false,
+              });
             const total = response.contentLength;
             state.totalBytes = total;
             state.versionIdentity = response.versionIdentity;
@@ -402,6 +401,15 @@ export class ResumableObjectStager {
                 retryable: false,
               });
             }
+            if (
+              response.contentType &&
+              /^(?:text\/html|application\/xhtml\+xml)\b/i.test(
+                response.contentType.trim(),
+              )
+            )
+              throw new RemoteSourceError('SOURCE_RESPONSE_NOT_MEDIA', {
+                retryable: false,
+              });
             state.totalBytes = range.total;
             const expectedBytes = range.end - range.start + 1;
             await writeResponse(response, range.start, expectedBytes);

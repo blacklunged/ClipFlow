@@ -1,10 +1,12 @@
 import { type MediaIntake, MediaIntakeError } from './media-intake.js';
 import { MediaValidationError } from './media-validator.js';
 import {
-  RemoteSourceError,
+  RemoteImportAttemptInactiveError,
   type RemoteImportCheckpoint,
   type RemoteImportJob,
   type RemoteImportRepository,
+  type RemoteIntakeRepositories,
+  RemoteSourceError,
   type RemoteSourceHttpClient,
   type SourceCredentialCodec,
   type SourceRepository,
@@ -21,6 +23,18 @@ export interface RemoteFileImportOptions {
   readonly idleTimeoutMs: number;
   readonly now?: () => Date;
 }
+
+export interface RemoteImportRunOptions {
+  readonly stepId: string;
+  readonly attemptId: string;
+  readonly workerId: string;
+  readonly signal?: AbortSignal;
+  readonly maxAttempts?: number;
+}
+
+export type RemoteIntakeFactory = (
+  repositories: RemoteIntakeRepositories,
+) => Pick<MediaIntake, 'accept'>;
 
 function asRemoteError(
   error: unknown,
@@ -79,7 +93,7 @@ export class RemoteFileImporter {
   private readonly now: () => Date;
 
   constructor(
-    private readonly intake: MediaIntake,
+    private readonly createIntake: RemoteIntakeFactory,
     private readonly imports: RemoteImportRepository,
     private readonly sources: Pick<
       SourceRepository,
@@ -105,9 +119,12 @@ export class RemoteFileImporter {
 
   async run(
     initialJob: RemoteImportJob,
-    signal?: AbortSignal,
+    runOptions: RemoteImportRunOptions,
   ): Promise<{ artifactId: string; sha256: string }> {
-    if (signal?.aborted) throw new RemoteSourceError('SOURCE_ABORTED');
+    const maxAttempts = runOptions.maxAttempts ?? 4;
+    if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1)
+      throw new RangeError('maxAttempts must be a positive safe integer');
+    const signal = runOptions.signal;
     const job = await this.imports.beginAttempt(initialJob.id, this.now());
     let lastCheckpoint = credentialCheckpoint(job);
 
@@ -120,7 +137,20 @@ export class RemoteFileImporter {
         await this.stager.discard(key).catch(() => undefined);
     };
 
+    const cleanupIfTerminal = async (): Promise<void> => {
+      const current = await this.imports
+        .findByStepId(job.stepId)
+        .catch(() => undefined);
+      if (current?.status === 'failed' || current?.status === 'expired') {
+        await discardTemps();
+        await this.sources
+          .revokeCredential(job.credentialId)
+          .catch(() => undefined);
+      }
+    };
+
     try {
+      if (signal?.aborted) throw new RemoteSourceError('SOURCE_ABORTED');
       const credential = await this.sources.getCredential(job.credentialId);
       if (!credential)
         throw new RemoteSourceError('SOURCE_CREDENTIAL_INVALID', {
@@ -158,52 +188,71 @@ export class RemoteFileImporter {
           idleTimeoutMs: this.options.idleTimeoutMs,
           ...(signal ? { signal } : {}),
           onCheckpoint: async (value) => {
-            await this.imports.updateCheckpoint(job.id, value);
+            await this.imports.updateCheckpoint(job.id, value, job.attemptNo);
             lastCheckpoint = value;
           },
         },
       );
 
-      await this.imports.markValidating(job.id);
-      const accepted = await this.intake.accept({
-        workId: job.workId,
-        actorId: job.actorId,
-        role: job.role,
-        origin: 'remoteFile',
-        originRef: `remote-import:${job.id}`,
-        filename: job.filename,
-        staged,
-        metadata: stagedMetadata(job, staged),
+      const finalized = await this.imports.finalizeAccepted({
+        importId: job.id,
+        sourceRevision: job.sourceRevision,
+        stepId: runOptions.stepId,
+        attemptId: runOptions.attemptId,
+        workerId: runOptions.workerId,
+        acceptedAt: this.now(),
         ...(signal ? { signal } : {}),
+        accept: (repositories) =>
+          this.createIntake(repositories).accept({
+            workId: job.workId,
+            actorId: job.actorId,
+            role: job.role,
+            origin: 'remoteFile',
+            originRef: `remote-import:${job.id}`,
+            filename: job.filename,
+            staged,
+            metadata: stagedMetadata(job, staged),
+            ...(signal ? { signal } : {}),
+          }),
       });
-      await this.imports.markAccepted(
-        job.id,
-        accepted.artifact.id,
-        staged.sha256,
-      );
       await this.stager.discard(staged.id).catch(() => undefined);
       await this.sources
         .revokeCredential(job.credentialId)
         .catch(() => undefined);
-      return { artifactId: accepted.artifact.id, sha256: staged.sha256 };
+      return {
+        artifactId: finalized.media.artifact.id,
+        sha256: finalized.sha256,
+      };
     } catch (error) {
+      if (error instanceof RemoteImportAttemptInactiveError) {
+        if (error.reason === 'cancelled') {
+          await this.imports
+            .markTerminalFailure(
+              job.id,
+              'failed',
+              'SOURCE_ABORTED',
+              job.attemptNo,
+            )
+            .catch(() => undefined);
+          await cleanupIfTerminal();
+        }
+        throw new RemoteSourceError('SOURCE_ABORTED');
+      }
       const remoteError = asRemoteError(error, signal);
-      if (remoteError.retryable) {
+      if (remoteError.retryable && job.attemptNo < maxAttempts) {
         await this.imports
-          .markRetryableFailure(job.id, remoteError.code)
+          .markRetryableFailure(job.id, remoteError.code, job.attemptNo)
           .catch(() => undefined);
       } else {
-        await discardTemps(lastCheckpoint?.stagingKey);
         const status =
           remoteError.code === 'SOURCE_URL_EXPIRED' ? 'expired' : 'failed';
         await this.imports.markTerminalFailure(
           job.id,
           status,
           remoteError.code,
+          job.attemptNo,
         );
-        await this.sources
-          .revokeCredential(job.credentialId)
-          .catch(() => undefined);
+        await cleanupIfTerminal();
       }
       throw remoteError;
     }

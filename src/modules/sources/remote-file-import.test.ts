@@ -5,29 +5,32 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import {
-  LocalAcceptedObjects,
   type AcceptedObject,
   type ArtifactRegistry,
+  LocalAcceptedObjects,
 } from './accepted-object.js';
-import { MediaIntake, type MediaDescriptor } from './media-intake.js';
+import { GenericHttpsDirectAdapter } from './adapters/generic-https-direct.js';
+import { UnknownServiceAdapter } from './adapters/unsupported-page.js';
+import { type MediaDescriptor, MediaIntake } from './media-intake.js';
+import { RemoteFileImporter } from './remote-file-import.js';
 import {
-  SourceAdapterRegistry,
   encodeVersionIdentity,
-  RemoteSourceError,
+  type FinalizedRemoteImport,
+  type FinalizeRemoteImportInput,
   type NormalizedSourceUrl,
   type RemoteHttpRequest,
   type RemoteHttpResponse,
+  RemoteImportAttemptInactiveError,
   type RemoteImportCheckpoint,
   type RemoteImportJob,
   type RemoteImportRepository,
+  RemoteSourceError,
   type RemoteSourceHttpClient,
+  SourceAdapterRegistry,
   type SourceCredentialCodec,
   type SourceCredentialRecord,
   type SourceRepository,
 } from './remote-source.js';
-import { GenericHttpsDirectAdapter } from './adapters/generic-https-direct.js';
-import { UnknownServiceAdapter } from './adapters/unsupported-page.js';
-import { RemoteFileImporter } from './remote-file-import.js';
 import { ResumableObjectStager } from './resumable-object-stager.js';
 import type {
   ArtifactWithLink,
@@ -152,6 +155,10 @@ function makeJob(
 
 class MemoryImports implements RemoteImportRepository {
   readonly jobs = new Map<string, RemoteImportJob>();
+  constructor(
+    private readonly registry: MemoryRegistry,
+    private readonly links: MemoryLinks,
+  ) {}
   add(job: RemoteImportJob): void {
     this.jobs.set(job.id, job);
   }
@@ -178,6 +185,7 @@ class MemoryImports implements RemoteImportRepository {
   async updateCheckpoint(
     importId: string,
     checkpoint: RemoteImportCheckpoint,
+    _expectedAttemptNo?: number,
   ): Promise<void> {
     const job = this.get(importId);
     this.jobs.set(importId, {
@@ -190,29 +198,36 @@ class MemoryImports implements RemoteImportRepository {
       sha256: checkpoint.sha256,
     });
   }
-  async markValidating(importId: string): Promise<void> {
-    this.jobs.set(importId, { ...this.get(importId), status: 'validating' });
-  }
-  async markAccepted(
-    importId: string,
-    artifactId: string,
-    sha256: string,
-  ): Promise<void> {
-    this.jobs.set(importId, {
-      ...this.get(importId),
+  async finalizeAccepted(
+    input: FinalizeRemoteImportInput,
+  ): Promise<FinalizedRemoteImport> {
+    const media = await input.accept({
+      artifacts: this.registry,
+      links: this.links,
+    });
+    this.jobs.set(input.importId, {
+      ...this.get(input.importId),
       status: 'accepted',
-      artifactId,
-      sha256,
+      artifactId: media.artifact.id,
+      sha256: media.artifact.sha256,
       stagingKey: null,
     });
+    return { media, sha256: media.artifact.sha256 };
   }
   async markRetryableFailure(
     importId: string,
     failureCode: string,
+    expectedAttemptNo?: number,
   ): Promise<void> {
+    const current = this.get(importId);
+    if (
+      expectedAttemptNo !== undefined &&
+      current.attemptNo !== expectedAttemptNo
+    )
+      return;
     this.jobs.set(importId, {
-      ...this.get(importId),
-      status: 'failed',
+      ...current,
+      status: 'queued',
       failureCode,
     });
   }
@@ -220,9 +235,16 @@ class MemoryImports implements RemoteImportRepository {
     importId: string,
     status: 'failed' | 'expired',
     failureCode: string,
+    expectedAttemptNo?: number,
   ): Promise<void> {
+    const current = this.get(importId);
+    if (
+      expectedAttemptNo !== undefined &&
+      current.attemptNo !== expectedAttemptNo
+    )
+      return;
     this.jobs.set(importId, {
-      ...this.get(importId),
+      ...current,
       status,
       failureCode,
       stagingKey: null,
@@ -251,7 +273,10 @@ class CredentialSource
   async getCredential(id: string): Promise<SourceCredentialRecord | undefined> {
     return this.records.get(id);
   }
-  async revokeCredential(): Promise<void> {}
+  async revokeCredential(id: string): Promise<void> {
+    const record = this.records.get(id);
+    if (record) this.records.set(id, { ...record, revokedAt: new Date() });
+  }
 }
 
 const codec: SourceCredentialCodec = {
@@ -342,7 +367,7 @@ async function withHarness(
       intake,
       registry,
       links,
-      imports: new MemoryImports(),
+      imports: new MemoryImports(registry, links),
       credentials: new CredentialSource(),
     });
   } finally {
@@ -358,7 +383,7 @@ function importer(
   staging: string,
 ): RemoteFileImporter {
   return new RemoteFileImporter(
-    intake,
+    () => intake,
     imports,
     credentials,
     codec,
@@ -377,6 +402,15 @@ function importer(
     new ResumableObjectStager(staging),
     { maxBytes: 1024, timeoutMs: 60_000, idleTimeoutMs: 10_000 },
   );
+}
+
+function runOptions(maxAttempts = 4) {
+  return {
+    stepId: 'step-test',
+    attemptId: 'attempt-test',
+    workerId: 'worker-test',
+    maxAttempts,
+  };
 }
 
 describe('remote file import through shared MediaIntake', () => {
@@ -438,7 +472,7 @@ describe('remote file import through shared MediaIntake', () => {
           },
           harness.staging,
         );
-        const accepted = await remote.run(job);
+        const accepted = await remote.run(job, runOptions());
         assert.equal(
           accepted.sha256,
           createHash('sha256').update(fixture).digest('hex'),
@@ -503,7 +537,7 @@ describe('remote file import through shared MediaIntake', () => {
           { open: async () => testCase.response },
           harness.staging,
         );
-        await assert.rejects(() => remote.run(job), {
+        await assert.rejects(() => remote.run(job, runOptions()), {
           message: testCase.expectedCode,
         });
         const failed = harness.imports.get(job.id);
@@ -555,7 +589,7 @@ describe('remote file import through shared MediaIntake', () => {
         http,
         harness.staging,
       );
-      await assert.rejects(() => remote.run(job), {
+      await assert.rejects(() => remote.run(job, runOptions()), {
         message: 'SOURCE_INCOMPLETE',
       });
       const interrupted = harness.imports.get(job.id);
@@ -566,7 +600,7 @@ describe('remote file import through shared MediaIntake', () => {
       );
       assert.equal((await stat(tempPath)).size, 6);
 
-      await assert.rejects(() => remote.run(interrupted), {
+      await assert.rejects(() => remote.run(interrupted, runOptions()), {
         message: 'SOURCE_URL_EXPIRED',
       });
       const expired = harness.imports.get(job.id);
@@ -575,6 +609,168 @@ describe('remote file import through shared MediaIntake', () => {
       assert.equal(expired.stagingKey, null);
       await assert.rejects(() => stat(tempPath));
       assert.equal(harness.links.values.size, 0);
+    });
+  });
+
+  it('terminalizes an exhausted temporary failure, cleans its temp and revokes the credential', async () => {
+    await withHarness(async (harness) => {
+      const bytes = Buffer.from('0123456789abcdef');
+      const job = makeJob(
+        'import-exhausted',
+        'credential-exhausted',
+        'exhausted.mp4',
+      );
+      harness.imports.add(job);
+      harness.credentials.add(
+        job.credentialId,
+        job.sourceId,
+        'https://fixture.example/exhausted.mp4?token=secret',
+      );
+      const remote = importer(
+        harness.intake,
+        harness.imports,
+        harness.credentials,
+        {
+          async open() {
+            return response({
+              statusCode: 200,
+              chunks: [bytes.subarray(0, 6)],
+              contentLength: bytes.length,
+              etag: '"v1"',
+              failAfterChunks: true,
+            });
+          },
+        },
+        harness.staging,
+      );
+
+      await assert.rejects(() => remote.run(job, runOptions(1)), {
+        message: 'SOURCE_INCOMPLETE',
+      });
+      const failed = harness.imports.get(job.id);
+      assert.equal(failed.status, 'failed');
+      assert.equal(failed.failureCode, 'SOURCE_INCOMPLETE');
+      assert.equal(failed.artifactId, null);
+      assert.equal(failed.stagingKey, null);
+      assert.notEqual(
+        harness.credentials.records.get(job.credentialId)?.revokedAt,
+        null,
+      );
+      assert.equal(harness.registry.values.size, 0);
+      assert.equal(harness.links.values.size, 0);
+      assert.deepEqual(await readdir(harness.staging), []);
+    });
+  });
+
+  it('leaves a stale attempt untouched but terminalizes a cancelled attempt', async () => {
+    await withHarness(async (harness) => {
+      const bytes = Buffer.from('0123456789abcdef');
+      for (const reason of ['stale', 'cancelled'] as const) {
+        const job = makeJob(
+          `import-${reason}`,
+          `credential-${reason}`,
+          `${reason}.mp4`,
+        );
+        harness.imports.add(job);
+        harness.credentials.add(
+          job.credentialId,
+          job.sourceId,
+          `https://fixture.example/${reason}.mp4?token=secret`,
+        );
+        harness.imports.finalizeAccepted = async () => {
+          throw new RemoteImportAttemptInactiveError(reason);
+        };
+        const remote = importer(
+          harness.intake,
+          harness.imports,
+          harness.credentials,
+          {
+            async open() {
+              return response({
+                statusCode: 200,
+                chunks: [bytes],
+                contentLength: bytes.length,
+                etag: '"v1"',
+              });
+            },
+          },
+          harness.staging,
+        );
+
+        await assert.rejects(() => remote.run(job, runOptions()), {
+          message: 'SOURCE_ABORTED',
+        });
+        const result = harness.imports.get(job.id);
+        if (reason === 'stale') {
+          assert.equal(result.status, 'fetching');
+          assert.ok(result.stagingKey);
+          await stat(
+            new ResumableObjectStager(harness.staging).pathFor(
+              result.stagingKey,
+            ),
+          );
+          assert.equal(
+            harness.credentials.records.get(job.credentialId)?.revokedAt,
+            null,
+          );
+        } else {
+          assert.equal(result.status, 'failed');
+          assert.equal(result.failureCode, 'SOURCE_ABORTED');
+          assert.equal(result.stagingKey, null);
+          assert.notEqual(
+            harness.credentials.records.get(job.credentialId)?.revokedAt,
+            null,
+          );
+        }
+      }
+    });
+  });
+
+  it('does not revoke a credential when a stale attempt reports terminal failure', async () => {
+    await withHarness(async (harness) => {
+      const job = makeJob(
+        'import-stale-terminal',
+        'credential-stale-terminal',
+        'stale.mp4',
+      );
+      harness.imports.add(job);
+      harness.credentials.add(
+        job.credentialId,
+        job.sourceId,
+        'https://fixture.example/stale.mp4?token=secret',
+      );
+      const remote = importer(
+        harness.intake,
+        harness.imports,
+        harness.credentials,
+        {
+          async open() {
+            const current = harness.imports.get(job.id);
+            harness.imports.jobs.set(job.id, {
+              ...current,
+              attemptNo: current.attemptNo + 1,
+              status: 'fetching',
+            });
+            return response({
+              statusCode: 404,
+              contentType: 'text/html',
+              chunks: [Buffer.from('<html>gone</html>')],
+            });
+          },
+        },
+        harness.staging,
+      );
+
+      await assert.rejects(() => remote.run(job, runOptions()), {
+        message: 'SOURCE_NOT_FOUND',
+      });
+      const current = harness.imports.get(job.id);
+      assert.equal(current.attemptNo, 2);
+      assert.equal(current.status, 'fetching');
+      assert.equal(
+        harness.credentials.records.get(job.credentialId)?.revokedAt,
+        null,
+      );
     });
   });
 });
