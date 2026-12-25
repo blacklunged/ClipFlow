@@ -22,11 +22,21 @@ import {
   type RenderProfileName,
 } from './clip-renderer.js';
 
-interface RenderParameters {
+export interface RenderParameters {
   sourceArtifactId: string;
   startMs: number;
   endMs: number;
   profile: RenderProfileName;
+}
+
+export interface PreparedRenderRequest {
+  parameters: RenderParameters;
+  idempotencyKey: string | null;
+}
+
+interface ResolvedRenderRequest extends PreparedRenderRequest {
+  source: ArtifactWithLink | null;
+  prior: ArtifactWithLink | null;
 }
 
 interface WorkRenderResult extends AcceptedMedia {
@@ -153,46 +163,33 @@ export class WorkRenderService {
     private readonly resources: WorkRenderResources,
   ) {}
 
+  async prepare(
+    workId: string,
+    actorId: string,
+    body: unknown,
+  ): Promise<PreparedRenderRequest> {
+    const { parameters, idempotencyKey } = await this.resolveRequest(
+      workId,
+      actorId,
+      body,
+    );
+    return { parameters, idempotencyKey };
+  }
+
   async render(
     workId: string,
     actorId: string,
     body: unknown,
     signal?: AbortSignal,
   ): Promise<WorkRenderResult> {
-    if (!(await this.works.hasWork(workId, actorId)))
-      throw new WorkRenderError('NOT_FOUND');
+    const { source, parameters, idempotencyKey, prior } =
+      await this.resolveRequest(workId, actorId, body);
+    if (prior) return this.reuse(prior, parameters);
+    if (!source) throw new WorkRenderError('NOT_FOUND');
 
-    const { parameters, idempotencyKey } = parseRequest(body);
     const originRef = idempotencyKey
       ? `render:key:${idempotencyKey}`
       : `render:run:${randomUUID()}`;
-    if (idempotencyKey) {
-      const prior = await this.links.findByOrigin(workId, 'render', originRef);
-      if (prior) return this.reuse(prior, parameters);
-    }
-
-    const linked = (await this.links.list(workId, actorId)).filter(
-      (item) => item.artifact.id === parameters.sourceArtifactId,
-    );
-    if (!linked.length) throw new WorkRenderError('NOT_FOUND');
-    const source = linked.find((item) => item.link.role === 'video');
-    if (!source) throw new WorkRenderError('INVALID_SOURCE');
-    const probe = source.link.metadata.probe;
-    const duration =
-      probe && typeof probe === 'object' && 'durationMs' in probe
-        ? probe.durationMs
-        : null;
-    if (
-      typeof duration !== 'number' ||
-      !Number.isSafeInteger(duration) ||
-      parameters.endMs > duration
-    )
-      throw new WorkRenderError('INVALID_RANGE');
-
-    if (idempotencyKey) {
-      const prior = await this.links.findByOrigin(workId, 'render', originRef);
-      if (prior) return this.reuse(prior, parameters);
-    }
     const activeKey = `${workId}\0${originRef}`;
     const active = this.active.get(activeKey);
     if (active) {
@@ -213,6 +210,54 @@ export class WorkRenderService {
     } finally {
       this.active.delete(activeKey);
     }
+  }
+
+  private async resolveRequest(
+    workId: string,
+    actorId: string,
+    body: unknown,
+  ): Promise<ResolvedRenderRequest> {
+    if (!(await this.works.hasWork(workId, actorId)))
+      throw new WorkRenderError('NOT_FOUND');
+
+    const parsed = parseRequest(body);
+    const { parameters } = parsed;
+    const idempotencyKey = parsed.idempotencyKey ?? null;
+    const originRef = idempotencyKey ? `render:key:${idempotencyKey}` : null;
+    if (originRef) {
+      const prior = await this.links.findByOrigin(workId, 'render', originRef);
+      if (prior) {
+        assertSameParameters(prior.link.metadata, parameters);
+        return { parameters, idempotencyKey, source: null, prior };
+      }
+    }
+
+    const linked = (await this.links.list(workId, actorId)).filter(
+      (item) => item.artifact.id === parameters.sourceArtifactId,
+    );
+    if (!linked.length) throw new WorkRenderError('NOT_FOUND');
+    const source = linked.find((item) => item.link.role === 'video');
+    if (!source) throw new WorkRenderError('INVALID_SOURCE');
+    const probe = source.link.metadata.probe;
+    const duration =
+      probe && typeof probe === 'object' && 'durationMs' in probe
+        ? probe.durationMs
+        : null;
+    if (
+      typeof duration !== 'number' ||
+      !Number.isSafeInteger(duration) ||
+      parameters.endMs > duration
+    )
+      throw new WorkRenderError('INVALID_RANGE');
+
+    if (originRef) {
+      const prior = await this.links.findByOrigin(workId, 'render', originRef);
+      if (prior) {
+        assertSameParameters(prior.link.metadata, parameters);
+        return { parameters, idempotencyKey, source: null, prior };
+      }
+    }
+    return { parameters, idempotencyKey, source, prior: null };
   }
 
   private reuse(

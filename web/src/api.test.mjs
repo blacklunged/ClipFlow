@@ -450,6 +450,78 @@ test('manual render posts millisecond bounds and exposes an explicit download UR
   );
 });
 
+test('background render accepts a durable run and polls its status by ID', async () => {
+  const input = {
+    sourceArtifactId: 'video-1',
+    startMs: 0,
+    endMs: 1_000,
+    profile: 'vertical-360-preview',
+    idempotencyKey: 'background-1',
+  };
+  const calls = [];
+  let runReads = 0;
+  let accepted;
+  const api = new ClipFlowApi(async (path, init) => {
+    calls.push({ path, init });
+    if (path === '/api/v1/works/work-1/renders') {
+      assert.equal(init.method, 'POST');
+      assert.equal(init.headers.Prefer, 'respond-async');
+      assert.equal(init.headers['X-CSRF-Token'], 'csrf');
+      assert.deepEqual(JSON.parse(init.body), input);
+      return Response.json(
+        {
+          runId: 'run-render',
+          stepId: 'step-render',
+          status: 'queued',
+          statusUrl: '/api/v1/runs/run-render',
+        },
+        { status: 202 },
+      );
+    }
+    if (path === '/api/v1/runs/run-render') {
+      runReads += 1;
+      return Response.json({
+        id: 'run-render',
+        workId: 'work-1',
+        operation: 'render',
+        status: runReads === 1 ? 'running' : 'succeeded',
+        statusUrl: '/api/v1/runs/run-render',
+        steps: [
+          {
+            id: 'step-render',
+            status: runReads === 1 ? 'running' : 'succeeded',
+            acceptedResultRef:
+              runReads === 1 ? null : { id: 'render-artifact', revision: 1 },
+            latestAttempt: { failureCode: null },
+          },
+        ],
+      });
+    }
+    throw new Error(`unexpected ${path}`);
+  });
+
+  const result = await api.renderClipBackground('work-1', input, 'csrf', {
+    pollIntervalMs: 1,
+    timeoutMs: 1_000,
+    onAccepted: (value) => {
+      accepted = value;
+    },
+  });
+
+  assert.equal(accepted.runId, 'run-render');
+  assert.equal(result.run.status, 'succeeded');
+  assert.equal(result.run.steps[0].acceptedResultRef.id, 'render-artifact');
+  assert.equal(runReads, 2);
+  assert.deepEqual(
+    calls.map((call) => call.path),
+    [
+      '/api/v1/works/work-1/renders',
+      '/api/v1/runs/run-render',
+      '/api/v1/runs/run-render',
+    ],
+  );
+});
+
 test('manual render surfaces a failed technical check', async () => {
   const quality = {
     passed: false,

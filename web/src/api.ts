@@ -79,6 +79,13 @@ export interface BackgroundUploadAcceptedView {
   statusUrl: string;
 }
 
+export interface BackgroundRenderAcceptedView {
+  runId: string;
+  stepId: string;
+  status: string;
+  statusUrl: string;
+}
+
 export interface PipelineRunView {
   id: string;
   workId: string;
@@ -104,6 +111,11 @@ export interface PipelineRunView {
 
 export interface BackgroundUploadResult {
   accepted: BackgroundUploadAcceptedView;
+  run: PipelineRunView;
+}
+
+export interface BackgroundRenderResult {
+  accepted: BackgroundRenderAcceptedView;
   run: PipelineRunView;
 }
 
@@ -603,6 +615,39 @@ export class ClipFlowApi {
       csrfToken,
       signal,
     );
+  }
+  async renderClipBackground(
+    workId: string,
+    input: RenderInput,
+    csrfToken: string,
+    options: {
+      signal?: AbortSignal;
+      pollIntervalMs?: number;
+      timeoutMs?: number;
+      onAccepted?: (accepted: BackgroundRenderAcceptedView) => void;
+    } = {},
+  ): Promise<BackgroundRenderResult> {
+    const response = await this.send(
+      `/works/${encodeURIComponent(workId)}/renders`,
+      {
+        method: 'POST',
+        signal: options.signal,
+        headers: {
+          'Content-Type': 'application/json',
+          Prefer: 'respond-async',
+          'X-CSRF-Token': csrfToken,
+        },
+        body: JSON.stringify(input),
+      },
+    );
+    const accepted = (await response.json()) as BackgroundRenderAcceptedView;
+    options.onAccepted?.(accepted);
+    const run = await this.waitForRun(accepted.runId, {
+      signal: options.signal,
+      pollIntervalMs: options.pollIntervalMs,
+      timeoutMs: options.timeoutMs,
+    });
+    return { accepted, run };
   }
   artifactContentUrl(artifactId: string, download = false): string {
     return `/api/v1/artifacts/${encodeURIComponent(artifactId)}/content${download ? '?download=1' : ''}`;

@@ -1,0 +1,264 @@
+import { createHash } from 'node:crypto';
+import type { Sql } from 'postgres';
+import {
+  RENDER_PROFILES,
+  type RenderProfileName,
+} from '../clips/render/clip-renderer.js';
+import {
+  WorkRenderError,
+  type WorkRenderService,
+} from '../clips/render/work-render.js';
+import { ObjectError } from '../sources/accepted-object.js';
+import { MediaIntakeError } from '../sources/media-intake.js';
+import { MediaValidationError } from '../sources/media-validator.js';
+import { StageError } from '../sources/stage-object.js';
+import type { PipelineRunService } from './run.js';
+import type { PipelineFailureReport } from './step-retry.js';
+import type { PipelineInputRef } from './step-state.js';
+import {
+  PipelineExecutionError,
+  type PipelineStepExecutionContext,
+} from './worker-runner.js';
+
+export interface BackgroundRenderAccepted {
+  runId: string;
+  stepId: string;
+  status: string;
+  statusUrl: string;
+}
+
+interface BackgroundRenderPayload {
+  kind: 'render';
+  sourceArtifactId: string;
+  startMs: number;
+  endMs: number;
+  profile: RenderProfileName;
+  idempotencyKey: string | null;
+}
+
+interface RenderRunRow {
+  work_id: string;
+  initiator_id: string;
+  request_payload: unknown;
+}
+
+function parseRenderPayload(value: unknown): BackgroundRenderPayload {
+  if (!value || typeof value !== 'object' || Array.isArray(value))
+    throw new PipelineExecutionError({
+      category: 'permanent',
+      code: 'INVALID_RENDER_REQUEST',
+    });
+  const payload = value as Record<string, unknown>;
+  if (
+    payload.kind !== 'render' ||
+    typeof payload.sourceArtifactId !== 'string' ||
+    !payload.sourceArtifactId.trim() ||
+    typeof payload.startMs !== 'number' ||
+    !Number.isSafeInteger(payload.startMs) ||
+    payload.startMs < 0 ||
+    typeof payload.endMs !== 'number' ||
+    !Number.isSafeInteger(payload.endMs) ||
+    payload.endMs <= payload.startMs ||
+    typeof payload.profile !== 'string' ||
+    !Object.hasOwn(RENDER_PROFILES, payload.profile) ||
+    (payload.idempotencyKey !== null &&
+      (typeof payload.idempotencyKey !== 'string' ||
+        !payload.idempotencyKey.trim() ||
+        payload.idempotencyKey.length > 128))
+  )
+    throw new PipelineExecutionError({
+      category: 'permanent',
+      code: 'INVALID_RENDER_REQUEST',
+    });
+  return {
+    kind: 'render',
+    sourceArtifactId: payload.sourceArtifactId.trim(),
+    startMs: payload.startMs,
+    endMs: payload.endMs,
+    profile: payload.profile as RenderProfileName,
+    idempotencyKey: payload.idempotencyKey as string | null,
+  };
+}
+
+function errorCauseChain(error: unknown): unknown[] {
+  const chain: unknown[] = [];
+  const seen = new Set<unknown>();
+  let current = error;
+  while (current !== undefined && current !== null && !seen.has(current)) {
+    chain.push(current);
+    seen.add(current);
+    current = current instanceof Error ? current.cause : undefined;
+  }
+  return chain;
+}
+
+function readErrorCode(error: unknown): string | null {
+  if (!error || typeof error !== 'object') return null;
+  const code = (error as { code?: unknown }).code;
+  return typeof code === 'string' && code.trim() ? code.trim() : null;
+}
+
+function classifyRenderFailure(error: unknown): PipelineFailureReport {
+  for (const current of errorCauseChain(error)) {
+    if (current instanceof WorkRenderError) {
+      if (current.code === 'NOT_FOUND')
+        return { category: 'permanent', code: 'RENDER_NOT_FOUND' };
+      if (current.code === 'IDEMPOTENCY_CONFLICT')
+        return { category: 'permanent', code: 'RENDER_IDEMPOTENCY_CONFLICT' };
+      if (
+        current.code === 'QUALITY_CHECK_FAILED' ||
+        current.code.startsWith('INVALID_')
+      )
+        return { category: 'validation', code: `RENDER_${current.code}` };
+      if (current.code !== 'RENDER_FAILED')
+        return { category: 'transient', code: `RENDER_${current.code}` };
+      continue;
+    }
+    if (current instanceof MediaValidationError) {
+      if (current.code === 'ABORTED')
+        return { category: 'transient', code: 'RENDER_ABORTED' };
+      return { category: 'validation', code: `MEDIA_${current.code}` };
+    }
+    if (current instanceof MediaIntakeError) {
+      if (current.code === 'IDEMPOTENCY_CONFLICT')
+        return { category: 'permanent', code: 'RENDER_IDEMPOTENCY_CONFLICT' };
+      return { category: 'validation', code: `MEDIA_${current.code}` };
+    }
+    if (current instanceof StageError) {
+      if (current.code === 'ABORTED')
+        return { category: 'transient', code: 'RENDER_ABORTED' };
+      return { category: 'validation', code: `STAGE_${current.code}` };
+    }
+    if (current instanceof ObjectError)
+      return { category: 'permanent', code: `OBJECT_${current.code}` };
+
+    const code = readErrorCode(current);
+    if (!code) continue;
+    if (code === 'TIMEOUT')
+      return { category: 'transient', code: 'RENDER_TIMEOUT' };
+    if (code === 'ABORTED' || code === 'CANCELLED')
+      return { category: 'transient', code: 'RENDER_ABORTED' };
+    if (code === 'DISK_SPACE_INSUFFICIENT' || code === 'ENOSPC')
+      return { category: 'transient', code: 'RENDER_DISK_SPACE_INSUFFICIENT' };
+    if (code === 'FAILED')
+      return { category: 'transient', code: 'RENDER_FAILED' };
+    if (code === 'FFPROBE_UNAVAILABLE')
+      return { category: 'transient', code: 'RENDER_FFPROBE_UNAVAILABLE' };
+    if (code === 'OUTPUT_LIMIT')
+      return { category: 'validation', code: 'RENDER_OUTPUT_LIMIT' };
+    if (
+      code === 'CORRUPT_MEDIA' ||
+      code === 'INVALID_OUTPUT' ||
+      code === 'DECODE_FAILED'
+    )
+      return { category: 'validation', code: `RENDER_${code}` };
+    if (
+      code === 'SPAWN_FAILED' ||
+      code === 'EIO' ||
+      code === 'EBUSY' ||
+      code === 'EMFILE' ||
+      code === 'ENFILE'
+    )
+      return { category: 'transient', code: `RENDER_${code}` };
+  }
+  return { category: 'transient', code: 'BACKGROUND_RENDER_FAILED' };
+}
+
+function asExecutionError(
+  error: unknown,
+  signal: AbortSignal,
+): PipelineExecutionError {
+  if (signal.aborted) throw error;
+  if (error instanceof PipelineExecutionError) return error;
+  return new PipelineExecutionError(classifyRenderFailure(error));
+}
+
+export class BackgroundRenderService {
+  constructor(
+    private readonly renders: Pick<WorkRenderService, 'prepare'>,
+    private readonly runs: PipelineRunService,
+  ) {}
+
+  async enqueue(
+    workId: string,
+    actorId: string,
+    body: unknown,
+  ): Promise<BackgroundRenderAccepted> {
+    const { parameters, idempotencyKey } = await this.renders.prepare(
+      workId,
+      actorId,
+      body,
+    );
+    const requestPayload = {
+      kind: 'render',
+      sourceArtifactId: parameters.sourceArtifactId,
+      startMs: parameters.startMs,
+      endMs: parameters.endMs,
+      profile: parameters.profile,
+      idempotencyKey,
+    } satisfies BackgroundRenderPayload;
+    const requestFingerprint = createHash('sha256')
+      .update(JSON.stringify({ version: 1, operation: 'render', parameters }))
+      .digest('hex');
+    const created = await this.runs.create({
+      workId,
+      initiatorId: actorId,
+      operation: 'render',
+      stage: 'render',
+      requestKey: idempotencyKey ? `render:${idempotencyKey}` : null,
+      requestFingerprint,
+      requestPayload,
+      inputRefs: [{ id: parameters.sourceArtifactId, revision: 1 }],
+    });
+    return {
+      runId: created.run.id,
+      stepId: created.stepId,
+      status: created.run.status,
+      statusUrl: created.run.statusUrl,
+    };
+  }
+}
+
+export class BackgroundRenderHandler {
+  constructor(
+    private readonly db: Sql,
+    private readonly renders: Pick<WorkRenderService, 'render'>,
+  ) {}
+
+  async execute(
+    context: PipelineStepExecutionContext,
+  ): Promise<PipelineInputRef> {
+    const rows = await this.db<RenderRunRow[]>`
+      SELECT r.work_id, r.initiator_id, r.request_payload
+      FROM pipeline_steps s
+      JOIN pipeline_runs r ON r.id = s.run_id
+      WHERE s.id = ${context.stepId}`;
+    const run = rows[0];
+    if (!run)
+      throw new PipelineExecutionError({
+        category: 'permanent',
+        code: 'PIPELINE_RUN_NOT_FOUND',
+      });
+    const request = parseRenderPayload(run.request_payload);
+    const idempotencyKey =
+      request.idempotencyKey ?? `pipeline:${context.stepId}`;
+
+    try {
+      const rendered = await this.renders.render(
+        run.work_id,
+        run.initiator_id,
+        {
+          sourceArtifactId: request.sourceArtifactId,
+          startMs: request.startMs,
+          endMs: request.endMs,
+          profile: request.profile,
+          idempotencyKey,
+        },
+        context.signal,
+      );
+      return { id: rendered.artifact.id, revision: 1 };
+    } catch (error) {
+      throw asExecutionError(error, context.signal);
+    }
+  }
+}

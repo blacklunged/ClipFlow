@@ -51,6 +51,7 @@ import {
   WorkRenderService,
 } from './modules/clips/render/work-render.js';
 import { BackgroundCopyService } from './modules/pipeline/background-copy.js';
+import { BackgroundRenderService } from './modules/pipeline/background-render.js';
 import { WorkExchange } from './modules/pipeline/exchange.js';
 import {
   PipelineRunConflict,
@@ -184,6 +185,14 @@ function mapDomainError(error: unknown): never {
   throw error;
 }
 
+function prefersRespondAsync(request: IncomingMessage): boolean {
+  const prefer = request.headers.prefer;
+  const values = Array.isArray(prefer) ? prefer : [prefer ?? ''];
+  return values
+    .flatMap((value) => value.split(','))
+    .some((value) => value.trim().toLowerCase() === 'respond-async');
+}
+
 function artifactView(artifact: AcceptedObject) {
   return {
     id: artifact.id,
@@ -280,6 +289,8 @@ class WorksController {
     @Inject('CLIPS') private readonly clips: ClipProductionService,
     @Inject('RENDERS') private readonly renders: WorkRenderService,
     @Inject('COPY') private readonly copy: BackgroundCopyService,
+    @Inject('BACKGROUND_RENDERS')
+    private readonly backgroundRenders: BackgroundRenderService,
     @Optional()
     @Inject('S3_IMPORTER')
     private readonly s3: S3MediaImporter | null,
@@ -510,12 +521,7 @@ class WorksController {
     try {
       const current = await this.uploads.get(sessionId, actorId);
       if (current.workId !== id) throw new NotFoundException();
-      const prefer = request.headers.prefer;
-      const preferValues = Array.isArray(prefer) ? prefer : [prefer ?? ''];
-      const respondAsync = preferValues
-        .flatMap((value) => value.split(','))
-        .some((value) => value.trim().toLowerCase() === 'respond-async');
-      if (respondAsync) {
+      if (prefersRespondAsync(request)) {
         const accepted = await this.copy.enqueueUpload(id, actorId, sessionId);
         return new Response(JSON.stringify(accepted), {
           status: 202,
@@ -598,6 +604,24 @@ class WorksController {
     @Body() body: unknown,
   ) {
     const { actorId } = this.session.require(request, true);
+    if (prefersRespondAsync(request)) {
+      try {
+        const accepted = await this.backgroundRenders.enqueue(
+          id,
+          actorId,
+          body,
+        );
+        return new Response(JSON.stringify(accepted), {
+          status: 202,
+          headers: {
+            'content-type': 'application/json; charset=utf-8',
+            location: accepted.statusUrl,
+          },
+        });
+      } catch (error) {
+        mapDomainError(error);
+      }
+    }
     const abort = new AbortController();
     const onClose = () => {
       if (!response.writableEnded) abort.abort();
@@ -924,6 +948,7 @@ async function bootstrap(): Promise<void> {
   );
   const runs = new PipelineRunService(db);
   const copy = new BackgroundCopyService(uploads, runs);
+  const backgroundRenders = new BackgroundRenderService(renders, runs);
   const exchange = new WorkExchange(works, artifacts);
   @Module({
     controllers: [
@@ -945,6 +970,7 @@ async function bootstrap(): Promise<void> {
       { provide: 'RENDERS', useValue: renders },
       { provide: 'RUNS', useValue: runs },
       { provide: 'COPY', useValue: copy },
+      { provide: 'BACKGROUND_RENDERS', useValue: backgroundRenders },
       ...(s3Importer ? [{ provide: 'S3_IMPORTER', useValue: s3Importer }] : []),
     ],
   })

@@ -4,11 +4,22 @@ import { hostname } from 'node:os';
 import postgres from 'postgres';
 import { positiveInteger } from './config.js';
 import { FfmpegDecoder } from './infrastructure/media/ffmpeg-decoder.js';
+import { FfmpegClipRenderer } from './infrastructure/media/ffmpeg-clip-renderer.js';
+import { FfmpegExecutor } from './infrastructure/media/ffmpeg-executor.js';
+import { FfmpegSilenceDetector } from './infrastructure/media/ffmpeg-silence-detector.js';
 import { FfprobeMediaProbe } from './infrastructure/media/ffprobe-media-probe.js';
+import { getDefaultMediaResourceManager } from './infrastructure/process/media-resources.js';
+import {
+  cleanupOrphanedTemporaryDirectories,
+  markTemporaryPathActive,
+} from './infrastructure/process/temporary-artifacts.js';
 import { SqlArtifactRegistry } from './infrastructure/storage/sql-artifact-registry.js';
 import { SqlUploadSessionRepository } from './infrastructure/storage/sql-upload-session-repository.js';
 import { SqlWorkArtifactRepository } from './infrastructure/storage/sql-work-artifact-repository.js';
+import { Mp4QualityChecker } from './modules/clips/quality/mp4-quality.js';
+import { WorkRenderService } from './modules/clips/render/work-render.js';
 import { BackgroundCopyHandler } from './modules/pipeline/background-copy.js';
+import { BackgroundRenderHandler } from './modules/pipeline/background-render.js';
 import { WorkRepository } from './modules/pipeline/work.js';
 import { PipelineWorkerRunner } from './modules/pipeline/worker-runner.js';
 import { LocalAcceptedObjects } from './modules/sources/accepted-object.js';
@@ -76,10 +87,8 @@ const probe = new FfprobeMediaProbe(
   process.env.CLIPFLOW_FFPROBE_BIN ?? 'ffprobe',
   ffprobeTimeoutMs,
 );
-const decoder = new FfmpegDecoder(
-  process.env.CLIPFLOW_FFMPEG_BIN ?? 'ffmpeg',
-  ffmpegTimeoutMs,
-);
+const ffmpegBin = process.env.CLIPFLOW_FFMPEG_BIN ?? 'ffmpeg';
+const decoder = new FfmpegDecoder(ffmpegBin, ffmpegTimeoutMs);
 const validator = new RoleMediaValidator(probe, decoder);
 const intake = new MediaIntake(validator, objects, links);
 const uploads = new ChunkedUploadService(
@@ -91,11 +100,36 @@ const uploads = new ChunkedUploadService(
   uploadsDir,
   { maxUploadBytes, chunkSizeBytes },
 );
+const executor = new FfmpegExecutor(ffmpegBin);
+const mediaResources = getDefaultMediaResourceManager();
+const renders = new WorkRenderService(
+  new FfmpegClipRenderer(executor, probe, mediaResources),
+  new Mp4QualityChecker(
+    probe,
+    decoder,
+    new FfmpegSilenceDetector(executor, { timeoutMs: ffmpegTimeoutMs }),
+  ),
+  works,
+  links,
+  intake,
+  stagingDir,
+  {
+    run: (operation, options) => mediaResources.run(operation, options),
+    cleanup: (rootDirectory) =>
+      cleanupOrphanedTemporaryDirectories({
+        rootDirectory,
+        kind: 'render',
+      }),
+    markActive: markTemporaryPathActive,
+  },
+);
 const copy = new BackgroundCopyHandler(db, uploads);
+const render = new BackgroundRenderHandler(db, renders);
 const runner = new PipelineWorkerRunner(db, {
   workerId,
   handlers: {
     copy: (context) => copy.execute(context),
+    render: (context) => render.execute(context),
   },
   leaseDurationMs,
   heartbeatIntervalMs,
