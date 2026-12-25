@@ -3,6 +3,14 @@ import { createReadStream } from 'node:fs';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
+  getDefaultMediaResourceManager,
+  type MediaResourceManager,
+} from '../../../infrastructure/process/media-resources.js';
+import {
+  cleanupOrphanedTemporaryDirectories,
+  markTemporaryPathActive,
+} from '../../../infrastructure/process/temporary-artifacts.js';
+import {
   type AcceptedMedia,
   type MediaIntake,
   MediaIntakeError,
@@ -124,12 +132,13 @@ function assertSameParameters(
 }
 
 export class WorkRenderService {
-  private active?: {
-    workId: string;
-    originRef: string;
-    parameters: RenderParameters;
-    result: Promise<WorkRenderResult>;
-  };
+  private readonly active = new Map<
+    string,
+    {
+      parameters: RenderParameters;
+      result: Promise<WorkRenderResult>;
+    }
+  >();
 
   constructor(
     private readonly renderer: ClipRenderAdapter,
@@ -140,6 +149,7 @@ export class WorkRenderService {
     private readonly links: WorkArtifactRepository,
     private readonly intake: MediaIntake,
     private readonly stagingDirectory: string,
+    private readonly resources: MediaResourceManager = getDefaultMediaResourceManager(),
   ) {}
 
   async render(
@@ -182,11 +192,11 @@ export class WorkRenderService {
       const prior = await this.links.findByOrigin(workId, 'render', originRef);
       if (prior) return this.reuse(prior, parameters);
     }
-    if (this.active) {
-      if (this.active.workId !== workId || this.active.originRef !== originRef)
-        throw new WorkRenderError('RENDER_BUSY');
-      assertSameParameters(this.active.parameters, parameters);
-      return { ...(await this.active.result), reused: true };
+    const activeKey = `${workId}\0${originRef}`;
+    const active = this.active.get(activeKey);
+    if (active) {
+      assertSameParameters(active.parameters, parameters);
+      return { ...(await active.result), reused: true };
     }
     const result = this.renderAndAccept(
       workId,
@@ -196,11 +206,11 @@ export class WorkRenderService {
       parameters,
       signal,
     );
-    this.active = { workId, originRef, parameters, result };
+    this.active.set(activeKey, { parameters, result });
     try {
       return await result;
     } finally {
-      this.active = undefined;
+      this.active.delete(activeKey);
     }
   }
 
@@ -227,87 +237,100 @@ export class WorkRenderService {
     parameters: RenderParameters,
     signal?: AbortSignal,
   ): Promise<WorkRenderResult> {
-    await mkdir(this.stagingDirectory, { recursive: true, mode: 0o700 });
-    const directory = await mkdtemp(join(this.stagingDirectory, 'render-'));
-    const filename = 'render.mp4';
-    const outputPath = join(directory, filename);
-    const { startMs, endMs, profile } = parameters;
-    try {
-      try {
-        await this.renderer.render({
-          inputPath: source.artifact.storageKey,
-          outputPath,
-          startMs,
-          endMs,
-          profile,
-          signal,
+    return this.resources.run(
+      async () => {
+        await mkdir(this.stagingDirectory, { recursive: true, mode: 0o700 });
+        await cleanupOrphanedTemporaryDirectories({
+          rootDirectory: this.stagingDirectory,
+          kind: 'render',
         });
-      } catch (error) {
-        throw new WorkRenderError('RENDER_FAILED', undefined, { cause: error });
-      }
-      const durationMs = endMs - startMs;
-      const quality = await this.qualityChecker.inspect(
-        outputPath,
-        { allowedVideoCodecs: ['h264'], durationMs },
-        signal,
-      );
-      if (!quality.passed) {
-        const findings = quality.findings.map((finding) =>
-          finding.code === 'PROBE_FAILED' ||
-          finding.code === 'FULL_DECODE_FAILED'
-            ? { ...finding, message: finding.code }
-            : finding,
-        );
-        throw new WorkRenderError('QUALITY_CHECK_FAILED', {
-          ...quality,
-          findings,
-        });
-      }
-      const staged = await stageObject(
-        createReadStream(outputPath),
-        directory,
-        {
-          signal,
-        },
-      );
-      try {
-        const media = await this.intake.accept({
-          workId,
-          actorId,
-          role: 'clip',
-          origin: 'render',
-          originRef,
-          filename,
-          staged,
-          metadata: {
-            ...parameters,
-            sourceSha256: source.artifact.sha256,
-            boundaries: { startMs, endMs, durationMs },
-            quality,
-            warnings: quality.findings
-              .filter(({ severity }) => severity === 'warning')
-              .map(({ code }) => code),
-          },
-          signal,
-        });
-        if (media.reused) return this.reuse(media, parameters);
-        return { ...media, profile, quality };
-      } catch (error) {
-        if (
-          error instanceof MediaIntakeError &&
-          error.code === 'IDEMPOTENCY_CONFLICT'
-        ) {
-          const prior = await this.links.findByOrigin(
-            workId,
-            'render',
-            originRef,
+        const directory = await mkdtemp(join(this.stagingDirectory, 'render-'));
+        const releaseActive = markTemporaryPathActive(directory);
+        const filename = 'render.mp4';
+        const outputPath = join(directory, filename);
+        const { startMs, endMs, profile } = parameters;
+        try {
+          try {
+            await this.renderer.render({
+              inputPath: source.artifact.storageKey,
+              outputPath,
+              startMs,
+              endMs,
+              profile,
+              signal,
+            });
+          } catch (error) {
+            throw new WorkRenderError('RENDER_FAILED', undefined, {
+              cause: error,
+            });
+          }
+          const durationMs = endMs - startMs;
+          const quality = await this.qualityChecker.inspect(
+            outputPath,
+            { allowedVideoCodecs: ['h264'], durationMs },
+            signal,
           );
-          if (prior) return this.reuse(prior, parameters);
+          if (!quality.passed) {
+            const findings = quality.findings.map((finding) =>
+              finding.code === 'PROBE_FAILED' ||
+              finding.code === 'FULL_DECODE_FAILED'
+                ? { ...finding, message: finding.code }
+                : finding,
+            );
+            throw new WorkRenderError('QUALITY_CHECK_FAILED', {
+              ...quality,
+              findings,
+            });
+          }
+          const staged = await stageObject(
+            createReadStream(outputPath),
+            directory,
+            {
+              signal,
+            },
+          );
+          try {
+            const media = await this.intake.accept({
+              workId,
+              actorId,
+              role: 'clip',
+              origin: 'render',
+              originRef,
+              filename,
+              staged,
+              metadata: {
+                ...parameters,
+                sourceSha256: source.artifact.sha256,
+                boundaries: { startMs, endMs, durationMs },
+                quality,
+                warnings: quality.findings
+                  .filter(({ severity }) => severity === 'warning')
+                  .map(({ code }) => code),
+              },
+              signal,
+            });
+            if (media.reused) return this.reuse(media, parameters);
+            return { ...media, profile, quality };
+          } catch (error) {
+            if (
+              error instanceof MediaIntakeError &&
+              error.code === 'IDEMPOTENCY_CONFLICT'
+            ) {
+              const prior = await this.links.findByOrigin(
+                workId,
+                'render',
+                originRef,
+              );
+              if (prior) return this.reuse(prior, parameters);
+            }
+            throw error;
+          }
+        } finally {
+          releaseActive();
+          await rm(directory, { recursive: true, force: true });
         }
-        throw error;
-      }
-    } finally {
-      await rm(directory, { recursive: true, force: true });
-    }
+      },
+      { path: this.stagingDirectory, signal },
+    );
   }
 }

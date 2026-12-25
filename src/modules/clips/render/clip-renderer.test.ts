@@ -1,5 +1,14 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
+import { MediaResourceManager } from '../../../infrastructure/process/media-resources.js';
+import type { MediaIntake } from '../../sources/media-intake.js';
+import type {
+  ArtifactWithLink,
+  WorkArtifactRepository,
+} from '../../sources/work-artifacts.js';
 import {
   buildAudioFilter,
   buildVideoFilter,
@@ -7,6 +16,7 @@ import {
   RenderValidationError,
   validateRenderRequest,
 } from './clip-renderer.js';
+import { WorkRenderService } from './work-render.js';
 
 const probe = {
   formatName: 'mov,mp4',
@@ -87,4 +97,137 @@ test('rejects invalid render boundaries', async () => {
     (error: unknown) =>
       error instanceof RenderValidationError && error.field === 'startMs',
   );
+});
+
+test('queues a second render instead of rejecting it as busy', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'clipflow-work-render-'));
+  try {
+    const source: ArtifactWithLink = {
+      artifact: {
+        id: 'video-1',
+        storageKey: join(root, 'source.mp4'),
+        sizeBytes: 1,
+        sha256: 'a'.repeat(64),
+      },
+      link: {
+        id: 'link-1',
+        workId: 'work-1',
+        artifactId: 'video-1',
+        role: 'video',
+        origin: 'upload',
+        originRef: null,
+        filename: 'source.mp4',
+        actorId: 'actor-1',
+        metadata: { probe: { durationMs: 10_000 } },
+        createdAt: new Date().toISOString(),
+      },
+    };
+    const links = {
+      findByOrigin: async () => undefined,
+      create: async () => {
+        throw new Error('unused');
+      },
+      list: async () => [source],
+      get: async () => undefined,
+    } as WorkArtifactRepository;
+    const order: string[] = [];
+    let releaseFirst!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let firstStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      firstStarted = resolve;
+    });
+    const renderer = {
+      render: async (request: {
+        outputPath: string;
+        startMs: number;
+      }): Promise<void> => {
+        order.push(request.startMs === 0 ? 'first' : 'second');
+        if (order.length === 1) {
+          firstStarted();
+          await gate;
+        }
+        await writeFile(request.outputPath, 'rendered');
+      },
+    };
+    const quality = {
+      passed: true,
+      observed: {
+        formatName: 'mp4',
+        durationMs: 500,
+        videoDurationMs: 500,
+        audioDurationMs: null,
+        hasVideo: true,
+        hasAudio: false,
+        videoCodec: 'h264',
+        audioCodec: null,
+        audioSilent: null,
+      },
+      findings: [],
+    };
+    const intake = {
+      accept: async (input: { metadata?: Record<string, unknown> }) => ({
+        artifact: {
+          id: 'clip-1',
+          storageKey: join(root, 'clip-1.mp4'),
+          sizeBytes: 8,
+          sha256: 'b'.repeat(64),
+        },
+        link: {
+          id: 'clip-link',
+          workId: 'work-1',
+          artifactId: 'clip-1',
+          role: 'clip',
+          origin: 'render',
+          originRef: 'render:run:test',
+          filename: 'render.mp4',
+          actorId: 'actor-1',
+          metadata: input.metadata ?? {},
+          createdAt: new Date().toISOString(),
+        },
+        metadata: input.metadata ?? {},
+        reused: false,
+      }),
+    } as unknown as MediaIntake;
+    const resources = new MediaResourceManager({
+      minFreeBytes: 0,
+      freeBytes: async () => 1024 * 1024,
+    });
+    const service = new WorkRenderService(
+      renderer,
+      { inspect: async () => quality },
+      { hasWork: async () => true },
+      links,
+      intake,
+      join(root, 'staging'),
+      resources,
+    );
+    const first = service.render('work-1', 'actor-1', {
+      sourceArtifactId: 'video-1',
+      startMs: 0,
+      endMs: 500,
+      profile: 'vertical-360-preview',
+    });
+    await started;
+    const second = service.render('work-1', 'actor-1', {
+      sourceArtifactId: 'video-1',
+      startMs: 100,
+      endMs: 600,
+      profile: 'vertical-360-preview',
+    });
+    let secondSettled = false;
+    void second.finally(() => {
+      secondSettled = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(secondSettled, false);
+    assert.deepEqual(order, ['first']);
+    releaseFirst();
+    await Promise.all([first, second]);
+    assert.deepEqual(order, ['first', 'second']);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
