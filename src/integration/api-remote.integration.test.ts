@@ -104,6 +104,21 @@ async function createQueuedRemote(db: Sql, suffix: string) {
   return { actorId, workId, secretUrl, codec, sources, imports, created, job };
 }
 
+async function cancelOtherClaimableRemoteSteps(
+  db: Sql,
+  keepStepId: string,
+): Promise<void> {
+  const steps = await db<{ id: string }[]>`
+    select ps.id
+    from pipeline_steps ps
+    join pipeline_runs pr on pr.id = ps.run_id
+    where pr.operation = 'remoteFetch'
+      and ps.status in ('queued', 'running')
+      and ps.id <> ${keepStepId}`;
+  const state = new PipelineStepStateService(db);
+  for (const step of steps) await state.cancel(step.id);
+}
+
 describe('remote source API', () => {
   it('creates idempotent manual cards, enforces ownership/CSRF and redacts tokens', {
     skip: !apiUrl || !token || !databaseUrl,
@@ -464,6 +479,7 @@ describe('remote source API', () => {
         imports,
         remoteImporter,
       );
+      await cancelOtherClaimableRemoteSteps(db, job.stepId);
       const runner = new PipelineWorkerRunner(db, {
         workerId: 'worker-integration',
         handlers: {
@@ -893,12 +909,7 @@ describe('remote source API', () => {
       }
       const before = await fixture.imports.findByStepId(fixture.job.stepId);
       assert.equal(before?.attemptNo, 0);
-      const queued = await db<{ id: string }[]>`
-        select id from pipeline_steps
-        where stage = 'remoteFetch' and status = 'queued'
-          and id <> ${fixture.job.stepId}`;
-      const state = new PipelineStepStateService(db);
-      for (const row of queued) await state.cancel(row.id);
+      await cancelOtherClaimableRemoteSteps(db, fixture.job.stepId);
 
       const staging = join(root, 'staging');
       const mediaBytes = Buffer.from('0123456789abcdef');
