@@ -37,12 +37,20 @@ docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d cl
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0006_pipeline_runs.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0007_pipeline_request_payload.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0008_highlights.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0011_media_previews.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0001.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0006.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0008.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0011.sql
 db_host="$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${project}-postgres-1")"
 minio_host="$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${project}-minio-1")"
 database_url="postgres://clipflow:local-example-only-change-me@${db_host}:5432/clipflow"
+
+TEST_PREVIEW_FFMPEG=1 \
+  TEST_DATABASE_URL="$database_url" \
+  node --test \
+    dist/infrastructure/media/source-preview-media.integration.test.js \
+    dist/infrastructure/storage/sql-preview-cache.integration.test.js
 
 ffmpeg -hide_banner -loglevel error -y \
   -f lavfi -i testsrc2=size=640x360:rate=25:duration=5 \

@@ -60,26 +60,16 @@ class MemoryCache implements PreviewCacheRepository {
     );
   }
 
-  private removeExpired(record: PreviewCacheRecord): void {
-    if (this.active(record)) return;
-    this.byKey.delete(record.cacheKey);
-    this.byId.delete(record.id);
-  }
-
   async findByCacheKey(
     cacheKey: string,
   ): Promise<PreviewCacheRecord | undefined> {
     const record = this.byKey.get(cacheKey);
-    if (!record) return undefined;
-    this.removeExpired(record);
-    return this.active(record) ? record : undefined;
+    return record && this.active(record) ? record : undefined;
   }
 
   async findById(id: string): Promise<PreviewCacheRecord | undefined> {
     const record = this.byId.get(id);
-    if (!record) return undefined;
-    this.removeExpired(record);
-    return this.active(record) ? record : undefined;
+    return record && this.active(record) ? record : undefined;
   }
 
   async insertReady(
@@ -87,11 +77,19 @@ class MemoryCache implements PreviewCacheRepository {
   ): Promise<PreviewCacheInsertResult> {
     const existing = this.byKey.get(record.cacheKey);
     if (existing && this.active(existing))
-      return { record: existing, inserted: false };
-    if (existing) this.removeExpired(existing);
+      return {
+        record: existing,
+        inserted: false,
+        replacedStorageKey: null,
+      };
+    if (existing) this.byId.delete(existing.id);
     this.byKey.set(record.cacheKey, record);
     this.byId.set(record.id, record);
-    return { record, inserted: true };
+    return {
+      record,
+      inserted: true,
+      replacedStorageKey: existing?.storageKey ?? null,
+    };
   }
 
   get size(): number {
@@ -347,6 +345,7 @@ test('expires frame indexes and frames according to the configured TTL', async (
       Date.parse(record.expiresAt) - Date.parse(record.createdAt),
       1000,
     );
+    const expiredStorageKeys = [...state.storage.blobs.keys()];
 
     nowMs += 1000;
     await assert.rejects(
@@ -359,6 +358,9 @@ test('expires frame indexes and frames according to the configured TTL', async (
     assert.notEqual(refreshed.previewId, first.previewId);
     assert.equal(media.frameIndexRuns, 2);
     assert.equal(media.extractionRuns, 2);
+    assert.equal(state.storage.blobs.size, 2);
+    for (const storageKey of expiredStorageKeys)
+      assert.equal(state.storage.blobs.has(storageKey), false);
   } finally {
     await rm(state.root, { recursive: true, force: true });
   }

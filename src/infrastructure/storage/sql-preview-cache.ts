@@ -123,49 +123,39 @@ export class SqlPreviewCache implements PreviewCacheRepository {
   async insertReady(
     record: PreviewCacheRecord,
   ): Promise<PreviewCacheInsertResult> {
-    const rows = await this.sql<Array<PreviewRow & { inserted: boolean }>>`
-      with upserted as (
+    const rows = await this.sql<
+      Array<
+        PreviewRow & {
+          inserted: boolean;
+          replacedStorageKey: string | null;
+        }
+      >
+    >`
+      with expired as materialized (
+        delete from media_previews
+        where cache_key = ${record.cacheKey}
+          and expires_at is not null
+          and expires_at <= now()
+        returning storage_key
+      ), upserted as (
         insert into media_previews
           (id, work_id, source_artifact_id, source_sha256, kind, cache_key,
            storage_key, media_type, size_bytes, offset_ms, duration_ms, width,
            height, quality_profile, extractor_version, video_bitrate_kbps,
            audio_bitrate_kbps, has_audio, sha256, etag, state, expires_at,
            created_at)
-        values
-          (${record.id}, ${record.workId}, ${record.sourceArtifactId},
-           ${record.sourceSha256}, ${record.kind}, ${record.cacheKey},
-           ${record.storageKey}, ${record.mediaType}, ${record.sizeBytes},
-           ${record.offsetMs}, ${record.durationMs}, ${record.width},
-           ${record.height}, ${record.qualityProfile}, ${record.extractorVersion},
-           ${record.videoBitrateKbps}, ${record.audioBitrateKbps},
-           ${record.hasAudio}, ${record.sha256}, ${record.etag}, ${record.state},
-           ${record.expiresAt}, ${record.createdAt})
+        select
+          ${record.id}, ${record.workId}, ${record.sourceArtifactId},
+          ${record.sourceSha256}, ${record.kind}, ${record.cacheKey},
+          ${record.storageKey}, ${record.mediaType}, ${record.sizeBytes},
+          ${record.offsetMs}, ${record.durationMs}, ${record.width},
+          ${record.height}, ${record.qualityProfile}, ${record.extractorVersion},
+          ${record.videoBitrateKbps}, ${record.audioBitrateKbps},
+          ${record.hasAudio}, ${record.sha256}, ${record.etag}, ${record.state},
+          ${record.expiresAt}, ${record.createdAt}
+        from (select count(*) from expired) as dependency
         on conflict (cache_key) do update
-        set
-          id = excluded.id,
-          work_id = excluded.work_id,
-          source_artifact_id = excluded.source_artifact_id,
-          source_sha256 = excluded.source_sha256,
-          kind = excluded.kind,
-          storage_key = excluded.storage_key,
-          media_type = excluded.media_type,
-          size_bytes = excluded.size_bytes,
-          offset_ms = excluded.offset_ms,
-          duration_ms = excluded.duration_ms,
-          width = excluded.width,
-          height = excluded.height,
-          quality_profile = excluded.quality_profile,
-          extractor_version = excluded.extractor_version,
-          video_bitrate_kbps = excluded.video_bitrate_kbps,
-          audio_bitrate_kbps = excluded.audio_bitrate_kbps,
-          has_audio = excluded.has_audio,
-          sha256 = excluded.sha256,
-          etag = excluded.etag,
-          state = excluded.state,
-          expires_at = excluded.expires_at,
-          created_at = excluded.created_at
-        where media_previews.expires_at is not null
-          and media_previews.expires_at <= now()
+        set cache_key = excluded.cache_key
         returning id, work_id as "workId",
           source_artifact_id as "sourceArtifactId",
           source_sha256 as "sourceSha256", kind,
@@ -178,30 +168,19 @@ export class SqlPreviewCache implements PreviewCacheRepository {
           audio_bitrate_kbps as "audioBitrateKbps",
           has_audio as "hasAudio", sha256, etag, state,
           expires_at as "expiresAt", created_at as "createdAt",
-          true as inserted
+          (xmax = 0) as inserted
       )
-      select * from upserted
-      union all
-      select id, work_id as "workId", source_artifact_id as "sourceArtifactId",
-        source_sha256 as "sourceSha256", kind, cache_key as "cacheKey",
-        storage_key as "storageKey", media_type as "mediaType",
-        size_bytes as "sizeBytes", offset_ms as "offsetMs",
-        duration_ms as "durationMs", width, height,
-        quality_profile as "qualityProfile",
-        extractor_version as "extractorVersion",
-        video_bitrate_kbps as "videoBitrateKbps",
-        audio_bitrate_kbps as "audioBitrateKbps", has_audio as "hasAudio",
-        sha256, etag, state, expires_at as "expiresAt",
-        created_at as "createdAt", false as inserted
-      from media_previews
-      where cache_key = ${record.cacheKey} and state = 'ready'
-        and (expires_at is null or expires_at > now())
-        and not exists (select 1 from upserted)
-      limit 1
+      select upserted.*, expired.storage_key as "replacedStorageKey"
+      from upserted
+      left join expired on true
     `;
     const row = rows[0];
     if (!row) throw new Error('PREVIEW_CACHE_INSERT_LOST');
-    return { record: toRecord(row), inserted: row.inserted };
+    return {
+      record: toRecord(row),
+      inserted: row.inserted,
+      replacedStorageKey: row.replacedStorageKey,
+    };
   }
 }
 

@@ -192,6 +192,13 @@ export class SourceWindowService {
               .catch(() => undefined);
             return { record: saved.record, cached: true as const };
           }
+          if (
+            saved.replacedStorageKey &&
+            saved.replacedStorageKey !== storageKey
+          )
+            await this.dependencies.storage
+              .remove(saved.replacedStorageKey)
+              .catch(() => undefined);
           return { record: saved.record, cached: false as const };
         } catch (error) {
           await this.dependencies.storage

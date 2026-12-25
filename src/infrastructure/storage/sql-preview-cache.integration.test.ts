@@ -301,6 +301,13 @@ describe('SQL preview cache', { skip: !databaseUrl }, () => {
       assert.equal(restartedMedia.extractionRuns, 1);
       const refreshedRecord = await cache.findById(refreshed.previewId);
       assert.ok(refreshedRecord);
+      assert.deepEqual(
+        await restartedStorage.read(refreshedRecord.storageKey),
+        refreshed.bytes,
+      );
+      await assert.rejects(() => restartedStorage.read(record.storageKey), {
+        code: 'ENOENT',
+      });
 
       const conflict = await cache.insertReady({
         ...refreshedRecord,
@@ -325,6 +332,54 @@ describe('SQL preview cache', { skip: !databaseUrl }, () => {
       });
       assert.equal(statementCalls, 1);
       assert.equal(counted.inserted, true);
+
+      await db.unsafe(`
+        create or replace function slow_preview_insert()
+        returns trigger
+        language plpgsql
+        as $$
+        begin
+          perform pg_sleep(0.15);
+          return new;
+        end;
+        $$
+      `);
+      await db.unsafe(`
+        create trigger slow_preview_insert_trigger
+        before insert on media_previews
+        for each row execute function slow_preview_insert()
+      `);
+      const concurrentLeft = postgres(testUrl.toString(), { max: 1 });
+      const concurrentRight = postgres(testUrl.toString(), { max: 1 });
+      try {
+        const concurrentKey = 'e'.repeat(64);
+        const [left, right] = await Promise.all([
+          new SqlPreviewCache(concurrentLeft).insertReady({
+            ...refreshedRecord,
+            id: 'preview-concurrent-left',
+            cacheKey: concurrentKey,
+            storageKey: 'frame/concurrent-left.jpg',
+          }),
+          new SqlPreviewCache(concurrentRight).insertReady({
+            ...refreshedRecord,
+            id: 'preview-concurrent-right',
+            cacheKey: concurrentKey,
+            storageKey: 'frame/concurrent-right.jpg',
+          }),
+        ]);
+        assert.equal(Number(left.inserted) + Number(right.inserted), 1);
+        assert.equal(left.record.id, right.record.id);
+        assert.equal(left.record.cacheKey, concurrentKey);
+        assert.equal(left.replacedStorageKey, null);
+        assert.equal(right.replacedStorageKey, null);
+      } finally {
+        await concurrentLeft.end();
+        await concurrentRight.end();
+        await db.unsafe(
+          'drop trigger if exists slow_preview_insert_trigger on media_previews',
+        );
+        await db.unsafe('drop function if exists slow_preview_insert()');
+      }
 
       await db.unsafe(`
         create or replace function reject_preview_ready()

@@ -65,26 +65,16 @@ class MemoryCache implements PreviewCacheRepository {
     );
   }
 
-  private removeExpired(record: PreviewCacheRecord): void {
-    if (this.active(record)) return;
-    this.byKey.delete(record.cacheKey);
-    this.byId.delete(record.id);
-  }
-
   async findByCacheKey(
     cacheKey: string,
   ): Promise<PreviewCacheRecord | undefined> {
     const record = this.byKey.get(cacheKey);
-    if (!record) return undefined;
-    this.removeExpired(record);
-    return this.active(record) ? record : undefined;
+    return record && this.active(record) ? record : undefined;
   }
 
   async findById(id: string): Promise<PreviewCacheRecord | undefined> {
     const record = this.byId.get(id);
-    if (!record) return undefined;
-    this.removeExpired(record);
-    return this.active(record) ? record : undefined;
+    return record && this.active(record) ? record : undefined;
   }
 
   async insertReady(
@@ -96,11 +86,19 @@ class MemoryCache implements PreviewCacheRepository {
     }
     const existing = this.byKey.get(record.cacheKey);
     if (existing && this.active(existing))
-      return { record: existing, inserted: false };
-    if (existing) this.removeExpired(existing);
+      return {
+        record: existing,
+        inserted: false,
+        replacedStorageKey: null,
+      };
+    if (existing) this.byId.delete(existing.id);
     this.byKey.set(record.cacheKey, record);
     this.byId.set(record.id, record);
-    return { record, inserted: true };
+    return {
+      record,
+      inserted: true,
+      replacedStorageKey: existing?.storageKey ?? null,
+    };
   }
 
   get size(): number {
@@ -571,6 +569,10 @@ test('expires window cache entries according to the configured TTL', async () =>
     assert.equal(refreshed.cached, false);
     assert.notEqual(refreshed.previewId, first.previewId);
     assert.equal(media.runs, 2);
+    assert.equal(state.storage.blobs.has(record.storageKey), false);
+    const refreshedRecord = await state.cache.findById(refreshed.previewId);
+    assert.ok(refreshedRecord);
+    assert.equal(state.storage.blobs.has(refreshedRecord.storageKey), true);
 
     assert.throws(
       () =>

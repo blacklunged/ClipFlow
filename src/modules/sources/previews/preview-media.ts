@@ -80,6 +80,7 @@ export interface PreviewCacheRecord {
 export interface PreviewCacheInsertResult {
   readonly record: PreviewCacheRecord;
   readonly inserted: boolean;
+  readonly replacedStorageKey?: string | null;
 }
 
 export interface PreviewCacheRepository {
