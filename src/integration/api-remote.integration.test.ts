@@ -13,6 +13,7 @@ import {
 import { PipelineAttemptLeaseService } from '../modules/pipeline/attempt-lease.js';
 import { BackgroundRemoteImportHandler } from '../modules/pipeline/background-remote-import.js';
 import { PipelineStepStateService } from '../modules/pipeline/step-state.js';
+import { PipelineWorkerRunner } from '../modules/pipeline/worker-runner.js';
 import { LocalAcceptedObjects } from '../modules/sources/accepted-object.js';
 import { GenericHttpsDirectAdapter } from '../modules/sources/adapters/generic-https-direct.js';
 import {
@@ -463,23 +464,40 @@ describe('remote source API', () => {
         imports,
         remoteImporter,
       );
-      const lease = await new PipelineAttemptLeaseService(db).claim(
-        job.stepId,
-        {
-          workerId: 'worker-integration',
-          leaseDurationMs: 60_000,
+      const runner = new PipelineWorkerRunner(db, {
+        workerId: 'worker-integration',
+        handlers: {
+          remoteFetch: (context) => handler.execute(context),
         },
-      );
-      assert.ok(lease);
-      const context = {
-        stepId: job.stepId,
-        attemptId: lease.attemptId,
+        leaseDurationMs: 60_000,
+        heartbeatIntervalMs: 30_000,
+        pollIntervalMs: 50,
+        retryPolicy: () => ({
+          maxAttempts: 4,
+          maxDelayMs: 30_000,
+          backoff: { kind: 'fixed', delayMs: 1_000 },
+        }),
+      });
+      const executed = await runner.runOnce();
+      assert.equal(executed.processed, true);
+      if (!executed.processed) throw new Error('expected a processed step');
+      assert.equal(executed.stepId, job.stepId);
+      assert.equal(executed.outcome, 'succeeded');
+      assert.equal(networkCalls, 1);
+      const firstResult = await handler.execute({
+        stepId: executed.stepId,
+        attemptId: executed.attemptId,
+        attemptNo: 1,
         workerId: 'worker-integration',
         signal: new AbortController().signal,
-      };
-      const firstResult = await handler.execute(context);
-      assert.equal(networkCalls, 1);
-      const replay = await handler.execute(context);
+      });
+      const replay = await handler.execute({
+        stepId: executed.stepId,
+        attemptId: executed.attemptId,
+        attemptNo: 1,
+        workerId: 'worker-integration',
+        signal: new AbortController().signal,
+      });
       assert.deepEqual(replay, firstResult);
       assert.equal(networkCalls, 1);
 
@@ -502,7 +520,7 @@ describe('remote source API', () => {
           from sources s
           join remote_imports i on i.source_id = s.id
           join pipeline_steps ps on ps.id = i.step_id
-          join pipeline_attempts pa on pa.id = ${lease.attemptId}
+          join pipeline_attempts pa on pa.id = ${executed.attemptId}
           join source_url_credentials c on c.id = i.credential_id
           left join work_artifacts wa on wa.artifact_id = i.artifact_id
           where s.id = ${created.source.sourceId}`;
@@ -805,6 +823,7 @@ describe('remote source API', () => {
             remoteImporter.run(job, {
               stepId: fixture.job.stepId,
               attemptId: `attempt-${attempt}`,
+              attemptNo: attempt,
               workerId: 'worker-retry',
               maxAttempts: 4,
             }),
@@ -841,6 +860,187 @@ describe('remote source API', () => {
       assert.equal(persisted[0]?.importStatus, 'failed');
       assert.equal(persisted[0]?.stagingKey, null);
       assert.ok(persisted[0]?.revokedAt);
+      assert.equal(artifacts[0]?.count, 0);
+      assert.deepEqual(await readdir(staging), []);
+    } finally {
+      await db.end();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('uses the pipeline attempt number when terminalizing remote retry exhaustion', {
+    skip: !databaseUrl,
+  }, async () => {
+    if (!databaseUrl)
+      throw new Error('TEST_DATABASE_URL required for remote import test');
+    const db = postgres(databaseUrl);
+    const root = await mkdtemp(
+      join(tmpdir(), 'clipflow-api-remote-pipeline-attempt-'),
+    );
+    try {
+      const fixture = await createQueuedRemote(
+        db,
+        'pipeline-attempt-exhausted',
+      );
+      for (let attemptNo = 1; attemptNo <= 3; attemptNo += 1) {
+        await db`
+          insert into pipeline_attempts
+            (id, step_id, attempt_no, status, failure_code)
+          values
+            (${`attempt-${fixture.job.stepId}-${attemptNo}`},
+             ${fixture.job.stepId}, ${attemptNo}, 'failed',
+             'SOURCE_INCOMPLETE')`;
+      }
+      const before = await fixture.imports.findByStepId(fixture.job.stepId);
+      assert.equal(before?.attemptNo, 0);
+      const queued = await db<{ id: string }[]>`
+        select id from pipeline_steps
+        where stage = 'remoteFetch' and status = 'queued'
+          and id <> ${fixture.job.stepId}`;
+      const state = new PipelineStepStateService(db);
+      for (const row of queued) await state.cancel(row.id);
+
+      const staging = join(root, 'staging');
+      const mediaBytes = Buffer.from('0123456789abcdef');
+      const http = {
+        async open(): Promise<RemoteHttpResponse> {
+          return {
+            statusCode: 200,
+            contentType: 'video/mp4',
+            contentLength: mediaBytes.length,
+            contentRange: null,
+            etag: '"pipeline-attempt-v1"',
+            lastModified: null,
+            versionIdentity: encodeVersionIdentity({
+              etag: '"pipeline-attempt-v1"',
+              lastModified: null,
+            }),
+            body: {
+              async *[Symbol.asyncIterator]() {
+                yield mediaBytes.subarray(0, 6);
+                throw new RemoteSourceError('SOURCE_INCOMPLETE');
+              },
+            },
+            dispose() {},
+          };
+        },
+      };
+      const remoteImporter = new RemoteFileImporter(
+        (repositories) =>
+          new MediaIntake(
+            {
+              async validate(): Promise<MediaDescriptor> {
+                return {
+                  kind: 'video',
+                  mediaType: 'video/mp4',
+                  metadata: { probeVersion: 1, durationMs: 1000 },
+                };
+              },
+            },
+            new LocalAcceptedObjects(
+              join(root, 'objects'),
+              repositories.artifacts,
+            ),
+            repositories.links,
+          ),
+        fixture.imports,
+        fixture.sources,
+        fixture.codec,
+        http,
+        {
+          normalize(value: string) {
+            const parsed = new URL(value);
+            return {
+              url: parsed.href,
+              host: parsed.hostname,
+              port: 443,
+              fingerprint: createHash('sha256')
+                .update(parsed.href)
+                .digest('hex'),
+            };
+          },
+        },
+        new ResumableObjectStager(staging),
+        { maxBytes: 1024, timeoutMs: 60_000, idleTimeoutMs: 10_000 },
+      );
+      const handler = new BackgroundRemoteImportHandler(
+        fixture.imports,
+        remoteImporter,
+        4,
+      );
+      const runner = new PipelineWorkerRunner(db, {
+        workerId: 'worker-pipeline-attempt',
+        handlers: {
+          remoteFetch: (context) => handler.execute(context),
+        },
+        leaseDurationMs: 60_000,
+        heartbeatIntervalMs: 30_000,
+        pollIntervalMs: 50,
+        retryPolicy: () => ({
+          maxAttempts: 4,
+          maxDelayMs: 30_000,
+          backoff: { kind: 'fixed', delayMs: 1_000 },
+        }),
+      });
+
+      const executed = await runner.runOnce();
+      assert.equal(executed.processed, true);
+      if (!executed.processed) throw new Error('expected a processed step');
+      assert.equal(executed.outcome, 'failed');
+
+      const persisted = await db<
+        {
+          sourceStatus: string;
+          importStatus: string;
+          importAttemptNo: number;
+          stagingKey: string | null;
+          stepStatus: string;
+          attemptNo: number;
+          attemptStatus: string;
+          failureCode: string | null;
+          revokedAt: Date | null;
+        }[]
+      >`
+        select s.status as "sourceStatus", i.status as "importStatus",
+               i.attempt_no as "importAttemptNo",
+               i.staging_key as "stagingKey", ps.status as "stepStatus",
+               pa.attempt_no as "attemptNo", pa.status as "attemptStatus",
+               pa.failure_code as "failureCode", c.revoked_at as "revokedAt"
+        from sources s
+        join remote_imports i on i.source_id = s.id
+        join pipeline_steps ps on ps.id = i.step_id
+        join pipeline_attempts pa on pa.id = ${executed.attemptId}
+        join source_url_credentials c on c.id = i.credential_id
+        where i.id = ${fixture.job.id}`;
+      assert.equal(persisted.length, 1);
+      assert.equal(persisted[0]?.sourceStatus, 'failed');
+      assert.equal(persisted[0]?.importStatus, 'failed');
+      assert.equal(persisted[0]?.importAttemptNo, 1);
+      assert.equal(persisted[0]?.stagingKey, null);
+      assert.equal(persisted[0]?.stepStatus, 'failed');
+      assert.equal(persisted[0]?.attemptNo, 4);
+      assert.equal(persisted[0]?.attemptStatus, 'failed');
+      assert.equal(persisted[0]?.failureCode, 'SOURCE_INCOMPLETE');
+      assert.ok(persisted[0]?.revokedAt);
+
+      const attempts = await db<{ attemptNo: number; status: string }[]>`
+        select attempt_no as "attemptNo", status
+        from pipeline_attempts
+        where step_id = ${fixture.job.stepId}
+        order by attempt_no`;
+      assert.deepEqual(
+        attempts.map((attempt) => [attempt.attemptNo, attempt.status]),
+        [
+          [1, 'failed'],
+          [2, 'failed'],
+          [3, 'failed'],
+          [4, 'failed'],
+        ],
+      );
+      const artifacts = await db<{ count: number }[]>`
+        select count(*)::int as count
+        from work_artifacts
+        where work_id = ${fixture.workId}`;
       assert.equal(artifacts[0]?.count, 0);
       assert.deepEqual(await readdir(staging), []);
     } finally {

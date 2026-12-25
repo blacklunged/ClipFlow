@@ -1,5 +1,4 @@
 import type { Sql, TransactionSql } from 'postgres';
-import { PipelineStepStateService } from '../../modules/pipeline/step-state.js';
 import type {
   FinalizedRemoteImport,
   FinalizeRemoteImportInput,
@@ -304,16 +303,21 @@ export class SqlRemoteImportRepository implements RemoteImportRepository {
         update source_url_credentials
         set revoked_at = coalesce(revoked_at, clock_timestamp())
         where id = ${importRow.credentialId}`;
-      const state = new PipelineStepStateService(this.sql);
-      await state.transitionInTransaction(
-        tx,
-        input.stepId,
-        {
-          type: 'succeed',
-          resultRef: { id: media.artifact.id, revision: 1 },
-        },
-        input.acceptedAt,
-      );
+      const acceptedResult = await tx<{ id: string }[]>`
+        update pipeline_steps
+        set accepted_result_ref = ${tx.json({
+          id: media.artifact.id,
+          revision: 1,
+        })},
+            updated_at = clock_timestamp()
+        where id = ${input.stepId}
+          and status = 'running'
+          and active_attempt_id = ${input.attemptId}
+          and accepted_result_ref is null
+        returning id`;
+      if (!acceptedResult[0])
+        throw new RemoteImportAttemptInactiveError('stale');
+      if (input.signal?.aborted) throw new RemoteSourceError('SOURCE_ABORTED');
       return { media, sha256: media.artifact.sha256 };
     });
   }

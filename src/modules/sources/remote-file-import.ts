@@ -27,6 +27,7 @@ export interface RemoteFileImportOptions {
 export interface RemoteImportRunOptions {
   readonly stepId: string;
   readonly attemptId: string;
+  readonly attemptNo: number;
   readonly workerId: string;
   readonly signal?: AbortSignal;
   readonly maxAttempts?: number;
@@ -124,6 +125,8 @@ export class RemoteFileImporter {
     const maxAttempts = runOptions.maxAttempts ?? 4;
     if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1)
       throw new RangeError('maxAttempts must be a positive safe integer');
+    if (!Number.isSafeInteger(runOptions.attemptNo) || runOptions.attemptNo < 1)
+      throw new RangeError('attemptNo must be a positive safe integer');
     const signal = runOptions.signal;
     const job = await this.imports.beginAttempt(initialJob.id, this.now());
     let lastCheckpoint = credentialCheckpoint(job);
@@ -239,7 +242,7 @@ export class RemoteFileImporter {
         throw new RemoteSourceError('SOURCE_ABORTED');
       }
       const remoteError = asRemoteError(error, signal);
-      if (remoteError.retryable && job.attemptNo < maxAttempts) {
+      if (remoteError.retryable && runOptions.attemptNo < maxAttempts) {
         await this.imports
           .markRetryableFailure(job.id, remoteError.code, job.attemptNo)
           .catch(() => undefined);

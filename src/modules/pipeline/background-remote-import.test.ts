@@ -43,6 +43,7 @@ function context(): PipelineStepExecutionContext {
   return {
     stepId: 'step-1',
     attemptId: 'attempt-1',
+    attemptNo: 1,
     workerId: 'worker-1',
     signal: new AbortController().signal,
   };

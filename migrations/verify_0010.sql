@@ -20,6 +20,12 @@ INSERT INTO pipeline_steps
 VALUES
   ('step-remote-verify', 'run-remote-verify', 'remoteFetch', 'automatic', 'queued');
 
+INSERT INTO pipeline_attempts
+  (id, step_id, attempt_no, status, worker_id, lease_until)
+VALUES
+  ('attempt-remote-verify', 'step-remote-verify', 1, 'running', 'operator-1',
+   now() + interval '1 hour');
+
 INSERT INTO sources
   (id, work_id, actor_id, input_kind, provider, adapter_version, status, role,
    url_fingerprint, host, request_fingerprint)
@@ -83,6 +89,46 @@ BEGIN
       ('link-invalid-origin', 'work-remote-verify', 'artifact-remote-verify',
        'video', 'remoteFile-invalid', 'invalid.mp4', 'operator-1');
     RAISE EXCEPTION 'Unknown artifact origin was accepted';
+  EXCEPTION WHEN check_violation THEN
+    NULL;
+  END;
+
+  UPDATE pipeline_steps
+  SET status = 'running', active_attempt_id = 'attempt-remote-verify'
+  WHERE id = 'step-remote-verify';
+
+  UPDATE pipeline_steps
+  SET accepted_result_ref = '{"id":"artifact-remote-verify","revision":1}'::jsonb
+  WHERE id = 'step-remote-verify';
+
+  UPDATE pipeline_steps
+  SET status = 'queued', active_attempt_id = NULL
+  WHERE id = 'step-remote-verify';
+
+  UPDATE pipeline_steps
+  SET status = 'succeeded'
+  WHERE id = 'step-remote-verify';
+
+  BEGIN
+    UPDATE pipeline_steps
+    SET status = 'failed', active_attempt_id = NULL
+    WHERE id = 'step-remote-verify';
+    RAISE EXCEPTION 'Failed step with an accepted result was accepted';
+  EXCEPTION WHEN check_violation THEN
+    NULL;
+  END;
+
+  INSERT INTO pipeline_steps
+    (id, run_id, stage, mode, status)
+  VALUES
+    ('step-remote-no-result', 'run-remote-verify', 'remoteFetch', 'automatic',
+     'queued');
+
+  BEGIN
+    UPDATE pipeline_steps
+    SET status = 'succeeded'
+    WHERE id = 'step-remote-no-result';
+    RAISE EXCEPTION 'Succeeded step without an accepted result was accepted';
   EXCEPTION WHEN check_violation THEN
     NULL;
   END;

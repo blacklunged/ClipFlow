@@ -404,10 +404,11 @@ function importer(
   );
 }
 
-function runOptions(maxAttempts = 4) {
+function runOptions(maxAttempts = 4, attemptNo = 1) {
   return {
     stepId: 'step-test',
     attemptId: 'attempt-test',
+    attemptNo,
     workerId: 'worker-test',
     maxAttempts,
   };
@@ -658,6 +659,54 @@ describe('remote file import through shared MediaIntake', () => {
       );
       assert.equal(harness.registry.values.size, 0);
       assert.equal(harness.links.values.size, 0);
+      assert.deepEqual(await readdir(harness.staging), []);
+    });
+  });
+
+  it('uses the pipeline attempt number when terminalizing exhausted retries', async () => {
+    await withHarness(async (harness) => {
+      const bytes = Buffer.from('0123456789abcdef');
+      const job = makeJob(
+        'import-pipeline-attempt',
+        'credential-pipeline-attempt',
+        'pipeline-attempt.mp4',
+      );
+      harness.imports.add(job);
+      harness.credentials.add(
+        job.credentialId,
+        job.sourceId,
+        'https://fixture.example/pipeline-attempt.mp4?token=secret',
+      );
+      const remote = importer(
+        harness.intake,
+        harness.imports,
+        harness.credentials,
+        {
+          async open() {
+            return response({
+              statusCode: 200,
+              chunks: [bytes.subarray(0, 6)],
+              contentLength: bytes.length,
+              etag: '"v1"',
+              failAfterChunks: true,
+            });
+          },
+        },
+        harness.staging,
+      );
+
+      await assert.rejects(() => remote.run(job, runOptions(4, 4)), {
+        message: 'SOURCE_INCOMPLETE',
+      });
+      const failed = harness.imports.get(job.id);
+      assert.equal(failed.attemptNo, 1);
+      assert.equal(failed.status, 'failed');
+      assert.equal(failed.failureCode, 'SOURCE_INCOMPLETE');
+      assert.equal(failed.stagingKey, null);
+      assert.notEqual(
+        harness.credentials.records.get(job.credentialId)?.revokedAt,
+        null,
+      );
       assert.deepEqual(await readdir(harness.staging), []);
     });
   });

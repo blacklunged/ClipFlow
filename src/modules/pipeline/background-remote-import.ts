@@ -91,6 +91,7 @@ export class BackgroundRemoteImportHandler {
       const result = await this.importer.run(job, {
         stepId: context.stepId,
         attemptId: context.attemptId,
+        attemptNo: context.attemptNo,
         workerId: context.workerId,
         signal: context.signal,
         maxAttempts: this.maxAttempts,

@@ -42,3 +42,12 @@ ALTER TABLE work_artifacts
   DROP CONSTRAINT work_artifacts_origin_valid,
   ADD CONSTRAINT work_artifacts_origin_valid
     CHECK (origin IN ('upload', 's3', 'clipyyy', 'render', 'remoteFile'));
+
+ALTER TABLE pipeline_steps
+  DROP CONSTRAINT pipeline_steps_check,
+  ADD CONSTRAINT pipeline_steps_result_consistency
+    CHECK (
+      (status = 'succeeded' AND accepted_result_ref IS NOT NULL)
+      OR status IN ('queued', 'running')
+      OR (status <> 'succeeded' AND accepted_result_ref IS NULL)
+    );
