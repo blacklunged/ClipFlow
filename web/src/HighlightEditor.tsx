@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   ClipFlowApi,
-  type HighlightCreateInput,
+  formatBytes,
   HighlightConflictError,
+  type HighlightCreateInput,
   type HighlightFrameDirection,
   type HighlightSceneView,
+  type SourceWindowPreviewView,
   type WorkArtifactView,
 } from './api.js';
 import {
@@ -19,6 +21,15 @@ import {
   sceneCoordinates,
   sceneWindow,
 } from './highlights.js';
+import {
+  absoluteSourceMs,
+  localWindowMs,
+  previewErrorMessage,
+  SOURCE_WINDOW_PROFILE,
+  SourceWindowController,
+  sourceWindowHasAudio,
+  sourceWindowQualityText,
+} from './source-preview.js';
 
 const client = new ClipFlowApi();
 const CONTEXT_MS = 5_000;
@@ -33,6 +44,16 @@ type DisplayedFrame = {
   timestampMs: number;
   frameIndex: number;
   totalFrames: number;
+  cached: boolean;
+};
+
+type DisplayedThumbnail = {
+  url: string;
+  positionMs: number;
+  actualTimestampMs: number;
+  sizeBytes: number;
+  width: number;
+  height: number;
   cached: boolean;
 };
 
@@ -81,6 +102,20 @@ function emptyDraft(videos: WorkArtifactView[]): HighlightDraft {
 
 function storageKey(workId: string): string {
   return `clipflow:highlight-draft:${workId}`;
+}
+
+function createWindowController(
+  workId: string,
+  csrfToken: string,
+): SourceWindowController {
+  return new SourceWindowController({
+    create: (input, signal) =>
+      client.createSourceWindow(workId, input, csrfToken, signal),
+    loadContent: (preview, signal) =>
+      preview.contentUrl
+        ? client.getPreviewContent(workId, preview.contentUrl, signal)
+        : client.getSourceWindowContent(workId, preview.previewId, signal),
+  });
 }
 
 function readStoredDraft(workId: string): StoredHighlightDraft | null {
@@ -193,13 +228,32 @@ export function HighlightEditor({
   const [lostPunchlineMs, setLostPunchlineMs] = useState<number | null>(null);
   const [windowKind, setWindowKind] = useState<SceneWindowKind>('scene');
   const [cursorMs, setCursorMs] = useState(0);
+  const [sourceWindow, setSourceWindow] =
+    useState<SourceWindowPreviewView | null>(null);
+  const [sourceWindowKey, setSourceWindowKey] = useState('');
+  const [sourceWindowBusy, setSourceWindowBusy] = useState(false);
+  const [sourceWindowContentBusy, setSourceWindowContentBusy] = useState(false);
+  const [sourceWindowContentUrl, setSourceWindowContentUrl] = useState<
+    string | null
+  >(null);
+  const [sourceWindowError, setSourceWindowError] = useState('');
+  const [sourceWindowNotice, setSourceWindowNotice] = useState('');
   const [frame, setFrame] = useState<DisplayedFrame | null>(null);
   const [frameBusy, setFrameBusy] = useState(false);
+  const [thumbnail, setThumbnail] = useState<DisplayedThumbnail | null>(null);
+  const [thumbnailBusy, setThumbnailBusy] = useState(false);
+  const [thumbnailError, setThumbnailError] = useState('');
   const [jsonText, setJsonText] = useState('');
   const [jsonBusy, setJsonBusy] = useState(false);
   const playerRef = useRef<HTMLVideoElement | null>(null);
   const frameRequestRef = useRef<AbortController | null>(null);
   const frameUrlRef = useRef<string | null>(null);
+  const frameGenerationRef = useRef(0);
+  const thumbnailRequestRef = useRef<AbortController | null>(null);
+  const thumbnailUrlRef = useRef<string | null>(null);
+  const thumbnailGenerationRef = useRef(0);
+  const previewControllerRef = useRef<SourceWindowController | null>(null);
+  const previewOperationRef = useRef(0);
   const programmaticSeekRef = useRef(false);
 
   const selectedScene = scenes.find((scene) => scene.id === selectedId);
@@ -320,8 +374,13 @@ export function HighlightEditor({
 
   useEffect(
     () => () => {
+      frameGenerationRef.current += 1;
       frameRequestRef.current?.abort();
       if (frameUrlRef.current) URL.revokeObjectURL(frameUrlRef.current);
+      thumbnailGenerationRef.current += 1;
+      thumbnailRequestRef.current?.abort();
+      if (thumbnailUrlRef.current) URL.revokeObjectURL(thumbnailUrlRef.current);
+      previewControllerRef.current?.dispose();
     },
     [],
   );
@@ -333,9 +392,11 @@ export function HighlightEditor({
       const action = markerKeyAction(event.key);
       if (!action) return;
       const player = playerRef.current;
-      if (!player) return;
+      if (!player || !sourceWindow) return;
       event.preventDefault();
-      const positionMs = Math.round(player.currentTime * 1000);
+      const positionMs = Math.round(
+        absoluteSourceMs(sourceWindow.offsetMs, player.currentTime * 1000),
+      );
       const field =
         action === 'start'
           ? 'startMs'
@@ -354,7 +415,7 @@ export function HighlightEditor({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [draft]);
+  }, [draft, sourceWindow]);
 
   function applyBoundary(field: 'startMs' | 'endMs', value: string): void {
     const next = { ...draft, [field]: value };
@@ -378,9 +439,47 @@ export function HighlightEditor({
     setMessage('');
   }
 
-  function selectScene(scene: HighlightSceneView | null): void {
+  function cancelWindowPreview(disposeController = false): void {
+    previewOperationRef.current += 1;
+    if (disposeController) {
+      previewControllerRef.current?.dispose();
+      previewControllerRef.current = null;
+    } else {
+      previewControllerRef.current?.cancel();
+    }
+    setSourceWindow(null);
+    setSourceWindowKey('');
+    setSourceWindowBusy(false);
+    setSourceWindowContentBusy(false);
+    setSourceWindowContentUrl(null);
+    setSourceWindowError('');
+    setSourceWindowNotice('');
+  }
+
+  function clearFrames(): void {
+    frameGenerationRef.current += 1;
     frameRequestRef.current?.abort();
+    frameRequestRef.current = null;
+    if (frameUrlRef.current) URL.revokeObjectURL(frameUrlRef.current);
+    frameUrlRef.current = null;
     setFrame(null);
+    setFrameBusy(false);
+  }
+
+  function clearThumbnails(): void {
+    thumbnailGenerationRef.current += 1;
+    thumbnailRequestRef.current?.abort();
+    thumbnailRequestRef.current = null;
+    if (thumbnailUrlRef.current) URL.revokeObjectURL(thumbnailUrlRef.current);
+    thumbnailUrlRef.current = null;
+    setThumbnail(null);
+    setThumbnailBusy(false);
+    setThumbnailError('');
+  }
+
+  function selectScene(scene: HighlightSceneView | null): void {
+    clearFrames();
+    cancelWindowPreview();
     setLostPunchlineMs(null);
     setError('');
     setMessage('');
@@ -471,40 +570,124 @@ export function HighlightEditor({
   function seekTo(sourceMs: number): void {
     const player = playerRef.current;
     setCursorMs(sourceMs);
-    if (!player) return;
-    const maximum = Number.isFinite(player.duration)
-      ? Math.max(0, player.duration * 1000)
-      : sourceMs;
-    const target = Math.min(maximum, Math.max(0, sourceMs));
+    if (!player || !sourceWindow) return;
+    if (
+      sourceMs < sourceWindow.actual.startMs ||
+      sourceMs > sourceWindow.actual.endMs
+    )
+      return;
+    const target = localWindowMs(
+      sourceMs,
+      sourceWindow.offsetMs,
+      sourceWindow.durationMs,
+    );
     programmaticSeekRef.current = true;
     player.currentTime = target / 1000;
   }
 
-  function openWindow(kind: SceneWindowKind): void {
-    if (!effectiveScene) return;
-    frameRequestRef.current?.abort();
-    setFrame(null);
+  async function prepareSourceWindow(kind: SceneWindowKind): Promise<void> {
+    if (!effectiveScene || !sourceVideo) return;
+    const range = sceneWindow(effectiveScene, kind, CONTEXT_MS);
     setWindowKind(kind);
-    seekTo(sceneWindow(effectiveScene, kind, CONTEXT_MS).startMs);
+    clearFrames();
+    clearThumbnails();
+    cancelWindowPreview();
+    if (range.endMs <= range.startMs) {
+      setSourceWindowError(
+        'Для этого контекста нет допустимого диапазона внутри источника.',
+      );
+      return;
+    }
+    const operation = previewOperationRef.current;
+    setSourceWindowBusy(true);
+    try {
+      let controller = previewControllerRef.current;
+      if (!controller) {
+        controller = createWindowController(workId, csrfToken);
+        previewControllerRef.current = controller;
+      }
+      const result = await controller.prepare({
+        sourceArtifactId: sourceVideo.artifact.id,
+        startMs: range.startMs,
+        endMs: range.endMs,
+        profile: SOURCE_WINDOW_PROFILE,
+      });
+      if (operation !== previewOperationRef.current || !result.applied) return;
+      setSourceWindowKey(result.key);
+      setSourceWindow(result.preview);
+      setCursorMs(result.preview.actual.startMs);
+      setSourceWindowNotice(
+        result.reused
+          ? 'Метаданные окна взяты из кеша. Байты ещё не запрашивались.'
+          : 'Окно подготовлено сервером. Байты ещё не передавались в браузер.',
+      );
+    } catch (windowError) {
+      if (operation !== previewOperationRef.current) return;
+      setSourceWindowError(previewErrorMessage(windowError));
+    } finally {
+      if (operation === previewOperationRef.current) setSourceWindowBusy(false);
+    }
+  }
+
+  async function loadSourceWindowContent(): Promise<void> {
+    if (
+      !sourceWindow ||
+      !sourceWindowKey ||
+      sourceWindowContentBusy ||
+      sourceWindowContentUrl
+    )
+      return;
+    const controller = previewControllerRef.current;
+    if (!controller) {
+      setSourceWindowError('Сначала подготовьте окно просмотра.');
+      return;
+    }
+    const operation = previewOperationRef.current;
+    setSourceWindowContentBusy(true);
+    setSourceWindowError('');
+    setSourceWindowNotice('');
+    try {
+      const result = await controller.loadContent(
+        sourceWindowKey,
+        sourceWindow,
+      );
+      if (operation !== previewOperationRef.current || !result.applied) return;
+      setSourceWindowContentUrl(result.url);
+      setSourceWindowNotice(
+        result.reused
+          ? `Окно взято из локального кеша: ${formatBytes(sourceWindow.sizeBytes)}.`
+          : `Ограниченное окно загружено: ${formatBytes(sourceWindow.sizeBytes)}.`,
+      );
+    } catch (contentError) {
+      if (operation !== previewOperationRef.current) return;
+      setSourceWindowContentUrl(null);
+      setSourceWindowError(previewErrorMessage(contentError));
+    } finally {
+      if (operation === previewOperationRef.current)
+        setSourceWindowContentBusy(false);
+    }
   }
 
   async function stepFrame(direction: HighlightFrameDirection): Promise<void> {
     if (!sourceVideo || frameBusy) return;
     const baseMs = frame?.timestampMs ?? cursorMs;
+    frameGenerationRef.current += 1;
+    const generation = frameGenerationRef.current;
     frameRequestRef.current?.abort();
     const abort = new AbortController();
     frameRequestRef.current = abort;
     setFrameBusy(true);
     setError('');
     try {
-      const result = await client.getHighlightFrame(
+      const result = await client.getPreviewFrame(
         workId,
         sourceVideo.artifact.id,
         baseMs,
         direction,
         abort.signal,
       );
-      if (abort.signal.aborted) return;
+      if (abort.signal.aborted || generation !== frameGenerationRef.current)
+        return;
       if (frameUrlRef.current) URL.revokeObjectURL(frameUrlRef.current);
       const url = URL.createObjectURL(result.blob);
       frameUrlRef.current = url;
@@ -517,10 +700,69 @@ export function HighlightEditor({
       });
       seekTo(result.timestampMs);
     } catch (frameError) {
-      if (abort.signal.aborted) return;
-      setError(errorText(frameError));
+      if (abort.signal.aborted || generation !== frameGenerationRef.current)
+        return;
+      setError(previewErrorMessage(frameError, errorText(frameError)));
     } finally {
-      if (!abort.signal.aborted) setFrameBusy(false);
+      if (!abort.signal.aborted && generation === frameGenerationRef.current)
+        setFrameBusy(false);
+    }
+  }
+
+  async function loadThumbnail(): Promise<void> {
+    if (!sourceVideo || thumbnailBusy) return;
+    const positionMs =
+      frame?.timestampMs ?? parsedPunchline ?? parsedStart ?? cursorMs;
+    if (!Number.isSafeInteger(positionMs) || positionMs < 0) {
+      setThumbnailError('Для миниатюры нужна допустимая позиция источника.');
+      return;
+    }
+    thumbnailGenerationRef.current += 1;
+    const generation = thumbnailGenerationRef.current;
+    thumbnailRequestRef.current?.abort();
+    const abort = new AbortController();
+    thumbnailRequestRef.current = abort;
+    setThumbnailBusy(true);
+    setThumbnailError('');
+    try {
+      const thumbnails = await client.createPreviewThumbnails(
+        workId,
+        {
+          sourceArtifactId: sourceVideo.artifact.id,
+          positionsMs: [positionMs],
+          profile: 'source-thumbnail-320',
+        },
+        csrfToken,
+        abort.signal,
+      );
+      const item = thumbnails[0];
+      if (!item) throw new Error('Сервер не вернул миниатюру.');
+      const blob = await client.getPreviewContent(
+        workId,
+        item.contentUrl,
+        abort.signal,
+      );
+      if (abort.signal.aborted || generation !== thumbnailGenerationRef.current)
+        return;
+      if (thumbnailUrlRef.current) URL.revokeObjectURL(thumbnailUrlRef.current);
+      const url = URL.createObjectURL(blob);
+      thumbnailUrlRef.current = url;
+      setThumbnail({
+        url,
+        positionMs: item.positionMs,
+        actualTimestampMs: item.actualTimestampMs,
+        sizeBytes: item.sizeBytes,
+        width: item.width,
+        height: item.height,
+        cached: item.cached,
+      });
+    } catch (thumbnailFailure) {
+      if (abort.signal.aborted || generation !== thumbnailGenerationRef.current)
+        return;
+      setThumbnailError(previewErrorMessage(thumbnailFailure));
+    } finally {
+      if (generation === thumbnailGenerationRef.current)
+        setThumbnailBusy(false);
     }
   }
 
@@ -597,7 +839,10 @@ export function HighlightEditor({
       sourceArtifactId,
       ...(durationMs === null ? {} : { sourceDurationMs: String(durationMs) }),
     }));
-    setFrame(null);
+    clearFrames();
+    clearThumbnails();
+    cancelWindowPreview(true);
+    setWindowKind('scene');
     setCursorMs(0);
     setMessage('');
   }
@@ -783,26 +1028,154 @@ export function HighlightEditor({
         <div>
           <h3>Плеер и контекст</h3>
           {sourceVideo ? (
-            <video
-              key={sourceVideo.artifact.id}
-              ref={playerRef}
-              className="highlight-player"
-              controls
-              preload="metadata"
-              src={client.artifactContentUrl(sourceVideo.artifact.id)}
-              onTimeUpdate={(event) => {
-                setCursorMs(Math.round(event.currentTarget.currentTime * 1000));
-                if (!programmaticSeekRef.current) setFrame(null);
-              }}
-              onSeeking={() => {
-                if (!programmaticSeekRef.current) setFrame(null);
-              }}
-              onSeeked={() => {
-                programmaticSeekRef.current = false;
-              }}
-            >
-              <track kind="captions" label="Субтитры исходника" />
-            </video>
+            <>
+              <dl className="source-record-meta">
+                <dt>Запись</dt>
+                <dd>
+                  {sourceVideo.link.filename} · {sourceVideo.link.role}
+                </dd>
+                <dt>Размер записи</dt>
+                <dd>{formatBytes(sourceVideo.artifact.sizeBytes)}</dd>
+                <dt>Длительность</dt>
+                <dd>
+                  {previewDuration === null
+                    ? '—'
+                    : `${formatTimecodeMs(previewDuration)} · ${previewDuration} мс`}
+                </dd>
+              </dl>
+              <p className="meta">
+                Оригинал не передаётся в браузер и не запрашивается при
+                открытии. Сначала сервер готовит короткое окно и возвращает его
+                фактические метаданные; байты загружаются только отдельным явным
+                действием.
+              </p>
+              <div className="actions">
+                <button
+                  type="button"
+                  disabled={!effectiveScene || sourceWindowBusy}
+                  onClick={() => void prepareSourceWindow('before')}
+                >
+                  Подготовить контекст до −5 с
+                </button>
+                <button
+                  type="button"
+                  disabled={!effectiveScene || sourceWindowBusy}
+                  onClick={() => void prepareSourceWindow('scene')}
+                >
+                  Подготовить сцену S–E
+                </button>
+                <button
+                  type="button"
+                  disabled={!effectiveScene || sourceWindowBusy}
+                  onClick={() => void prepareSourceWindow('punchline')}
+                >
+                  Подготовить окно M
+                </button>
+                <button
+                  type="button"
+                  disabled={!effectiveScene || sourceWindowBusy}
+                  onClick={() => void prepareSourceWindow('after')}
+                >
+                  Подготовить контекст после +5 с
+                </button>
+              </div>
+              {sourceWindowBusy && (
+                <p className="status">Сервер готовит ограниченное окно…</p>
+              )}
+              {sourceWindowError && (
+                <p role="alert" className="error">
+                  {sourceWindowError}
+                </p>
+              )}
+              {sourceWindowNotice && (
+                <p className="status">{sourceWindowNotice}</p>
+              )}
+              {sourceWindow && (
+                <div className="preview-metadata">
+                  <p>
+                    <strong>Фактический диапазон:</strong>{' '}
+                    {formatTimecodeMs(sourceWindow.actual.startMs)}–
+                    {formatTimecodeMs(sourceWindow.actual.endMs)} ·{' '}
+                    {sourceWindow.durationMs} мс
+                  </p>
+                  <p>
+                    <strong>offsetMs:</strong> {sourceWindow.offsetMs} мс ·
+                    preview {sourceWindow.previewId}
+                  </p>
+                  <p>
+                    <strong>Размер окна:</strong>{' '}
+                    {formatBytes(sourceWindow.sizeBytes)} (
+                    {sourceWindow.sizeBytes} Б)
+                  </p>
+                  <p>
+                    <strong>Качество:</strong>{' '}
+                    {sourceWindowQualityText(sourceWindow)}
+                  </p>
+                  <p>
+                    <strong>Звук:</strong>{' '}
+                    {sourceWindowHasAudio(sourceWindow)
+                      ? 'есть'
+                      : 'отсутствует'}{' '}
+                    · {sourceWindow.cached ? 'серверный кэш' : 'новое окно'}
+                  </p>
+                </div>
+              )}
+              {sourceWindow && !sourceWindowContentUrl && (
+                <div className="actions">
+                  <button
+                    type="button"
+                    disabled={sourceWindowContentBusy}
+                    onClick={() => void loadSourceWindowContent()}
+                  >
+                    {sourceWindowContentBusy
+                      ? `Загружаем ${formatBytes(sourceWindow.sizeBytes)}…`
+                      : `Загрузить окно (${formatBytes(sourceWindow.sizeBytes)})`}
+                  </button>
+                </div>
+              )}
+              {sourceWindow && sourceWindowContentUrl && (
+                <video
+                  key={`${sourceWindow.previewId}:${sourceWindowContentUrl}`}
+                  ref={playerRef}
+                  className="highlight-player"
+                  controls
+                  src={sourceWindowContentUrl}
+                  onLoadedMetadata={(event) => {
+                    const target = Math.min(
+                      sourceWindow.actual.endMs,
+                      Math.max(sourceWindow.actual.startMs, cursorMs),
+                    );
+                    programmaticSeekRef.current = true;
+                    event.currentTarget.currentTime =
+                      localWindowMs(
+                        target,
+                        sourceWindow.offsetMs,
+                        sourceWindow.durationMs,
+                      ) / 1000;
+                    setCursorMs(target);
+                  }}
+                  onTimeUpdate={(event) => {
+                    setCursorMs(
+                      Math.round(
+                        absoluteSourceMs(
+                          sourceWindow.offsetMs,
+                          event.currentTarget.currentTime * 1000,
+                        ),
+                      ),
+                    );
+                    if (!programmaticSeekRef.current) setFrame(null);
+                  }}
+                  onSeeking={() => {
+                    if (!programmaticSeekRef.current) setFrame(null);
+                  }}
+                  onSeeked={() => {
+                    programmaticSeekRef.current = false;
+                  }}
+                >
+                  <track kind="captions" label="Субтитры окна" />
+                </video>
+              )}
+            </>
           ) : (
             <p className="meta">
               Выберите локальную запись или работайте с черновиком только по
@@ -835,21 +1208,6 @@ export function HighlightEditor({
               Конец E
             </button>
           </div>
-          <div className="actions">
-            <button type="button" onClick={() => openWindow('before')}>
-              Контекст до −5 с
-            </button>
-            <button type="button" onClick={() => openWindow('scene')}>
-              Сцена S–E
-            </button>
-            <button type="button" onClick={() => openWindow('punchline')}>
-              Окно M
-            </button>
-            <button type="button" onClick={() => openWindow('after')}>
-              Контекст после +5 с
-            </button>
-          </div>
-
           {currentWindow && coordinates && (
             <div className="coordinate-box">
               <p>
@@ -875,6 +1233,31 @@ export function HighlightEditor({
                 effectiveScene?.punchlineMs === undefined
                   ? 'не задана'
                   : formatTimecodeMs(effectiveScene.punchlineMs)}
+              </p>
+            </div>
+          )}
+
+          <div className="actions">
+            <button
+              type="button"
+              disabled={!sourceVideo || thumbnailBusy}
+              onClick={() => void loadThumbnail()}
+            >
+              {thumbnailBusy ? 'Получаем миниатюру…' : 'Показать миниатюру'}
+            </button>
+          </div>
+          {thumbnailError && <p className="error">{thumbnailError}</p>}
+          {thumbnail && (
+            <div className="exact-frame">
+              <img
+                src={thumbnail.url}
+                alt={`Миниатюра исходника ${thumbnail.positionMs} мс`}
+              />
+              <p className="meta">
+                Миниатюра по запросу: {formatTimecodeMs(thumbnail.positionMs)} ·
+                факт {thumbnail.actualTimestampMs} мс · {thumbnail.width}×
+                {thumbnail.height} · {formatBytes(thumbnail.sizeBytes)}
+                {thumbnail.cached ? ' · из кэша' : ''}
               </p>
             </div>
           )}
