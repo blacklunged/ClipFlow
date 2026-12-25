@@ -135,6 +135,38 @@ describe('replace remote source request', () => {
       },
     );
   });
+
+  it('accepts If-Match as the sole revision source and rejects requests without either', () => {
+    assert.deepEqual(
+      parseReplaceRemoteSourceRequest({
+        url: 'https://fixture.example/new.mp4',
+        expectedRevision: 2,
+      }),
+      {
+        url: 'https://fixture.example/new.mp4',
+        expectedRevision: 2,
+      },
+    );
+    assert.deepEqual(
+      parseReplaceRemoteSourceRequest(
+        { url: 'https://fixture.example/new.mp4' },
+        undefined,
+        '"2"',
+      ),
+      {
+        url: 'https://fixture.example/new.mp4',
+        expectedRevision: 2,
+        ifMatchRevision: 2,
+      },
+    );
+    assert.throws(
+      () =>
+        parseReplaceRemoteSourceRequest({
+          url: 'https://fixture.example/new.mp4',
+        }),
+      SourceRequestError,
+    );
+  });
 });
 
 describe('RemoteSourceService replacement', () => {

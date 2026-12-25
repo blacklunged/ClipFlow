@@ -265,6 +265,19 @@ describe('remote source replacement database integration', () => {
       assert.equal(acceptedReplacement.statusCode, 202);
       assert.equal(acceptedReplacement.source.sourceId, sourceId);
       assert.equal(acceptedReplacement.source.revision, 3);
+      const replayAfterSecondReplacement = await service.replace(
+        workId,
+        sourceId,
+        actorId,
+        {
+          url: replacementUrl,
+          expectedRevision: 1,
+          ifMatchRevision: 1,
+          idempotencyKey: replaceKey,
+        },
+      );
+      assert.deepEqual(replayAfterSecondReplacement, replaced);
+      assert.deepEqual(await counts(), { runs: 3, imports: 3, credentials: 3 });
 
       const persistedArtifacts = await db<
         { artifacts: number; links: number }[]
@@ -352,6 +365,7 @@ describe('remote source replacement API integration', () => {
         ifMatch?: string;
         omitCsrf?: boolean;
         includeSession?: boolean;
+        includeExpectedRevision?: boolean;
       }) =>
         fetch(
           `${apiUrl}/api/v1/works/${work.id}/sources/${created.sourceId}/url`,
@@ -372,7 +386,9 @@ describe('remote source replacement API integration', () => {
             },
             body: JSON.stringify({
               url: input.url ?? replacementUrl,
-              expectedRevision: input.expectedRevision ?? 1,
+              ...(input.includeExpectedRevision === false
+                ? {}
+                : { expectedRevision: input.expectedRevision ?? 1 }),
               ...(input.idempotencyKey
                 ? { idempotencyKey: input.idempotencyKey }
                 : {}),
@@ -533,6 +549,45 @@ describe('remote source replacement API integration', () => {
         false,
       );
       assert.equal(await runCount(), 2);
+
+      const replacementBUrl =
+        'https://fixture.example/second.mp4?token=second-secret';
+      const replaceBKey = `replace-b-${randomUUID()}`;
+      const replacementB = await replace({
+        url: replacementBUrl,
+        idempotencyKey: replaceBKey,
+        ifMatch: '"2"',
+        includeExpectedRevision: false,
+      });
+      assert.equal(replacementB.status, 202);
+      const replacementBView = (await replacementB.json()) as SourceResponse;
+      assert.equal(replacementBView.revision, 3);
+      assert.notEqual(replacementBView.runId, replaced.runId);
+      assert.equal(await runCount(), 3);
+
+      const replayAAfterB = await replace({
+        url: replacementUrl,
+        expectedRevision: 1,
+        idempotencyKey: replaceKey,
+      });
+      assert.equal(replayAAfterB.status, 202);
+      const replayAAfterBView = (await replayAAfterB.json()) as SourceResponse;
+      assert.equal(replayAAfterBView.sourceId, created.sourceId);
+      assert.equal(replayAAfterBView.revision, 2);
+      assert.equal(replayAAfterBView.runId, replaced.runId);
+      assert.equal(replayAAfterBView.statusUrl, replaced.statusUrl);
+      assert.equal(await runCount(), 3);
+      const currentSource = await db<{ revision: number }[]>`
+        select revision from sources where id = ${created.sourceId}`;
+      assert.equal(currentSource[0]?.revision, 3);
+
+      const missingRevision = await replace({
+        url: replacementUrl,
+        idempotencyKey: `missing-revision-${randomUUID()}`,
+        includeExpectedRevision: false,
+      });
+      assert.equal(missingRevision.status, 400);
+      assert.equal((await missingRevision.text()).includes('secret'), false);
     } finally {
       await db.end();
     }

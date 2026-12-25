@@ -256,6 +256,29 @@ function pipelinePayloadSourceId(value: unknown): string | null {
   return typeof sourceId === 'string' && sourceId.length > 0 ? sourceId : null;
 }
 
+function pipelinePayloadResponseView(value: unknown): SourceView | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const responseView = (value as Record<string, unknown>).responseView;
+  if (
+    !responseView ||
+    typeof responseView !== 'object' ||
+    Array.isArray(responseView)
+  )
+    return null;
+  const view = responseView as Record<string, unknown>;
+  if (
+    typeof view.sourceId !== 'string' ||
+    typeof view.workId !== 'string' ||
+    typeof view.revision !== 'number' ||
+    !Number.isSafeInteger(view.revision) ||
+    view.revision < 1 ||
+    typeof view.status !== 'string' ||
+    !Array.isArray(view.allowedActions)
+  )
+    return null;
+  return responseView as SourceView;
+}
+
 export class SqlSourceRepository
   implements SourceRepository, RemoteImportEnqueuer
 {
@@ -488,6 +511,15 @@ export class SqlSourceRepository
         const current = sources[0];
         if (!current) throw new RemoteSourceError('SOURCE_NOT_FOUND');
 
+        if (
+          input.ifMatchRevision !== null &&
+          input.expectedRevision !== input.ifMatchRevision
+        )
+          throw new SourceRevisionConflict(
+            current.revision,
+            await this.toSourceView(tx, current),
+          );
+
         if (input.requestKey) {
           const existing = await this.findPipelineRequest(tx, input);
           if (existing) {
@@ -496,6 +528,14 @@ export class SqlSourceRepository
               existing.sourceId !== input.sourceId
             )
               throw new RemoteSourceError('SOURCE_IDEMPOTENCY_CONFLICT');
+            if (existing.responseView) {
+              if (
+                existing.responseView.sourceId !== input.sourceId ||
+                existing.responseView.workId !== input.workId
+              )
+                throw new RemoteSourceError('SOURCE_IDEMPOTENCY_CONFLICT');
+              return existing.responseView;
+            }
             return this.toSourceView(tx, current);
           }
         }
@@ -580,7 +620,15 @@ export class SqlSourceRepository
 
         const row = await this.findSource(tx, input.workId, input.sourceId);
         if (!row) throw new Error('SOURCE_NOT_FOUND');
-        return this.toSourceView(tx, row);
+        const view = await this.toSourceView(tx, row);
+        await tx`
+          update pipeline_runs
+          set request_payload = ${tx.json({
+            ...requestPayload,
+            responseView: view,
+          })}
+          where id = ${runId}`;
+        return view;
       });
     } catch (error) {
       if (
@@ -599,6 +647,14 @@ export class SqlSourceRepository
           where s.work_id = ${input.workId} and s.id = ${input.sourceId}
             and w.owner_id = ${input.actorId}`;
         if (!sources[0]) throw new RemoteSourceError('SOURCE_NOT_FOUND');
+        if (existing.responseView) {
+          if (
+            existing.responseView.sourceId !== input.sourceId ||
+            existing.responseView.workId !== input.workId
+          )
+            throw new RemoteSourceError('SOURCE_IDEMPOTENCY_CONFLICT');
+          return existing.responseView;
+        }
         return this.toSourceView(this.sql, sources[0]);
       }
       throw error;
@@ -671,7 +727,12 @@ export class SqlSourceRepository
       requestKey: string | null;
     },
   ): Promise<
-    { requestFingerprint: string; sourceId: string | null } | undefined
+    | {
+        requestFingerprint: string;
+        sourceId: string | null;
+        responseView: SourceView | null;
+      }
+    | undefined
   > {
     if (!input.requestKey) return undefined;
     const rows = await sql<PipelineRequestRow[]>`
@@ -688,6 +749,7 @@ export class SqlSourceRepository
       ? {
           requestFingerprint: row.requestFingerprint,
           sourceId: pipelinePayloadSourceId(row.payload),
+          responseView: pipelinePayloadResponseView(row.payload),
         }
       : undefined;
   }

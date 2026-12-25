@@ -205,10 +205,10 @@ export function parseReplaceRemoteSourceRequest(
   for (const key of Object.keys(input))
     if (!replaceRequestKeys.has(key)) invalid(key);
   if (typeof input.url !== 'string' || input.url.length === 0) invalid('url');
-  const expectedRevision = parsePositiveRevision(
-    input.expectedRevision,
-    'expectedRevision',
-  );
+  const bodyRevision =
+    input.expectedRevision === undefined
+      ? undefined
+      : parsePositiveRevision(input.expectedRevision, 'expectedRevision');
   if (
     input.idempotencyKey !== undefined &&
     (typeof input.idempotencyKey !== 'string' ||
@@ -230,9 +230,11 @@ export function parseReplaceRemoteSourceRequest(
     ifMatchHeader === undefined
       ? undefined
       : parseIfMatchRevision(ifMatchHeader);
+  if (bodyRevision === undefined && ifMatchRevision === undefined)
+    invalid('expectedRevision');
   return {
     url: input.url,
-    expectedRevision,
+    expectedRevision: (bodyRevision ?? ifMatchRevision) as number,
     ...(ifMatchRevision === undefined ? {} : { ifMatchRevision }),
     ...(bodyKey || headerKey
       ? { idempotencyKey: (bodyKey ?? headerKey) as string }

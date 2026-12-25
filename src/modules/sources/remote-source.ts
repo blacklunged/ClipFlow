@@ -413,7 +413,6 @@ function requestFingerprint(input: {
 function replaceRequestFingerprint(input: {
   sourceId: string;
   expectedRevision: number;
-  ifMatchRevision: number | null;
   inputKind: SourceInputKind;
   urlFingerprint: string;
   fetchUrlFingerprint: string;
@@ -569,7 +568,6 @@ export class RemoteSourceService {
     const fingerprint = replaceRequestFingerprint({
       sourceId,
       expectedRevision: request.expectedRevision,
-      ifMatchRevision: request.ifMatchRevision ?? null,
       inputKind: resolution.inputKind,
       urlFingerprint: normalized.fingerprint,
       fetchUrlFingerprint: effective.fingerprint,
