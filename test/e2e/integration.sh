@@ -120,7 +120,7 @@ SCRIPT
 chmod 755 "$fake_clipyyy_dir/clipyyy"
 
 TEST_DATABASE_URL="$database_url" \
-  node --test dist/modules/pipeline/work.integration.test.js dist/modules/pipeline/exchange.integration.test.js dist/modules/pipeline/step-state.integration.test.js dist/modules/pipeline/attempt-lease.integration.test.js dist/modules/pipeline/step-delivery.integration.test.js dist/infrastructure/storage/sql-artifact-registry.integration.test.js
+  node --test dist/modules/pipeline/work.integration.test.js dist/modules/pipeline/exchange.integration.test.js dist/modules/pipeline/step-state.integration.test.js dist/modules/pipeline/attempt-lease.integration.test.js dist/modules/pipeline/step-delivery.integration.test.js dist/modules/pipeline/step-control.integration.test.js dist/infrastructure/storage/sql-artifact-registry.integration.test.js
 TEST_DATABASE_URL="$database_url" \
   TEST_MEDIA_FIXTURE="$fixture_dir/full.mp4" \
   node --test dist/integration/sql-media-intake.integration.test.js
