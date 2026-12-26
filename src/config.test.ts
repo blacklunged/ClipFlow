@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { apiPort, positiveInteger } from './config.js';
+import {
+  apiPort,
+  positiveInteger,
+  remoteSourceConfig,
+  sourceUrlKey,
+} from './config.js';
 
 describe('apiPort', () => {
   it('uses the default and accepts a configured port', () => {
@@ -26,5 +31,63 @@ describe('positiveInteger', () => {
     assert.throws(() => positiveInteger('1.5', 1024, 'SIZE'));
     assert.throws(() => positiveInteger('9000', 1024, 'SIZE', 8192));
     assert.throws(() => positiveInteger('abc', 1024, 'SIZE'));
+  });
+});
+
+describe('remoteSourceConfig', () => {
+  it('uses bounded defaults and accepts complete overrides', () => {
+    const defaults = remoteSourceConfig({});
+    assert.equal(defaults.maxBytes, 2 * 1024 * 1024 * 1024);
+    assert.equal(defaults.timeoutMs, 30 * 60_000);
+    assert.equal(defaults.idleTimeoutMs, 30_000);
+    assert.equal(defaults.maxRedirects, 5);
+    assert.equal(defaults.minFreeDiskBytes, 256 * 1024 * 1024);
+    const configured = remoteSourceConfig({
+      CLIPFLOW_REMOTE_MAX_BYTES: '1234',
+      CLIPFLOW_REMOTE_TIMEOUT_MS: '9000',
+      CLIPFLOW_REMOTE_IDLE_TIMEOUT_MS: '800',
+      CLIPFLOW_REMOTE_MAX_REDIRECTS: '0',
+      CLIPFLOW_REMOTE_MAX_HEADER_BYTES: '4096',
+      CLIPFLOW_SOURCE_CREDENTIAL_TTL_MS: '5000',
+      CLIPFLOW_MIN_FREE_DISK_BYTES: '1048576',
+    });
+    assert.equal(configured.maxRedirects, 0);
+    assert.equal(configured.minFreeDiskBytes, 1_048_576);
+  });
+
+  it('rejects idle time beyond the overall timeout and invalid redirects', () => {
+    assert.throws(() =>
+      remoteSourceConfig({
+        CLIPFLOW_REMOTE_TIMEOUT_MS: '1000',
+        CLIPFLOW_REMOTE_IDLE_TIMEOUT_MS: '1001',
+      }),
+    );
+    assert.throws(() =>
+      remoteSourceConfig({ CLIPFLOW_REMOTE_MAX_REDIRECTS: '21' }),
+    );
+  });
+});
+
+describe('sourceUrlKey', () => {
+  it('accepts 32-byte hex and base64url values', () => {
+    const hex = 'ab'.repeat(32);
+    assert.deepEqual(
+      sourceUrlKey({ CLIPFLOW_SOURCE_URL_KEY: hex }),
+      Buffer.from(hex, 'hex'),
+    );
+    assert.deepEqual(
+      sourceUrlKey({
+        CLIPFLOW_SOURCE_URL_KEY: Buffer.alloc(32, 7).toString('base64url'),
+      }),
+      Buffer.alloc(32, 7),
+    );
+  });
+
+  it('rejects missing or incorrectly sized keys', () => {
+    assert.equal(sourceUrlKey({}), undefined);
+    assert.throws(() => sourceUrlKey({ CLIPFLOW_SOURCE_URL_KEY: 'secret' }));
+    assert.throws(() =>
+      sourceUrlKey({ CLIPFLOW_SOURCE_URL_KEY: '00'.repeat(31) }),
+    );
   });
 });
