@@ -87,7 +87,7 @@ export class FfmpegClipRenderer {
               '-i',
               request.inputPath,
               '-filter_complex',
-              `[0:v:0]${buildVideoFilter(profile, request.startMs, request.endMs, video)}${subtitleFilename ? `,ass=${subtitleFilename}` : ''}[v];${hasAudio ? `[0:a:0]${buildAudioFilter(request.startMs, request.endMs)}[a]` : `${buildAudioFilter(request.startMs, request.endMs, false)}[a]`}`,
+              `[0:v:0]${buildVideoFilter(profile, request.startMs, request.endMs, video, request.layout)}${subtitleFilename ? `,ass=${subtitleFilename}` : ''}[v];${hasAudio ? `[0:a:0]${buildAudioFilter(request.startMs, request.endMs)}[a]` : `${buildAudioFilter(request.startMs, request.endMs, false)}[a]`}`,
               '-map',
               '[v]',
               '-map',

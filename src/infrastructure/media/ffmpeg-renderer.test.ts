@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { RenderValidationError } from '../../modules/clips/render/clip-renderer.js';
 import {
   MediaResourceError,
   MediaResourceManager,
@@ -133,6 +134,51 @@ test('burns ASS from an isolated working directory without changing the source',
     assert.match(observedFilter, /fps=30,ass=captions\.ass\[v\]/);
     assert.equal(await readFile(outputPath, 'utf8'), 'rendered');
     assert.equal(await readFile(subtitlePath, 'utf8'), 'ASS from operator');
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('rejects explicit layouts other than cover before probing or running FFmpeg', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'clipflow-adapter-test-'));
+  const inputPath = join(directory, 'input.mp4');
+  let probed = false;
+  let executed = false;
+  await writeFile(inputPath, 'input');
+  try {
+    await assert.rejects(
+      () =>
+        new FfmpegClipRenderer(
+          {
+            run: async () => {
+              executed = true;
+            },
+          },
+          {
+            probe: async () => {
+              probed = true;
+              return probe;
+            },
+          },
+        ).render({
+          inputPath,
+          outputPath: join(directory, 'output.mp4'),
+          startMs: 0,
+          endMs: 1000,
+          layout: {
+            kind: 'contain',
+            centerX: 0.5,
+            centerY: 0.5,
+            widthByWidth: 1,
+            heightByHeight: 1,
+            background: { kind: 'blur' },
+          },
+        }),
+      (error: unknown) =>
+        error instanceof RenderValidationError && error.field === 'layout.kind',
+    );
+    assert.equal(probed, false);
+    assert.equal(executed, false);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
