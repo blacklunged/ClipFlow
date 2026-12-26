@@ -40,7 +40,7 @@ function buildVideoGraph(
   video: RenderVideoMetadata,
 ): string {
   const { startMs, endMs, layout } = request;
-  if (layout?.kind !== 'contain' && layout?.kind !== 'square')
+  if (!layout || layout.kind === 'cover')
     return `[0:v:0]${buildVideoFilter(profile, startMs, endMs, video, layout)}`;
   const { x, y, width, height } = resolveLayoutWindow(
     layout,
@@ -63,8 +63,19 @@ function buildVideoGraph(
     layout.kind === 'contain'
       ? `scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1`
       : buildFocusedVideoFilter(width, height, layout);
+  if (layout.kind === 'circle') {
+    const center = (width - 1) / 2;
+    const edge = width / 2 + 0.5;
+    // The alpha plane is constant and alphamerge repeats its last frame.
+    graph.push(
+      `[main]${foreground},format=yuv444p[circleInput]`,
+      `color=c=black:s=${width}x${height}:r=30,format=gray,trim=end_frame=1,geq=lum='255*clip(${edge}-hypot(X-${center},Y-${center}),0,1)'[mask]`,
+      '[circleInput][mask]alphamerge[foreground]',
+    );
+  } else {
+    graph.push(`[main]${foreground}[foreground]`);
+  }
   graph.push(
-    `[main]${foreground}[foreground]`,
     `[background][foreground]overlay=x='${x}+(${width}-overlay_w)/2':y='${y}+(${height}-overlay_h)/2':eval=init:shortest=1:format=yuv444,format=yuv420p`,
   );
   return graph.join(';');

@@ -57,12 +57,15 @@ async function rgbFrame(
   path: string,
   width: number,
   height: number,
+  seconds = 0,
 ): Promise<Buffer> {
   const result = await runBoundedProcess(
     'ffmpeg',
     [
       '-v',
       'error',
+      '-ss',
+      String(seconds),
       '-i',
       path,
       '-map',
@@ -670,6 +673,84 @@ test('square keeps its position and changes the visible source with focus', asyn
       assert.ok(green < 60);
       assert.ok(focusX < 0.5 ? red > 180 && blue < 60 : blue > 180 && red < 60);
     }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('circle preserves the background in corners and a smooth, equal diameter', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'clipflow-render-circle-'));
+  const source = join(directory, 'pattern.mp4');
+  const output = join(directory, 'circle.mp4');
+  const executor = new FfmpegExecutor();
+  const probe = new FfprobeMediaProbe();
+  try {
+    await executor.run([
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=white:s=640x360:r=30',
+      '-t',
+      '0.5',
+      '-c:v',
+      'libx264',
+      source,
+    ]);
+    await new FfmpegClipRenderer(executor, probe).render({
+      inputPath: source,
+      outputPath: output,
+      startMs: 0,
+      endMs: 500,
+      profile: 'vertical-1080-v1',
+      layout: {
+        kind: 'circle',
+        centerX: 0.5,
+        centerY: 0.421875,
+        sizeByWidth: 5 / 6,
+        focusX: 0.5,
+        focusY: 0.5,
+        zoom: 1,
+        background: { kind: 'solid', color: '#FF00FF' },
+      },
+    });
+
+    const frame = await rgbFrame(output, 1080, 1920, 0.3);
+    const pixel = (column: number, row: number) => {
+      const offset = (row * 1080 + column) * 3;
+      return [frame[offset], frame[offset + 1], frame[offset + 2]];
+    };
+    for (const [column, row] of [
+      [100, 370],
+      [979, 370],
+      [100, 1249],
+      [979, 1249],
+    ]) {
+      const [red, green, blue] = pixel(column, row);
+      assert.ok(red > 220 && green < 40 && blue > 220);
+    }
+    const diameter = (length: number, axis: 'x' | 'y') => {
+      let count = 0;
+      for (let point = 0; point < length; point++) {
+        const [red, green, blue] =
+          axis === 'x' ? pixel(point, 809) : pixel(539, point);
+        assert.ok(red > 210 && blue > 210, 'dark edge on circle');
+        if (green > 190) count++;
+      }
+      return count;
+    };
+    assert.deepEqual([diameter(1080, 'x'), diameter(1920, 'y')], [900, 900]);
+    assert.ok(pixel(539, 809).every((channel) => channel > 235));
+    const diagonalEdge = Array.from({ length: 5 }, (_, dx) =>
+      Array.from({ length: 5 }, (_, dy) => pixel(855 + dx, 1125 + dy)),
+    ).flat();
+    assert.ok(
+      diagonalEdge.some(
+        ([red, green, blue]) =>
+          red > 210 && green > 30 && green < 220 && blue > 210,
+      ),
+      `no blended diagonal edge: ${JSON.stringify(diagonalEdge)}`,
+    );
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

@@ -78,8 +78,6 @@ export function validateRenderRequest(request: RenderRequest): void {
         throw new RenderValidationError(`layout.${error.field}`);
       throw error;
     }
-    if (request.layout.kind === 'circle')
-      throw new RenderValidationError('layout.kind');
   }
 }
 
