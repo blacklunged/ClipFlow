@@ -125,6 +125,97 @@ function requiredString(value: unknown, field: string, prefix: string): string {
   return value;
 }
 
+const dangerousCredentialKeyPrefixes = [
+  'authorization',
+  'authentication',
+  'credential',
+  'credentials',
+  'password',
+  'passwd',
+  'secret',
+  'token',
+  'apikey',
+  'accesskey',
+  'privatekey',
+  'secretkey',
+  'clientsecret',
+  'accesstoken',
+  'refreshtoken',
+  'idtoken',
+  'authtoken',
+];
+
+function isDangerousCredentialKey(key: string): boolean {
+  const compact = key
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '');
+  if (compact === 'key' || compact === 'auth') return true;
+  return dangerousCredentialKeyPrefixes.some(
+    (sensitive) => compact.startsWith(sensitive) || compact.endsWith(sensitive),
+  );
+}
+
+function rejectSensitiveQueryParameters(value: string, field: string): void {
+  const queryStart = value.indexOf('?');
+  if (queryStart === -1) return;
+  const queryEnd = value.indexOf('#', queryStart + 1);
+  const query = value.slice(
+    queryStart + 1,
+    queryEnd === -1 ? undefined : queryEnd,
+  );
+  for (const part of query.split(/[&;]/)) {
+    if (part.length === 0) continue;
+    const rawKey = part.split('=', 1)[0] ?? '';
+    let key = rawKey;
+    try {
+      key = decodeURIComponent(rawKey.replaceAll('+', ' '));
+    } catch {
+      // Invalid percent encoding remains part of the opaque value.
+    }
+    if (isDangerousCredentialKey(key)) invalid('INVALID_CACHE_IDENTITY', field);
+  }
+}
+
+function rejectCredentialLikeValue(value: string, field: string): void {
+  if (/(?:^|[\s:="'`])(?:bearer|basic|token)\s+\S+/i.test(value))
+    invalid('INVALID_CACHE_IDENTITY', field);
+  if (value.includes('://')) {
+    let url: URL | undefined;
+    try {
+      url = new URL(value);
+    } catch {
+      // Non-URL references are opaque and need no URL parsing.
+    }
+    if (url && (url.username.length > 0 || url.password.length > 0))
+      invalid('INVALID_CACHE_IDENTITY', field);
+  }
+  rejectSensitiveQueryParameters(value, field);
+}
+
+function credentialSafeString(
+  value: unknown,
+  field: string,
+  prefix: string,
+): string {
+  const result = requiredString(value, field, prefix);
+  rejectCredentialLikeValue(result, identityField(field, prefix));
+  return result;
+}
+
+function endpoint(value: unknown, prefix: string): string {
+  const field = identityField('asr.endpoint', prefix);
+  const result = credentialSafeString(value, 'asr.endpoint', prefix);
+  try {
+    const url = new URL(result);
+    if (url.protocol !== 'https:' && url.protocol !== 'http:')
+      invalid('INVALID_CACHE_IDENTITY', field);
+  } catch {
+    invalid('INVALID_CACHE_IDENTITY', field);
+  }
+  return result;
+}
+
 function sourceSha256(value: unknown, prefix: string): string {
   const sha256 = requiredString(value, 'sourceSha256', prefix);
   if (!/^[a-f0-9]{64}$/.test(sha256))
@@ -205,38 +296,58 @@ function canonicalOptions(
   return normalized;
 }
 
+function rejectSensitiveOptions(value: unknown, field: string): void {
+  if (Array.isArray(value)) {
+    for (const [index, item] of value.entries())
+      rejectSensitiveOptions(item, `${field}.${index}`);
+    return;
+  }
+  if (typeof value === 'string') {
+    rejectCredentialLikeValue(value, field);
+    return;
+  }
+  if (!isRecord(value)) return;
+  for (const [key, item] of Object.entries(value)) {
+    if (isDangerousCredentialKey(key))
+      invalid('INVALID_CACHE_IDENTITY', `${field}.${key}`);
+    rejectSensitiveOptions(item, `${field}.${key}`);
+  }
+}
+
 function validateIdentity(value: unknown, prefix: string): ValidatedIdentity {
   if (!isRecord(value)) invalid('INVALID_CACHE_IDENTITY', prefix || 'identity');
   const asrValue = value.asr;
   const asrField = identityField('asr', prefix);
   if (!isRecord(asrValue)) invalid('INVALID_CACHE_IDENTITY', asrField);
+  const options = canonicalOptions(asrValue.options, prefix);
+  rejectSensitiveOptions(options, identityField('asr.options', prefix));
 
   return {
-    sourceArtifactId: requiredString(
+    sourceArtifactId: credentialSafeString(
       value.sourceArtifactId,
       'sourceArtifactId',
       prefix,
     ),
     sourceSha256: sourceSha256(value.sourceSha256, prefix),
-    audioRef: requiredString(value.audioRef, 'audioRef', prefix),
+    audioRef: credentialSafeString(value.audioRef, 'audioRef', prefix),
     trackIndex: trackIndex(value.trackIndex, 'trackIndex', prefix),
     streamIndex: trackIndex(value.streamIndex, 'streamIndex', prefix),
-    language: requiredString(value.language, 'language', prefix),
-    contractVersion: requiredString(
+    language: credentialSafeString(value.language, 'language', prefix),
+    contractVersion: credentialSafeString(
       value.contractVersion,
       'contractVersion',
       prefix,
     ),
-    normalizationVersion: requiredString(
+    normalizationVersion: credentialSafeString(
       value.normalizationVersion,
       'normalizationVersion',
       prefix,
     ),
     asr: {
-      provider: requiredString(asrValue.provider, 'asr.provider', prefix),
-      endpoint: requiredString(asrValue.endpoint, 'asr.endpoint', prefix),
-      model: requiredString(asrValue.model, 'asr.model', prefix),
-      options: canonicalOptions(asrValue.options, prefix),
+      provider: credentialSafeString(asrValue.provider, 'asr.provider', prefix),
+      endpoint: endpoint(asrValue.endpoint, prefix),
+      model: credentialSafeString(asrValue.model, 'asr.model', prefix),
+      options,
     },
   };
 }

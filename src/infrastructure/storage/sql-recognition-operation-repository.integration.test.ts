@@ -7,6 +7,7 @@ import { CostService } from '../../modules/costs/service.js';
 import type { TranscriptCacheIdentity } from '../../modules/transcription/cache-coverage.js';
 import {
   RecognitionAdapterError,
+  RecognitionError,
   type RecognitionCachePort,
   type RecognitionDispatchCommand,
   type RecognitionDispatchPort,
@@ -25,6 +26,43 @@ async function applyMigration(
   path: string,
 ): Promise<void> {
   await db.unsafe(await readFile(path, 'utf8'));
+}
+
+async function applyRecognitionSchema(
+  db: ReturnType<typeof postgres>,
+): Promise<void> {
+  await applyMigration(db, 'migrations/0001_works_artifacts.sql');
+  await applyMigration(db, 'migrations/0006_pipeline_runs.sql');
+  await applyMigration(db, 'migrations/0012_costs.sql');
+  await applyMigration(db, 'migrations/0014_budgets.sql');
+  await applyMigration(db, 'migrations/0015_recognition_operations.sql');
+}
+
+async function seedRecognitionContext(
+  db: ReturnType<typeof postgres>,
+): Promise<void> {
+  await db`
+    insert into works (id, owner_id, title)
+    values ('work-recognition', 'operator-1', 'Recognition integration')
+  `;
+  await db`
+    insert into pipeline_runs
+      (id, work_id, operation, request_fingerprint, initiator_id)
+    values
+      ('run-recognition', 'work-recognition', 'transcribe',
+       ${'a'.repeat(64)}, 'operator-1')
+  `;
+  await db`
+    insert into pipeline_steps (id, run_id, stage, mode, status)
+    values ('step-recognition', 'run-recognition', 'transcribe',
+            'automatic', 'queued')
+  `;
+  await db`
+    insert into pipeline_attempts
+      (id, step_id, attempt_no, status, worker_id, lease_until)
+    values ('attempt-recognition', 'step-recognition', 1, 'running',
+            'worker-1', now() + interval '1 hour')
+  `;
 }
 
 const identity: TranscriptCacheIdentity = {
@@ -71,34 +109,8 @@ describe('SQL recognition operation repository', { skip: !databaseUrl }, () => {
       await admin`create database ${admin(name)}`;
       dbA = postgres(testUrl.toString(), { max: 2 });
       dbB = postgres(testUrl.toString(), { max: 2 });
-      await applyMigration(dbA, 'migrations/0001_works_artifacts.sql');
-      await applyMigration(dbA, 'migrations/0006_pipeline_runs.sql');
-      await applyMigration(dbA, 'migrations/0012_costs.sql');
-      await applyMigration(dbA, 'migrations/0014_budgets.sql');
-      await applyMigration(dbA, 'migrations/0015_recognition_operations.sql');
-
-      await dbA`
-        insert into works (id, owner_id, title)
-        values ('work-recognition', 'operator-1', 'Recognition integration')
-      `;
-      await dbA`
-        insert into pipeline_runs
-          (id, work_id, operation, request_fingerprint, initiator_id)
-        values
-          ('run-recognition', 'work-recognition', 'transcribe',
-           ${'a'.repeat(64)}, 'operator-1')
-      `;
-      await dbA`
-        insert into pipeline_steps (id, run_id, stage, mode, status)
-        values ('step-recognition', 'run-recognition', 'transcribe',
-                'automatic', 'queued')
-      `;
-      await dbA`
-        insert into pipeline_attempts
-          (id, step_id, attempt_no, status, worker_id, lease_until)
-        values ('attempt-recognition', 'step-recognition', 1, 'running',
-                'worker-1', now() + interval '1 hour')
-      `;
+      await applyRecognitionSchema(dbA);
+      await seedRecognitionContext(dbA);
 
       const costA = new CostService(
         new SqlCostRepository(dbA),
@@ -120,10 +132,19 @@ describe('SQL recognition operation repository', { skip: !databaseUrl }, () => {
 
       let dispatchCalls = 0;
       let reconcileCalls = 0;
+      let markDispatchStarted!: () => void;
+      const dispatchStarted = new Promise<void>((resolve) => {
+        markDispatchStarted = resolve;
+      });
+      let releaseDispatch!: () => void;
+      const dispatchGate = new Promise<void>((resolve) => {
+        releaseDispatch = resolve;
+      });
       const adapter: RecognitionDispatchPort & RecognitionReconciliationPort = {
         dispatch: async (_command: RecognitionDispatchCommand) => {
           dispatchCalls += 1;
-          await new Promise<void>((resolve) => setTimeout(resolve, 25));
+          markDispatchStarted();
+          await dispatchGate;
           throw new RecognitionAdapterError(
             'ADAPTER_TIMEOUT',
             'provider-request-1',
@@ -166,20 +187,58 @@ describe('SQL recognition operation repository', { skip: !databaseUrl }, () => {
         estimate: { currency: 'USD', amountMicros: 1_234_567n },
       };
 
-      const concurrent = await Promise.all([
-        serviceA.execute(request),
-        serviceB.execute(request),
-      ]);
+      const winner = serviceA.execute(request);
+      await Promise.race([dispatchStarted, winner]);
+      const repositoryB = new SqlRecognitionOperationRepository(dbB);
+      const active = await repositoryB.findByRequest(
+        'operator-1',
+        request.idempotencyKey,
+      );
+      assert.equal(active?.state, 'dispatched');
+      if (!active) throw new Error('active operation expected');
+      try {
+        const loser = await serviceB.execute(request);
+        assert.equal(loser.kind, 'operation');
+        if (loser.kind !== 'operation') throw new Error('operation expected');
+        assert.equal(loser.operation.id, active.id);
+        assert.equal(loser.operation.state, 'dispatched');
+        assert.equal(loser.dispatch, 'reused');
+        assert.equal(dispatchCalls, 1);
+
+        await assert.rejects(
+          serviceB.reconcile(active.id),
+          (error: unknown) =>
+            error instanceof RecognitionError &&
+            error.code === 'RECOGNITION_OPERATION_NOT_RECONCILABLE',
+        );
+        assert.equal(reconcileCalls, 0);
+        assert.equal(
+          await repositoryB.completeReconciliation({
+            operationId: active.id,
+            state: 'succeeded',
+            reconciliationStatus: 'completed',
+            providerRequestId: 'provider-request-1',
+            actualMicros: 1_100_000n,
+            errorCode: null,
+          }),
+          undefined,
+        );
+      } finally {
+        releaseDispatch();
+      }
+
+      const completed = await winner;
       assert.equal(dispatchCalls, 1);
-      const operationIds = concurrent.map((result) => {
-        assert.equal(result.kind, 'operation');
-        if (result.kind !== 'operation') throw new Error('operation expected');
-        assert.equal(result.operation.state, 'uncertain');
-        assert.equal(result.operation.reconciliationStatus, 'pending');
-        return result.operation.id;
-      });
-      assert.equal(new Set(operationIds).size, 1);
-      const operationId = operationIds[0] as string;
+      assert.equal(completed.kind, 'operation');
+      if (completed.kind !== 'operation') throw new Error('operation expected');
+      assert.equal(completed.operation.id, active.id);
+      assert.equal(completed.operation.state, 'uncertain');
+      assert.equal(completed.operation.reconciliationStatus, 'pending');
+      assert.equal(completed.dispatch, 'attempted');
+      const operationId = completed.operation.id;
+      const durable = await serviceA.get(operationId);
+      assert.equal(durable.state, 'uncertain');
+      assert.equal(durable.reconciliationStatus, 'pending');
 
       const redelivered = await serviceB.execute(request);
       assert.equal(redelivered.kind, 'operation');
@@ -210,6 +269,124 @@ describe('SQL recognition operation repository', { skip: !databaseUrl }, () => {
     } finally {
       if (dbA) await dbA.end();
       if (dbB) await dbB.end();
+      await admin`drop database if exists ${admin(name)} with (force)`;
+      await admin.end();
+    }
+  });
+
+  it('creates the prepared operation before reserve and resumes without a duplicate reserve', async () => {
+    if (!databaseUrl) throw new Error('TEST_DATABASE_URL required');
+    const admin = postgres(databaseUrl);
+    const name = `clipflow_recognition_${randomUUID().replaceAll('-', '')}`;
+    const testUrl = new URL(databaseUrl);
+    testUrl.pathname = `/${name}`;
+    let db: ReturnType<typeof postgres> | undefined;
+    try {
+      await admin`create database ${admin(name)}`;
+      db = postgres(testUrl.toString(), { max: 2 });
+      await applyRecognitionSchema(db);
+      await seedRecognitionContext(db);
+
+      const costs = new CostService(
+        new SqlCostRepository(db),
+        () => `cost-${randomUUID()}`,
+      );
+      const budget = (
+        await costs.createBudget({
+          scope: 'provider:deepgram',
+          periodStart: '2026-12-01T00:00:00Z',
+          periodEnd: '2027-01-01T00:00:00Z',
+          currency: 'USD',
+          limitMicros: 1_000_000n,
+        })
+      ).budget;
+      let dispatchCalls = 0;
+      const adapter: RecognitionDispatchPort & RecognitionReconciliationPort = {
+        dispatch: async () => {
+          dispatchCalls += 1;
+          return {
+            outcome: 'completed' as const,
+            providerRequestId: 'provider-prepared',
+          };
+        },
+        reconcile: async () => ({
+          outcome: 'uncertain' as const,
+          errorCode: 'NOT_RECONCILED',
+        }),
+      };
+      const service = new RecognitionService({
+        operations: new SqlRecognitionOperationRepository(db),
+        cache,
+        costs,
+        transcription,
+        dispatch: adapter,
+        reconciliation: adapter,
+      });
+      const request = {
+        idempotencyKey: 'step-recognition/attempt-prepare',
+        actorId: 'operator-1',
+        workId: 'work-recognition',
+        pipelineStepId: 'step-recognition',
+        pipelineAttemptId: 'attempt-recognition',
+        budgetId: budget.id,
+        identity,
+        intervals: [{ startMs: 1_000, endMs: 3_000 }],
+        estimate: { currency: 'USD', amountMicros: 1_234_567n },
+      };
+
+      await assert.rejects(
+        service.execute(request),
+        (error: unknown) =>
+          error instanceof Error &&
+          'code' in error &&
+          error.code === 'BUDGET_LIMIT_EXCEEDED',
+      );
+      const preparedRows = await db<{ state: string }[]>`
+        select state from recognition_operations
+      `;
+      assert.equal(preparedRows.length, 1);
+      assert.equal(preparedRows[0]?.state, 'prepared');
+      const reserveRows = await db<{ count: number }[]>`
+        select count(*)::int as count
+        from cost_entries
+        where kind = 'reserve'
+      `;
+      assert.equal(reserveRows[0]?.count, 0);
+      assert.equal(dispatchCalls, 0);
+
+      await db`
+        update budgets
+        set limit_micros = 2_000_000, updated_at = now()
+        where id = ${budget.id}
+      `;
+      const resumed = await service.execute(request);
+      assert.equal(resumed.kind, 'operation');
+      assert.equal(resumed.operation.state, 'succeeded');
+      assert.equal(dispatchCalls, 1);
+      const operationRows = await db<{ count: number }[]>`
+        select count(*)::int as count
+        from recognition_operations
+      `;
+      assert.equal(operationRows[0]?.count, 1);
+      const reservedRows = await db<{ count: number }[]>`
+        select count(*)::int as count
+        from cost_entries
+        where kind = 'reserve' and status = 'active'
+      `;
+      assert.equal(reservedRows[0]?.count, 1);
+
+      const redelivered = await service.execute(request);
+      assert.equal(redelivered.kind, 'operation');
+      assert.equal(redelivered.dispatch, 'reused');
+      assert.equal(dispatchCalls, 1);
+      const finalReserveRows = await db<{ count: number }[]>`
+        select count(*)::int as count
+        from cost_entries
+        where kind = 'reserve'
+      `;
+      assert.equal(finalReserveRows[0]?.count, 1);
+    } finally {
+      if (db) await db.end();
       await admin`drop database if exists ${admin(name)} with (force)`;
       await admin.end();
     }

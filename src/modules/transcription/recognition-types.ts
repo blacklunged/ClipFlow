@@ -69,7 +69,7 @@ export interface PreparedRecognitionOperation {
 
 export interface CompleteRecognitionDispatchInput {
   readonly operationId: string;
-  readonly state: 'succeeded' | 'uncertain';
+  readonly state: 'succeeded' | 'uncertain' | 'not_charged';
   readonly providerRequestId: string | null;
   readonly resultRef: RecognitionResultRef | null;
   readonly errorCode: string | null;
@@ -156,7 +156,13 @@ export type RecognitionDispatchOutcome =
       readonly outcome: 'uncertain';
       readonly providerRequestId?: string;
       readonly errorCode?: string;
+    }
+  | {
+      readonly outcome: 'not_sent';
+      readonly errorCode?: string;
     };
+
+export type RecognitionDispatchDelivery = 'not_sent' | 'uncertain';
 
 export interface RecognitionDispatchPort {
   dispatch(
@@ -329,6 +335,7 @@ export class RecognitionAdapterError extends Error {
   constructor(
     readonly code: string,
     readonly providerRequestId?: string,
+    readonly delivery: RecognitionDispatchDelivery = 'uncertain',
   ) {
     super(code);
     this.name = 'RecognitionAdapterError';

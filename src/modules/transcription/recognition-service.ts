@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { canonicalJsonObject } from '../costs/fingerprint.js';
 import { validateAmountMicros, validateCurrency } from '../costs/money.js';
 import {
+  buildTranscriptCacheKey,
   lookupTranscriptCoverage,
   type TranscriptCoverageLookupResult,
   type TranscriptTimeRange,
@@ -36,8 +37,6 @@ import {
 const identifierLimit = 128;
 const providerRequestIdLimit = 256;
 const errorCodePattern = /^[A-Z][A-Z0-9_]{0,63}$/;
-const sensitiveOptionPattern =
-  /(?:^|[_-])(?:api[_-]?key|authorization|credential|password|secret|token)(?:$|[_-])/i;
 
 export interface RecognitionServiceOptions {
   readonly operations: RecognitionOperationRepository;
@@ -115,19 +114,6 @@ function optionalProviderRequestId(value: unknown): string | null {
   }
 }
 
-function rejectSensitiveOptions(value: unknown, field: string): void {
-  if (Array.isArray(value)) {
-    for (const [index, item] of value.entries())
-      rejectSensitiveOptions(item, `${field}.${index}`);
-    return;
-  }
-  if (!isRecord(value)) return;
-  for (const [key, item] of Object.entries(value)) {
-    if (sensitiveOptionPattern.test(key)) invalid(`${field}.${key}`);
-    rejectSensitiveOptions(item, `${field}.${key}`);
-  }
-}
-
 function safeErrorCode(value: unknown, fallback: string): string {
   return typeof value === 'string' && errorCodePattern.test(value)
     ? value
@@ -165,7 +151,11 @@ function operationIdFor(actorId: string, requestKey: string): string {
 
 function normalizedSnapshot(input: RecognitionPlanInput) {
   const estimate = validateMoney(input.estimate, 'estimate');
-  rejectSensitiveOptions(input.identity.asr.options, 'identity.asr.options');
+  try {
+    buildTranscriptCacheKey(input.identity);
+  } catch {
+    invalid('identity');
+  }
   return {
     identity: {
       sourceArtifactId: input.identity.sourceArtifactId,
@@ -294,12 +284,11 @@ export class RecognitionService {
     if (existing) {
       if (existing.requestFingerprint !== fingerprint)
         throw new RecognitionIdempotencyConflictError(existing.id);
-      return {
-        kind: 'operation',
-        operation: await this.view(existing),
-        created: false,
-        dispatch: 'reused',
-      };
+      if (existing.state === 'prepared')
+        return this.resumePrepared(existing, false);
+      if (existing.state === 'not_charged')
+        await this.ensureNotChargedReserveReleased(existing);
+      return this.reusedOperation(existing, false);
     }
 
     const plan = await this.plan({
@@ -312,22 +301,6 @@ export class RecognitionService {
     if (!this.providerConfigured())
       throw new RecognitionError('RECOGNITION_PROVIDER_NOT_CONFIGURED');
 
-    await this.options.costs.reserve({
-      operationId,
-      actorId,
-      currency: snapshot.estimate.currency,
-      amountMicros: snapshot.estimate.amountMicros,
-      budgetId,
-      workId,
-      pipelineAttemptId,
-      evidence: { source: 'recognition-estimate', cacheKey: plan.cacheKey },
-      metadata: {
-        provider: snapshot.identity.asr.provider,
-        model: snapshot.identity.asr.model,
-        language: snapshot.identity.language,
-      },
-    });
-
     const prepared: PreparedRecognitionOperation = {
       id: operationId,
       actorId,
@@ -337,67 +310,14 @@ export class RecognitionService {
       requestKey: idempotencyKey,
       requestFingerprint: fingerprint,
       budgetId,
-      request: snapshot,
+      request: { ...snapshot, intervals: plan.missingIntervals },
     };
     const inserted = await this.options.operations.createPrepared(prepared);
     if (inserted.operation.requestFingerprint !== fingerprint)
       throw new RecognitionIdempotencyConflictError(inserted.operation.id);
-
-    const claimed = await this.options.operations.claimDispatch(
-      inserted.operation.id,
-    );
-    if (!claimed) {
-      const current = await this.options.operations.get(inserted.operation.id);
-      if (!current)
-        throw new RecognitionError('RECOGNITION_OPERATION_NOT_FOUND');
-      return {
-        kind: 'operation',
-        operation: await this.view(current),
-        created: inserted.created,
-        dispatch: 'reused',
-      };
-    }
-
-    const dispatch = this.options.dispatch;
-    if (!dispatch)
-      throw new RecognitionError('RECOGNITION_PROVIDER_NOT_CONFIGURED');
-
-    let completion: CompleteRecognitionDispatchInput;
-    let observedProviderRequestId: string | null = null;
-    try {
-      const raw = await dispatch.dispatch(
-        this.dispatchCommand(claimed, plan.missingIntervals),
-      );
-      observedProviderRequestId = optionalProviderRequestId(
-        isRecord(raw) ? raw.providerRequestId : undefined,
-      );
-      completion = this.validateDispatchOutcome(claimed.id, raw);
-    } catch (error) {
-      completion = {
-        operationId: claimed.id,
-        state: 'uncertain',
-        providerRequestId:
-          error instanceof RecognitionAdapterError
-            ? optionalProviderRequestId(error.providerRequestId)
-            : observedProviderRequestId,
-        resultRef: null,
-        errorCode:
-          error instanceof RecognitionAdapterError
-            ? unsafeErrorCode(error.code, 'ADAPTER_OUTCOME_UNCERTAIN')
-            : 'ADAPTER_OUTCOME_UNCERTAIN',
-      };
-    }
-
-    await this.options.operations.completeDispatch(completion);
-    const completed = await this.options.operations.get(claimed.id);
-    if (!completed)
-      throw new RecognitionError('RECOGNITION_OPERATION_NOT_FOUND');
-    return {
-      kind: 'operation',
-      operation: await this.view(completed),
-      created: inserted.created,
-      dispatch: 'attempted',
-    };
+    if (inserted.operation.state !== 'prepared')
+      return this.reusedOperation(inserted.operation, inserted.created);
+    return this.resumePrepared(inserted.operation, inserted.created);
   }
 
   async get(operationId: string): Promise<RecognitionOperationView> {
@@ -419,7 +339,7 @@ export class RecognitionService {
       operation.reconciliationStatus === 'no_charge'
     )
       return this.view(operation);
-    if (operation.state === 'prepared' || operation.state === 'failed')
+    if (operation.state !== 'uncertain' && operation.state !== 'succeeded')
       throw new RecognitionError(
         'RECOGNITION_OPERATION_NOT_RECONCILABLE',
         'state',
@@ -535,6 +455,122 @@ export class RecognitionService {
     return this.get(operation.id);
   }
 
+  private async resumePrepared(
+    operation: RecognitionOperationRecord,
+    created: boolean,
+  ): Promise<RecognitionExecutionResult> {
+    const dispatch = this.options.dispatch;
+    if (!this.providerConfigured() || !dispatch)
+      throw new RecognitionError('RECOGNITION_PROVIDER_NOT_CONFIGURED');
+
+    const cacheKey = buildTranscriptCacheKey(operation.request.identity);
+    await this.options.costs.reserve({
+      operationId: operation.id,
+      actorId: operation.actorId,
+      currency: operation.request.estimate.currency,
+      amountMicros: operation.request.estimate.amountMicros,
+      budgetId: operation.budgetId,
+      workId: operation.workId,
+      pipelineAttemptId: operation.pipelineAttemptId,
+      evidence: { source: 'recognition-estimate', cacheKey },
+      metadata: {
+        provider: operation.request.identity.asr.provider,
+        model: operation.request.identity.asr.model,
+        language: operation.request.identity.language,
+      },
+    });
+
+    const claimed = await this.options.operations.claimDispatch(operation.id);
+    if (!claimed) {
+      const current = await this.options.operations.get(operation.id);
+      if (!current)
+        throw new RecognitionError('RECOGNITION_OPERATION_NOT_FOUND');
+      return this.reusedOperation(current, created);
+    }
+
+    let completion: CompleteRecognitionDispatchInput;
+    let observedProviderRequestId: string | null = null;
+    try {
+      const raw: unknown = await dispatch.dispatch(
+        this.dispatchCommand(claimed, claimed.request.intervals),
+      );
+      observedProviderRequestId = optionalProviderRequestId(
+        isRecord(raw) ? raw.providerRequestId : undefined,
+      );
+      completion = this.validateDispatchOutcome(claimed.id, raw);
+    } catch (error) {
+      const notSent =
+        error instanceof RecognitionAdapterError &&
+        error.delivery === 'not_sent';
+      completion = {
+        operationId: claimed.id,
+        state: notSent ? 'not_charged' : 'uncertain',
+        providerRequestId: notSent
+          ? null
+          : error instanceof RecognitionAdapterError
+            ? optionalProviderRequestId(error.providerRequestId)
+            : observedProviderRequestId,
+        resultRef: null,
+        errorCode:
+          error instanceof RecognitionAdapterError
+            ? unsafeErrorCode(
+                error.code,
+                notSent ? 'ADAPTER_NOT_SENT' : 'ADAPTER_OUTCOME_UNCERTAIN',
+              )
+            : 'ADAPTER_OUTCOME_UNCERTAIN',
+      };
+    }
+
+    await this.options.operations.completeDispatch(completion);
+    const completed = await this.options.operations.get(claimed.id);
+    if (!completed)
+      throw new RecognitionError('RECOGNITION_OPERATION_NOT_FOUND');
+    if (completed.state === 'not_charged')
+      await this.ensureNotChargedReserveReleased(completed);
+    return {
+      kind: 'operation',
+      operation: await this.view(completed),
+      created,
+      dispatch: 'attempted',
+    };
+  }
+
+  private async reusedOperation(
+    operation: RecognitionOperationRecord,
+    created: boolean,
+  ): Promise<RecognitionExecutionResult> {
+    return {
+      kind: 'operation',
+      operation: await this.view(operation),
+      created,
+      dispatch: 'reused',
+    };
+  }
+
+  private async ensureNotChargedReserveReleased(
+    operation: RecognitionOperationRecord,
+  ): Promise<void> {
+    if (operation.state !== 'not_charged') return;
+    const reserve = await this.options.costs.findByOperation(
+      operation.id,
+      'reserve',
+    );
+    if (reserve?.status !== 'active') return;
+    await this.options.costs.release({
+      operationId: operation.id,
+      actorId: operation.actorId,
+      reason: 'provider adapter confirmed no dispatch',
+      evidence: {
+        source: 'recognition-dispatch',
+        reasonCode: operation.errorCode ?? 'ADAPTER_NOT_SENT',
+      },
+      metadata: {
+        provider: operation.request.identity.asr.provider,
+        model: operation.request.identity.asr.model,
+      },
+    });
+  }
+
   async importManual(
     command: RecognitionManualImportCommand,
   ): Promise<RecognitionManualImportResult> {
@@ -592,7 +628,7 @@ export class RecognitionService {
   ): CompleteRecognitionDispatchInput {
     if (
       !isRecord(value) ||
-      !['completed', 'uncertain'].includes(String(value.outcome))
+      !['completed', 'uncertain', 'not_sent'].includes(String(value.outcome))
     )
       throw new RecognitionError('RECOGNITION_ADAPTER_RESPONSE_INVALID');
     const provider = providerRequestId(value.providerRequestId);
@@ -603,6 +639,15 @@ export class RecognitionService {
         providerRequestId: provider,
         resultRef: null,
         errorCode: safeErrorCode(value.errorCode, 'ADAPTER_OUTCOME_UNCERTAIN'),
+      };
+    }
+    if (value.outcome === 'not_sent') {
+      return {
+        operationId,
+        state: 'not_charged',
+        providerRequestId: null,
+        resultRef: null,
+        errorCode: safeErrorCode(value.errorCode, 'ADAPTER_NOT_SENT'),
       };
     }
     return {

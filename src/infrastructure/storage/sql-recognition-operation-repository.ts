@@ -217,15 +217,20 @@ export class SqlRecognitionOperationRepository
   ): Promise<RecognitionOperationRecord | undefined> {
     const resultRef =
       input.resultRef === null ? null : this.sql.json(input.resultRef);
+    const notCharged = input.state === 'not_charged';
     const rows = await this.sql<RecognitionOperationRow[]>`
       update recognition_operations
       set state = ${input.state},
-          reconciliation_status = 'pending',
+          reconciliation_status = ${notCharged ? 'no_charge' : 'pending'},
           provider_request_id = coalesce(
             ${input.providerRequestId}, provider_request_id
           ),
           result_ref = coalesce(${resultRef}::jsonb, result_ref),
           error_code = ${input.errorCode},
+          reconciled_at = case
+            when ${notCharged} and reconciled_at is null then now()
+            else reconciled_at
+          end,
           updated_at = now()
       where id = ${input.operationId} and state = 'dispatched'
       returning ${operationColumns(this.sql)}
@@ -251,7 +256,7 @@ export class SqlRecognitionOperationRepository
           end,
           updated_at = now()
       where id = ${input.operationId}
-        and state in ('dispatched', 'uncertain', 'succeeded')
+        and state in ('uncertain', 'succeeded')
         and reconciliation_status in ('not_required', 'pending')
       returning ${operationColumns(this.sql)}
     `;

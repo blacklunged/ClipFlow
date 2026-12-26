@@ -122,8 +122,13 @@ class MemoryOperations implements RecognitionOperationRepository {
   private readonly byId = new Map<string, MutableOperation>();
   private readonly byRequest = new Map<string, MutableOperation>();
   private clock = 0;
+  createCalls = 0;
+  failCreatePrepared = false;
+  failNextClaimDispatch = false;
 
   async createPrepared(operation: PreparedRecognitionOperation) {
+    this.createCalls += 1;
+    if (this.failCreatePrepared) throw new Error('operation storage failed');
     const requestId = `${operation.actorId}\0${operation.requestKey}`;
     const existing = this.byRequest.get(requestId);
     if (existing) {
@@ -163,6 +168,10 @@ class MemoryOperations implements RecognitionOperationRepository {
   }
 
   async claimDispatch(operationId: string) {
+    if (this.failNextClaimDispatch) {
+      this.failNextClaimDispatch = false;
+      throw new Error('dispatch claim failed');
+    }
     const record = this.byId.get(operationId);
     if (record?.state !== 'prepared') return undefined;
     record.state = 'dispatched';
@@ -175,11 +184,13 @@ class MemoryOperations implements RecognitionOperationRepository {
     const record = this.byId.get(input.operationId);
     if (record?.state !== 'dispatched') return undefined;
     record.state = input.state;
-    record.reconciliationStatus = 'pending';
+    record.reconciliationStatus =
+      input.state === 'not_charged' ? 'no_charge' : 'pending';
     record.providerRequestId =
       input.providerRequestId ?? record.providerRequestId;
     record.resultRef = input.resultRef ?? record.resultRef;
     record.errorCode = input.errorCode;
+    if (input.state === 'not_charged') record.reconciledAt = record.createdAt;
     return structuredClone(record);
   }
 
@@ -187,7 +198,7 @@ class MemoryOperations implements RecognitionOperationRepository {
     const record = this.byId.get(input.operationId);
     if (
       !record ||
-      !['dispatched', 'uncertain', 'succeeded'].includes(record.state) ||
+      !['uncertain', 'succeeded'].includes(record.state) ||
       !['not_required', 'pending'].includes(record.reconciliationStatus)
     )
       return undefined;
@@ -200,6 +211,19 @@ class MemoryOperations implements RecognitionOperationRepository {
     if (input.reconciliationStatus !== 'pending')
       record.reconciledAt = record.createdAt;
     return structuredClone(record);
+  }
+
+  setState(operationId: string, state: MutableOperation['state']): void {
+    const record = this.byId.get(operationId);
+    if (!record) throw new Error('operation fixture missing');
+    record.state = state;
+    record.reconciliationStatus =
+      state === 'prepared' || state === 'dispatched' || state === 'failed'
+        ? 'not_required'
+        : state === 'not_charged'
+          ? 'no_charge'
+          : 'pending';
+    record.reconciledAt = state === 'not_charged' ? record.createdAt : null;
   }
 }
 
@@ -322,6 +346,94 @@ test('timeout after dispatch becomes uncertain and redelivery never pays twice',
   assert.equal(setup.costs.actuals.has(first.operation.id), false);
 });
 
+test('adapter error explicitly classified as not sent releases the reserve', async () => {
+  const setup = makeService();
+  setup.adapter.dispatchOutcome = async () => {
+    throw new RecognitionAdapterError(
+      'CONNECTION_REFUSED',
+      undefined,
+      'not_sent',
+    );
+  };
+
+  const executed = await setup.service.execute(command());
+  assert.equal(executed.kind, 'operation');
+  assert.equal(executed.operation.state, 'not_charged');
+  assert.equal(executed.operation.reconciliationStatus, 'no_charge');
+  assert.equal(executed.operation.providerRequestId, null);
+  assert.deepEqual(executed.operation.error, { code: 'CONNECTION_REFUSED' });
+  assert.deepEqual(executed.operation.expense, {
+    state: 'released',
+    currency: 'USD',
+    estimateMicros: 1_234_567n,
+    reserveMicros: 1_234_567n,
+    actualMicros: 0n,
+  });
+  assert.equal(
+    setup.costs.reserves.get(executed.operation.id)?.status,
+    'released',
+  );
+  assert.equal(setup.costs.actuals.has(executed.operation.id), false);
+
+  const redelivered = await setup.service.execute(command());
+  assert.equal(redelivered.kind, 'operation');
+  assert.equal(redelivered.dispatch, 'reused');
+  assert.equal(setup.adapter.dispatchCalls, 1);
+  assert.equal(setup.costs.releaseCalls, 1);
+});
+
+test('adapter returned not-sent outcome records no charge without settlement', async () => {
+  const setup = makeService();
+  setup.adapter.dispatchOutcome = async () => ({
+    outcome: 'not_sent',
+    errorCode: 'REQUEST_NOT_SENT',
+  });
+
+  const executed = await setup.service.execute(command());
+  assert.equal(executed.kind, 'operation');
+  assert.equal(executed.operation.state, 'not_charged');
+  assert.equal(executed.operation.reconciliationStatus, 'no_charge');
+  assert.deepEqual(executed.operation.error, { code: 'REQUEST_NOT_SENT' });
+  assert.equal(executed.operation.expense.state, 'released');
+  assert.equal(setup.costs.settleCalls, 0);
+  assert.equal(setup.costs.releaseCalls, 1);
+});
+
+test('active dispatched operation cannot be reconciled before dispatch completes', async () => {
+  const setup = makeService();
+  setup.adapter.dispatchOutcome = async () => {
+    throw new RecognitionAdapterError('ADAPTER_TIMEOUT');
+  };
+  let releaseDispatch: (() => void) | undefined;
+  setup.adapter.dispatchGate = new Promise<void>((resolve) => {
+    releaseDispatch = resolve;
+  });
+
+  const pending = setup.service.execute(command());
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const active = await setup.operations.findByRequest(
+    'operator-1',
+    'step-1/attempt-1',
+  );
+  assert.equal(active?.state, 'dispatched');
+  if (!active) throw new Error('active operation expected');
+
+  await assert.rejects(
+    setup.service.reconcile(active.id),
+    (error: unknown) =>
+      error instanceof RecognitionError &&
+      error.code === 'RECOGNITION_OPERATION_NOT_RECONCILABLE',
+  );
+  assert.equal(setup.adapter.reconcileCalls, 0);
+
+  releaseDispatch?.();
+  const completed = await pending;
+  assert.equal(completed.kind, 'operation');
+  const durable = await setup.service.get(active.id);
+  assert.equal(durable.state, 'uncertain');
+  assert.equal(durable.reconciliationStatus, 'pending');
+});
+
 test('reconciliation settles exactly once and ambiguous results retain the reserve', async () => {
   const setup = makeService();
   const executed = await setup.service.execute(command());
@@ -408,11 +520,28 @@ test('fully covered request uses cache without reserve or dispatch', async () =>
   assert.equal(setup.adapter.dispatchCalls, 0);
 });
 
-test('reserve failure and missing budget stop before adapter dispatch', async () => {
+test('operation is durable before reserve failure and can resume without a second reserve', async () => {
   const failed = makeService();
   failed.costs.failReserve = true;
   await assert.rejects(failed.service.execute(command()), /budget denied/);
   assert.equal(failed.adapter.dispatchCalls, 0);
+  assert.equal(failed.operations.createCalls, 1);
+  assert.equal(failed.costs.reserveCalls, 1);
+  assert.equal(failed.costs.reserves.size, 0);
+  const prepared = await failed.operations.findByRequest(
+    'operator-1',
+    'step-1/attempt-1',
+  );
+  assert.equal(prepared?.state, 'prepared');
+
+  failed.costs.failReserve = false;
+  const resumed = await failed.service.execute(command());
+  assert.equal(resumed.kind, 'operation');
+  assert.equal(resumed.dispatch, 'attempted');
+  assert.equal(resumed.operation.state, 'succeeded');
+  assert.equal(failed.operations.createCalls, 1);
+  assert.equal(failed.costs.reserves.size, 1);
+  assert.equal(failed.adapter.dispatchCalls, 1);
 
   const unconfigured = makeService({ configured: false });
   await assert.rejects(
@@ -423,6 +552,64 @@ test('reserve failure and missing budget stop before adapter dispatch', async ()
   );
   assert.equal(unconfigured.costs.reserveCalls, 0);
   assert.equal(unconfigured.adapter.dispatchCalls, 0);
+});
+
+test('operation storage failure never reserves budget', async () => {
+  const setup = makeService();
+  setup.operations.failCreatePrepared = true;
+  await assert.rejects(
+    setup.service.execute(command()),
+    /operation storage failed/,
+  );
+  assert.equal(setup.costs.reserveCalls, 0);
+  assert.equal(setup.costs.reserves.size, 0);
+  assert.equal(setup.adapter.dispatchCalls, 0);
+});
+
+test('prepared operation resumes after a failed dispatch claim without a second reserve', async () => {
+  const setup = makeService();
+  setup.operations.failNextClaimDispatch = true;
+  await assert.rejects(
+    setup.service.execute(command()),
+    /dispatch claim failed/,
+  );
+  assert.equal(setup.costs.reserves.size, 1);
+  assert.equal(setup.adapter.dispatchCalls, 0);
+
+  const resumed = await setup.service.execute(command());
+  assert.equal(resumed.kind, 'operation');
+  assert.equal(resumed.dispatch, 'attempted');
+  assert.equal(resumed.operation.state, 'succeeded');
+  assert.equal(setup.costs.reserveCalls, 2);
+  assert.equal(setup.costs.reserves.size, 1);
+  assert.equal(setup.adapter.dispatchCalls, 1);
+
+  const redelivered = await setup.service.execute(command());
+  assert.equal(redelivered.kind, 'operation');
+  assert.equal(redelivered.dispatch, 'reused');
+  assert.equal(setup.adapter.dispatchCalls, 1);
+});
+
+test('redelivery of non-prepared operations never calls adapter', async () => {
+  for (const state of [
+    'dispatched',
+    'uncertain',
+    'succeeded',
+    'not_charged',
+    'failed',
+  ] as const) {
+    const setup = makeService();
+    const executed = await setup.service.execute(command());
+    if (executed.kind !== 'operation') throw new Error('operation expected');
+    setup.operations.setState(executed.operation.id, state);
+    const callsBefore = setup.adapter.dispatchCalls;
+
+    const redelivered = await setup.service.execute(command());
+    assert.equal(redelivered.kind, 'operation');
+    assert.equal(redelivered.operation.id, executed.operation.id);
+    assert.equal(redelivered.dispatch, 'reused');
+    assert.equal(setup.adapter.dispatchCalls, callsBefore);
+  }
 });
 
 test('concurrent identical execution has one dispatch winner', async () => {
@@ -477,5 +664,100 @@ test('same idempotency key with different request conflicts before dispatch', as
     ),
     (error: unknown) => error instanceof RecognitionIdempotencyConflictError,
   );
+  assert.equal(setup.adapter.dispatchCalls, 1);
+});
+
+test('credential-like identities and options are rejected before persistence', async () => {
+  const unsafeIdentities: Array<[string, TranscriptCacheIdentity]> = [
+    [
+      'endpoint query token',
+      {
+        ...identity,
+        asr: {
+          ...identity.asr,
+          endpoint: 'https://api.deepgram.com/v1/listen?token=secret-value',
+        },
+      },
+    ],
+    [
+      'endpoint userinfo',
+      {
+        ...identity,
+        asr: {
+          ...identity.asr,
+          endpoint: 'https://user:password@api.deepgram.com/v1/listen',
+        },
+      },
+    ],
+    [
+      'audioRef query secret',
+      {
+        ...identity,
+        audioRef: 'artifact-audio-1:track-0?access_key=secret-value',
+      },
+    ],
+    [
+      'dangerous option key',
+      {
+        ...identity,
+        asr: {
+          ...identity.asr,
+          options: { ...identity.asr.options, accessToken: 'secret-value' },
+        },
+      },
+    ],
+    [
+      'bearer option value',
+      {
+        ...identity,
+        asr: {
+          ...identity.asr,
+          options: {
+            ...identity.asr.options,
+            header_value: 'Bearer secret-value',
+          },
+        },
+      },
+    ],
+  ];
+
+  for (const [label, unsafeIdentity] of unsafeIdentities) {
+    const setup = makeService();
+    await assert.rejects(
+      setup.service.execute(command({ identity: unsafeIdentity })),
+      (error: unknown) => {
+        assert.ok(error instanceof RecognitionError);
+        assert.equal(error.code, 'INVALID_RECOGNITION_REQUEST');
+        assert.equal(error.message.includes('secret-value'), false, label);
+        return true;
+      },
+    );
+    assert.equal(setup.operations.createCalls, 0);
+    assert.equal(setup.costs.reserveCalls, 0);
+    assert.equal(setup.adapter.dispatchCalls, 0);
+  }
+});
+
+test('ordinary endpoint queries and ASR options remain valid', async () => {
+  const setup = makeService();
+  const executed = await setup.service.execute(
+    command({
+      identity: {
+        ...identity,
+        asr: {
+          ...identity.asr,
+          endpoint:
+            'https://api.deepgram.com/v1/listen?model=nova-3&language=ru&tag=operation-1',
+          options: {
+            smart_format: true,
+            utterances: true,
+            utt_split: 0.8,
+            mip_opt_out: true,
+          },
+        },
+      },
+    }),
+  );
+  assert.equal(executed.kind, 'operation');
   assert.equal(setup.adapter.dispatchCalls, 1);
 });

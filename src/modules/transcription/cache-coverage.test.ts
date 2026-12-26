@@ -333,6 +333,70 @@ test('invalid cache identity and ASR parameters return structured errors', () =>
   );
 });
 
+test('credential-like endpoint, audio reference and options are rejected', () => {
+  const base = identity();
+  const invalidIdentities: Array<[TranscriptCacheIdentity, string]> = [
+    [
+      {
+        ...base,
+        asr: {
+          ...base.asr,
+          endpoint: 'https://api.deepgram.com/v1/listen?token=value',
+        },
+      },
+      'asr.endpoint',
+    ],
+    [
+      {
+        ...base,
+        asr: {
+          ...base.asr,
+          endpoint: 'https://user:password@api.deepgram.com/v1/listen',
+        },
+      },
+      'asr.endpoint',
+    ],
+    [{ ...base, audioRef: 'source-track-0?access_key=value' }, 'audioRef'],
+    [
+      {
+        ...base,
+        asr: {
+          ...base.asr,
+          options: { ...base.asr.options, accessToken: 'value' },
+        },
+      },
+      'asr.options.accessToken',
+    ],
+    [
+      {
+        ...base,
+        asr: {
+          ...base.asr,
+          options: { ...base.asr.options, headers: 'Bearer value' },
+        },
+      },
+      'asr.options.headers',
+    ],
+    [
+      {
+        ...base,
+        asr: {
+          ...base.asr,
+          options: { ...base.asr.options, header: 'Token value' },
+        },
+      },
+      'asr.options.header',
+    ],
+  ];
+
+  for (const [invalidIdentity, field] of invalidIdentities)
+    assertCoverageError(
+      () => buildTranscriptCacheKey(invalidIdentity),
+      'INVALID_CACHE_IDENTITY',
+      field,
+    );
+});
+
 test('invalid requested and cached time ranges return structured errors', () => {
   const base = identity();
   const cacheKey = buildTranscriptCacheKey(base);
