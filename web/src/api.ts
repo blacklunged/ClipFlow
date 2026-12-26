@@ -281,10 +281,7 @@ export interface RecognitionScopeSelectionInput {
   endMs?: number;
 }
 
-export interface RecognitionExecuteInput
-  extends RecognitionScopeSelectionInput {
-  budgetId: string;
-}
+export type RecognitionExecuteInput = RecognitionScopeSelectionInput;
 
 export interface RecognitionTrackView {
   trackIndex: number;
@@ -346,14 +343,16 @@ export interface RecognitionScopePlanView {
     startMs: number | null;
     endMs: number | null;
     durationMs: number | null;
-  };
-  estimate: RecognitionPriceEstimate;
+  } | null;
   provider: {
-    name: 'deepgram';
-    model: 'nova-3';
+    name: 'clipyyy';
+    model: 'small';
+    language: 'ru';
     available: boolean;
     reason: string | null;
   };
+  directCost: { currency: 'USD'; amountMicros: '0' };
+  amortizedCost: 'unknown';
   manualImportAvailable: boolean;
   coverage: RecognitionCoverageView | null;
 }
@@ -366,50 +365,36 @@ export interface RecognitionPlanView extends RecognitionCoverageView {
 
 export interface RecognitionOperationView {
   id: string;
-  actorId: string;
-  workId: string | null;
-  pipelineStepId: string | null;
-  pipelineAttemptId: string | null;
-  requestKey: string;
-  provider: string;
-  model: string;
-  providerRequestId: string | null;
-  state:
-    | 'prepared'
-    | 'dispatched'
-    | 'uncertain'
+  status:
+    | 'pending'
+    | 'queued'
+    | 'running'
+    | 'waiting_manual'
+    | 'waiting_review'
     | 'succeeded'
-    | 'not_charged'
-    | 'failed';
-  reconciliationStatus: 'not_required' | 'pending' | 'completed' | 'no_charge';
-  expense: {
-    state: 'reserved' | 'charged' | 'released' | 'unknown';
-    currency: string;
-    estimateMicros: string;
-    reserveMicros: string | null;
-    actualMicros: string | null;
-  };
-  error: { code: string } | null;
+    | 'failed'
+    | 'skipped'
+    | 'cancelled';
   resultRef: { transcriptId: string; revision: number } | null;
+  error: { code: string } | null;
+  resultState: 'complete' | 'partial' | 'empty' | null;
+  conflictCount: number;
+  resources: {
+    wallMs: number;
+    cpuMs: number;
+    peakRssBytes: number;
+    diskBytes: number;
+    errorCount: number;
+  } | null;
+  directCost: { currency: 'USD'; amountMicros: '0' };
+  amortizedCost: 'unknown';
   manualImportAvailable: boolean;
-  createdAt: string;
-  updatedAt: string;
-  dispatchedAt: string | null;
-  reconciledAt: string | null;
 }
 
-export type RecognitionExecutionView =
-  | {
-      kind: 'cache_hit';
-      operation: null;
-      coverage: RecognitionPlanView;
-    }
-  | {
-      kind: 'operation';
-      operation: RecognitionOperationView;
-      created: boolean;
-      dispatch: 'attempted' | 'reused';
-    };
+export interface RecognitionExecutionView {
+  created: boolean;
+  operation: RecognitionOperationView;
+}
 
 export interface HighlightCreateInput {
   sourceArtifactId?: string | null;
@@ -1131,13 +1116,13 @@ export class ClipFlowApi {
       'GET',
     );
   }
-  reconcileRecognition(
+  cancelRecognition(
     workId: string,
     operationId: string,
     csrfToken: string,
   ): Promise<RecognitionOperationView> {
     return this.json(
-      `/works/${encodeURIComponent(workId)}/recognition/operations/${encodeURIComponent(operationId)}/reconcile`,
+      `/works/${encodeURIComponent(workId)}/recognition/operations/${encodeURIComponent(operationId)}/cancel`,
       'POST',
       {},
       csrfToken,
