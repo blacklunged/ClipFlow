@@ -7,19 +7,18 @@ import {
   type TranscriptCoverageLookupResult,
   type TranscriptTimeRange,
 } from './cache-coverage.js';
-import type { TranscriptionService } from './service.js';
 import {
-  RecognitionAdapterError,
-  RecognitionError,
-  RecognitionIdempotencyConflictError,
   type CompleteRecognitionDispatchInput,
   type ExecuteRecognitionCommand,
   type PreparedRecognitionOperation,
+  RecognitionAdapterError,
   type RecognitionCachePort,
   type RecognitionCostPort,
   type RecognitionDispatchCommand,
   type RecognitionDispatchPort,
+  RecognitionError,
   type RecognitionExecutionResult,
+  RecognitionIdempotencyConflictError,
   type RecognitionManualImportCommand,
   type RecognitionManualImportResult,
   type RecognitionMoney,
@@ -33,6 +32,7 @@ import {
   type RecognitionReconciliationPort,
   type RecognitionResultRef,
 } from './recognition-types.js';
+import type { TranscriptionService } from './service.js';
 
 const identifierLimit = 128;
 const providerRequestIdLimit = 256;
@@ -251,6 +251,10 @@ export class RecognitionService {
   constructor(private readonly options: RecognitionServiceOptions) {
     this.dispatchTimeoutMs = dispatchTimeoutMs(options.dispatchTimeoutMs);
     this.now = options.now ?? (() => new Date());
+  }
+
+  isProviderAvailable(): boolean {
+    return this.providerConfigured();
   }
 
   async plan(input: RecognitionPlanInput): Promise<RecognitionPlan> {

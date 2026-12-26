@@ -1,3 +1,19 @@
+export const DEEPGRAM_ASR_CONTRACT_VERSION = 'deepgram-contract-v1';
+
+export const DEEPGRAM_PRICING = {
+  checkedAt: '2026-12-26',
+  currency: 'USD',
+  basis: 'Deepgram Nova-3 pre-recorded Pay as you go',
+  ratesMicrosPerMinute: {
+    ru: 4300n,
+    multi: 5200n,
+  },
+  ratesUsdPerMinute: {
+    ru: '0.0043',
+    multi: '0.0052',
+  },
+} as const;
+
 export const DEEPGRAM_ASR_CONTRACT = {
   endpoint: 'https://api.deepgram.com/v1/listen',
   model: 'nova-3',

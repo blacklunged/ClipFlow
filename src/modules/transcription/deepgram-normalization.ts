@@ -7,6 +7,8 @@ import {
   inspectDeepgramResponse,
 } from './deepgram-contract.js';
 
+export const DEEPGRAM_NORMALIZATION_VERSION = 'deepgram-normalization-v1';
+
 export interface DeepgramTimeRange {
   readonly startMs: number;
   readonly endMs: number;
