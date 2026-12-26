@@ -1,0 +1,101 @@
+{
+  "metadata": {
+    "transaction_key": "deprecated",
+    "request_id": "00000000-0000-4000-8000-000000000001",
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "created": "2026-12-26T10:00:00.000Z",
+    "duration": 1.42,
+    "channels": 1,
+    "models": ["00000000-0000-4000-8000-000000000002"],
+    "model_info": {
+      "00000000-0000-4000-8000-000000000002": {
+        "name": "synthetic-nova-3-general",
+        "version": "2026-12-26.fixture",
+        "arch": "nova-3"
+      }
+    },
+    "tags": ["clipflow-fixture"]
+  },
+  "results": {
+    "channels": [
+      {
+        "alternatives": [
+          {
+            "transcript": "Добрый день. Это тест.",
+            "confidence": 0.968,
+            "words": [
+              {
+                "word": "добрый",
+                "start": 0.1,
+                "end": 0.38,
+                "confidence": 0.971,
+                "punctuated_word": "Добрый"
+              },
+              {
+                "word": "день",
+                "start": 0.38,
+                "end": 0.64,
+                "confidence": 0.986,
+                "punctuated_word": "день."
+              },
+              {
+                "word": "это",
+                "start": 0.72,
+                "end": 0.9,
+                "confidence": 0.934,
+                "punctuated_word": "Это"
+              },
+              {
+                "word": "тест",
+                "start": 0.9,
+                "end": 1.18,
+                "confidence": 0.962,
+                "punctuated_word": "тест."
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "utterances": [
+      {
+        "start": 0.1,
+        "end": 1.18,
+        "confidence": 0.968,
+        "channel": 0,
+        "transcript": "Добрый день. Это тест.",
+        "words": [
+          {
+            "word": "добрый",
+            "start": 0.1,
+            "end": 0.38,
+            "confidence": 0.971,
+            "punctuated_word": "Добрый"
+          },
+          {
+            "word": "день",
+            "start": 0.38,
+            "end": 0.64,
+            "confidence": 0.986,
+            "punctuated_word": "день."
+          },
+          {
+            "word": "это",
+            "start": 0.72,
+            "end": 0.9,
+            "confidence": 0.934,
+            "punctuated_word": "Это"
+          },
+          {
+            "word": "тест",
+            "start": 0.9,
+            "end": 1.18,
+            "confidence": 0.962,
+            "punctuated_word": "тест."
+          }
+        ],
+        "id": "00000000-0000-4000-8000-000000000003"
+      }
+    ]
+  }
+}
