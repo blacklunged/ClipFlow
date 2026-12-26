@@ -98,3 +98,42 @@ test('does not probe or create output files when disk space is insufficient', as
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test('burns ASS from an isolated working directory without changing the source', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'clipflow-adapter-test-'));
+  const inputPath = join(directory, 'input.mp4');
+  const outputPath = join(directory, 'output.mp4');
+  const subtitlePath = join(directory, 'captions with spaces.ass');
+  await writeFile(inputPath, 'input');
+  await writeFile(subtitlePath, 'ASS from operator');
+  let observedCwd: string | undefined;
+  let observedFilter = '';
+  const executor = {
+    run: async (args: readonly string[], options?: { cwd?: string }) => {
+      observedCwd = options?.cwd;
+      observedFilter = args[args.indexOf('-filter_complex') + 1] ?? '';
+      assert.ok(observedCwd);
+      assert.equal(
+        await readFile(join(observedCwd, 'captions.ass'), 'utf8'),
+        'ASS from operator',
+      );
+      await writeFile(args.at(-1) as string, 'rendered');
+    },
+  };
+  try {
+    await new FfmpegClipRenderer(executor, { probe: async () => probe }).render(
+      {
+        inputPath,
+        outputPath,
+        startMs: 0,
+        endMs: 1000,
+        subtitlePath,
+      },
+    );
+    assert.match(observedFilter, /fps=30,ass=captions\.ass\[v\]/);
+    assert.equal(await readFile(outputPath, 'utf8'), 'rendered');
+    assert.equal(await readFile(subtitlePath, 'utf8'), 'ASS from operator');
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});

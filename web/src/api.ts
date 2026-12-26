@@ -171,7 +171,13 @@ export interface RenderInput {
   startMs: number;
   endMs: number;
   profile?: RenderProfileName;
+  captions?: RenderCaptionReference | null;
   idempotencyKey?: string;
+}
+
+export interface RenderCaptionReference {
+  transcriptId: string;
+  revision: number;
 }
 
 export interface Mp4QualityReport {

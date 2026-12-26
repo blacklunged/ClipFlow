@@ -3,8 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import postgres from 'postgres';
 import { positiveInteger } from './config.js';
-import { FfmpegDecoder } from './infrastructure/media/ffmpeg-decoder.js';
 import { FfmpegClipRenderer } from './infrastructure/media/ffmpeg-clip-renderer.js';
+import { FfmpegDecoder } from './infrastructure/media/ffmpeg-decoder.js';
 import { FfmpegExecutor } from './infrastructure/media/ffmpeg-executor.js';
 import { FfmpegSilenceDetector } from './infrastructure/media/ffmpeg-silence-detector.js';
 import { FfprobeMediaProbe } from './infrastructure/media/ffprobe-media-probe.js';
@@ -26,6 +26,7 @@ import { LocalAcceptedObjects } from './modules/sources/accepted-object.js';
 import { ChunkedUploadService } from './modules/sources/chunked-upload.js';
 import { MediaIntake } from './modules/sources/media-intake.js';
 import { RoleMediaValidator } from './modules/sources/media-validator.js';
+import { TranscriptionService } from './modules/transcription/service.js';
 
 const databaseUrl = process.env.DATABASE_URL?.trim();
 if (!databaseUrl)
@@ -102,6 +103,7 @@ const uploads = new ChunkedUploadService(
 );
 const executor = new FfmpegExecutor(ffmpegBin);
 const mediaResources = getDefaultMediaResourceManager();
+const transcripts = new TranscriptionService(works, links);
 const renders = new WorkRenderService(
   new FfmpegClipRenderer(executor, probe, mediaResources),
   new Mp4QualityChecker(
@@ -122,6 +124,7 @@ const renders = new WorkRenderService(
       }),
     markActive: markTemporaryPathActive,
   },
+  transcripts,
 );
 const copy = new BackgroundCopyHandler(db, uploads);
 const render = new BackgroundRenderHandler(db, renders);

@@ -12,6 +12,7 @@ import { ObjectError } from '../sources/accepted-object.js';
 import { MediaIntakeError } from '../sources/media-intake.js';
 import { MediaValidationError } from '../sources/media-validator.js';
 import { StageError } from '../sources/stage-object.js';
+import { TranscriptionError } from '../transcription/errors.js';
 import type { PipelineRunService } from './run.js';
 import type { PipelineFailureReport } from './step-retry.js';
 import type { PipelineInputRef } from './step-state.js';
@@ -33,6 +34,7 @@ interface BackgroundRenderPayload {
   startMs: number;
   endMs: number;
   profile: RenderProfileName;
+  captions?: { transcriptId: string; revision: number };
   idempotencyKey: string | null;
 }
 
@@ -49,6 +51,33 @@ function parseRenderPayload(value: unknown): BackgroundRenderPayload {
       code: 'INVALID_RENDER_REQUEST',
     });
   const payload = value as Record<string, unknown>;
+  let captions: { transcriptId: string; revision: number } | undefined;
+  if (payload.captions !== undefined && payload.captions !== null) {
+    if (typeof payload.captions !== 'object' || Array.isArray(payload.captions))
+      throw new PipelineExecutionError({
+        category: 'permanent',
+        code: 'INVALID_RENDER_REQUEST',
+      });
+    const reference = payload.captions as Record<string, unknown>;
+    if (
+      Object.keys(reference).some(
+        (key) => !['transcriptId', 'revision'].includes(key),
+      ) ||
+      typeof reference.transcriptId !== 'string' ||
+      !reference.transcriptId.trim() ||
+      typeof reference.revision !== 'number' ||
+      !Number.isSafeInteger(reference.revision) ||
+      reference.revision < 1
+    )
+      throw new PipelineExecutionError({
+        category: 'permanent',
+        code: 'INVALID_RENDER_REQUEST',
+      });
+    captions = {
+      transcriptId: reference.transcriptId.trim(),
+      revision: reference.revision,
+    };
+  }
   if (
     payload.kind !== 'render' ||
     typeof payload.sourceArtifactId !== 'string' ||
@@ -76,6 +105,7 @@ function parseRenderPayload(value: unknown): BackgroundRenderPayload {
     startMs: payload.startMs,
     endMs: payload.endMs,
     profile: payload.profile as RenderProfileName,
+    ...(captions ? { captions } : {}),
     idempotencyKey: payload.idempotencyKey as string | null,
   };
 }
@@ -131,6 +161,17 @@ function classifyRenderFailure(error: unknown): PipelineFailureReport {
     }
     if (current instanceof ObjectError)
       return { category: 'permanent', code: `OBJECT_${current.code}` };
+    if (current instanceof TranscriptionError) {
+      if (
+        current.code === 'TRANSCRIPT_NOT_FOUND' ||
+        current.code === 'WORK_NOT_FOUND'
+      )
+        return { category: 'permanent', code: 'RENDER_CAPTION_NOT_FOUND' };
+      return {
+        category: 'validation',
+        code: `RENDER_${current.code}`,
+      };
+    }
 
     const code = readErrorCode(current);
     if (!code) continue;
@@ -195,6 +236,7 @@ export class BackgroundRenderService {
       startMs: parameters.startMs,
       endMs: parameters.endMs,
       profile: parameters.profile,
+      ...(parameters.captions ? { captions: parameters.captions } : {}),
       idempotencyKey,
     } satisfies BackgroundRenderPayload;
     const requestFingerprint = createHash('sha256')
@@ -252,6 +294,7 @@ export class BackgroundRenderHandler {
           startMs: request.startMs,
           endMs: request.endMs,
           profile: request.profile,
+          ...(request.captions ? { captions: request.captions } : {}),
           idempotencyKey,
         },
         context.signal,

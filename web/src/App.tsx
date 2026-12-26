@@ -9,6 +9,7 @@ import {
   type RenderResultView,
   type S3ImportView,
   type SessionView,
+  type TranscriptView,
   type UploadCompleteView,
   type UploadRole,
   type UploadSessionView,
@@ -89,17 +90,23 @@ function RenderForm({
   workId,
   csrfToken,
   videos,
+  transcriptRefreshToken,
   onAccepted,
 }: {
   workId: string;
   csrfToken: string;
   videos: WorkArtifactView[];
+  transcriptRefreshToken: number;
   onAccepted: (result: WorkArtifactView) => void;
 }) {
   const [source, setSource] = useState('');
   const [start, setStart] = useState('10');
   const [end, setEnd] = useState('40');
   const [profile, setProfile] = useState<RenderProfileName>('vertical-1080-v1');
+  const [transcripts, setTranscripts] = useState<TranscriptView[]>([]);
+  const [transcriptId, setTranscriptId] = useState('');
+  const [burnCaptions, setBurnCaptions] = useState(false);
+  const [captionLoadError, setCaptionLoadError] = useState('');
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
   const [result, setResult] = useState<RenderResultView | null>(null);
@@ -108,8 +115,38 @@ function RenderForm({
   const sourceArtifactId = videos.some(({ artifact }) => artifact.id === source)
     ? source
     : (videos[0]?.artifact.id ?? '');
+  const selectedTranscriptId = transcripts.some(
+    (transcript) => transcript.id === transcriptId,
+  )
+    ? transcriptId
+    : (transcripts[0]?.id ?? '');
+  const selectedTranscript = transcripts.find(
+    (transcript) => transcript.id === selectedTranscriptId,
+  );
 
   useEffect(() => () => request.current?.abort(), []);
+  useEffect(() => {
+    let cancelled = false;
+    setCaptionLoadError('');
+    api
+      .listTranscripts(workId)
+      .then((list) => {
+        if (cancelled) return;
+        setTranscripts(list);
+        setTranscriptId((current) =>
+          list.some((transcript) => transcript.id === current)
+            ? current
+            : (list[0]?.id ?? ''),
+        );
+        if (list.length === 0) setBurnCaptions(false);
+      })
+      .catch((loadError: unknown) => {
+        if (!cancelled) setCaptionLoadError(errorText(loadError));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [workId, transcriptRefreshToken]);
 
   async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
@@ -127,7 +164,24 @@ function RenderForm({
       setError('Укажите границы фрагмента. Конец должен быть позже начала.');
       return;
     }
-    const input = { sourceArtifactId, startMs, endMs, profile };
+    if (burnCaptions && !selectedTranscript) {
+      setError('Выберите импортированную транскрипцию.');
+      return;
+    }
+    const captions =
+      burnCaptions && selectedTranscript
+        ? {
+            transcriptId: selectedTranscript.id,
+            revision: selectedTranscript.revision,
+          }
+        : undefined;
+    const input = {
+      sourceArtifactId,
+      startMs,
+      endMs,
+      profile,
+      ...(captions ? { captions } : {}),
+    };
     const parameters = JSON.stringify(input);
     if (lastAttempt.current?.parameters !== parameters)
       lastAttempt.current = { parameters, key: crypto.randomUUID() };
@@ -245,7 +299,41 @@ function RenderForm({
           <option value="vertical-1080-v1">Вертикальный 1080 × 1920</option>
           <option value="vertical-360-preview">Вертикальный 360 × 640</option>
         </select>
-        <button type="submit" disabled={pending || !sourceArtifactId}>
+        <label htmlFor="render-transcript">Титры для вшивания</label>
+        <select
+          id="render-transcript"
+          value={selectedTranscriptId}
+          disabled={pending || !burnCaptions || transcripts.length === 0}
+          onChange={(event) => setTranscriptId(event.target.value)}
+        >
+          {transcripts.length === 0 && (
+            <option value="">Импортированных транскрипций пока нет</option>
+          )}
+          {transcripts.map((transcript) => (
+            <option key={transcript.id} value={transcript.id}>
+              {transcript.id} · редакция {transcript.revision} · реплик{' '}
+              {transcript.segments.length}
+            </option>
+          ))}
+        </select>
+        <label>
+          <input
+            type="checkbox"
+            checked={burnCaptions}
+            disabled={pending || transcripts.length === 0}
+            onChange={(event) => setBurnCaptions(event.target.checked)}
+          />{' '}
+          Вшить выбранные титры в MP4
+        </label>
+        {captionLoadError && <p className="error">{captionLoadError}</p>}
+        <button
+          type="submit"
+          disabled={
+            pending ||
+            !sourceArtifactId ||
+            (burnCaptions && !selectedTranscript)
+          }
+        >
           {pending ? 'Экспортируем MP4 в фоне…' : 'Экспортировать MP4'}
         </button>
       </form>
@@ -306,6 +394,7 @@ export function App() {
   const [clipBusy, setClipBusy] = useState(false);
   const [clipError, setClipError] = useState('');
   const [clipResult, setClipResult] = useState<ClipResultView | null>(null);
+  const [transcriptRefreshToken, setTranscriptRefreshToken] = useState(0);
 
   function resetIntake(): void {
     setArtifacts([]);
@@ -929,6 +1018,7 @@ export function App() {
               workId={work.id}
               csrfToken={session.csrfToken}
               videos={videoArtifacts}
+              transcriptRefreshToken={transcriptRefreshToken}
               onAccepted={(result) =>
                 setArtifacts((current) =>
                   current.some(({ link }) => link.id === result.link.id)
@@ -1061,6 +1151,9 @@ export function App() {
             workId={work.id}
             csrfToken={session.csrfToken}
             artifacts={artifacts}
+            onChanged={() =>
+              setTranscriptRefreshToken((current) => current + 1)
+            }
           />
         </section>
       )}

@@ -1266,6 +1266,7 @@ async function bootstrap(): Promise<void> {
         }),
       markActive: markTemporaryPathActive,
     },
+    transcripts,
   );
   const uploads = new ChunkedUploadService(
     new SqlUploadSessionRepository(db),

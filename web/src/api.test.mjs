@@ -439,6 +439,7 @@ test('manual render posts millisecond bounds and exposes an explicit download UR
     startMs: 10_000,
     endMs: 40_000,
     profile: 'vertical-1080-v1',
+    captions: { transcriptId: 'transcript-1', revision: 3 },
     idempotencyKey: 'manual-1',
   };
   const api = new ClipFlowApi(async (path, init) => {
