@@ -53,6 +53,38 @@ async function grayFrame(
   return result.stdout;
 }
 
+async function rgbFrame(
+  path: string,
+  width: number,
+  height: number,
+): Promise<Buffer> {
+  const result = await runBoundedProcess(
+    'ffmpeg',
+    [
+      '-v',
+      'error',
+      '-i',
+      path,
+      '-map',
+      '0:v:0',
+      '-frames:v',
+      '1',
+      '-pix_fmt',
+      'rgb24',
+      '-f',
+      'rawvideo',
+      'pipe:1',
+    ],
+    {
+      maxStdoutBytes: width * height * 3 + 1024,
+      maxStderrBytes: 64 * 1024,
+    },
+  );
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stdout.length, width * height * 3);
+  return result.stdout;
+}
+
 function brightPixels(frame: Buffer): number {
   let count = 0;
   for (const value of frame) if (value > 100) count += 1;
@@ -390,6 +422,105 @@ test('renders rotated SAR media with an undistorted square marker', async () => 
       Math.min(...points.map(([, y]) => y)) +
       1;
     assert.ok(Math.abs(width - height) <= 8, `marker=${width}x${height}`);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('cover keeps focused grid points centered, proportional, and edge-to-edge in both profiles', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'clipflow-render-cover-'));
+  const source = join(directory, 'grid.mp4');
+  const leftOutput = join(directory, 'left.mp4');
+  const rightOutput = join(directory, 'right.mp4');
+  const executor = new FfmpegExecutor();
+  const probe = new FfprobeMediaProbe();
+  try {
+    await executor.run([
+      '-hide_banner',
+      '-nostdin',
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=red:size=640x360:rate=30,drawbox=x=320:y=0:w=320:h=360:color=blue:t=fill,drawbox=x=108:y=160:w=40:h=40:color=lime:t=fill,drawbox=x=492:y=160:w=40:h=40:color=lime:t=fill',
+      '-t',
+      '1',
+      '-an',
+      '-c:v',
+      'libx264',
+      '-pix_fmt',
+      'yuv420p',
+      source,
+    ]);
+    const renderer = new FfmpegClipRenderer(executor, probe);
+    await renderer.render({
+      inputPath: source,
+      outputPath: leftOutput,
+      startMs: 0,
+      endMs: 1000,
+      profile: 'vertical-360-preview',
+      layout: { kind: 'cover', focusX: 0.2, focusY: 0.5, zoom: 1 },
+    });
+    await renderer.render({
+      inputPath: source,
+      outputPath: rightOutput,
+      startMs: 0,
+      endMs: 1000,
+      profile: 'vertical-1080-v1',
+      layout: { kind: 'cover', focusX: 0.8, focusY: 0.5, zoom: 2 },
+    });
+
+    const markerWidths: number[] = [];
+    for (const [path, width, height, expectBlue] of [
+      [leftOutput, 360, 640, false],
+      [rightOutput, 1080, 1920, true],
+    ] as const) {
+      const frame = await rgbFrame(path, width, height);
+      const pixel = (x: number, y: number) => {
+        const offset = (y * width + x) * 3;
+        return [frame[offset], frame[offset + 1], frame[offset + 2]];
+      };
+      const center = pixel(width / 2, height / 2);
+      assert.ok(
+        center[1] > 150 && center[0] < 100 && center[2] < 100,
+        `path=${path} center=${center}`,
+      );
+      const topEdge = pixel(width / 2, 8);
+      const bottomEdge = pixel(width / 2, height - 9);
+      for (const edge of [topEdge, bottomEdge]) {
+        assert.ok(Math.max(...edge) - Math.min(...edge) > 80, `edge=${edge}`);
+        assert.ok(edge[2] > edge[0] * 1.5 === expectBlue, `edge=${edge}`);
+      }
+
+      const greenPoints: Array<[number, number]> = [];
+      for (let y = height * 0.25; y < height * 0.75; y++) {
+        for (let x = width * 0.25; x < width * 0.75; x++) {
+          const [red, green, blue] = pixel(x, y);
+          if (green > 150 && red < 120 && blue < 120) greenPoints.push([x, y]);
+        }
+      }
+      assert.ok(greenPoints.length > 100);
+      const bounds = greenPoints.reduce(
+        ([minX, minY, maxX, maxY], [x, y]) => [
+          Math.min(minX, x),
+          Math.min(minY, y),
+          Math.max(maxX, x),
+          Math.max(maxY, y),
+        ],
+        [width, height, 0, 0],
+      );
+      const markerWidth = bounds[2] - bounds[0] + 1;
+      const markerHeight = bounds[3] - bounds[1] + 1;
+      assert.ok(
+        Math.abs(markerWidth - markerHeight) <= 8,
+        `marker=${markerWidth}x${markerHeight}`,
+      );
+      markerWidths.push(markerWidth / width);
+    }
+    assert.ok(
+      Math.abs(markerWidths[1] / markerWidths[0] - 2) < 0.15,
+      `normalized marker widths=${markerWidths}`,
+    );
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
