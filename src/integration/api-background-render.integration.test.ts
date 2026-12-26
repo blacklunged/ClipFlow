@@ -260,4 +260,119 @@ test('background render accepts a durable request and exposes status by run ID',
     ((await conflict.json()) as { code?: string; message?: string }).code,
     'IDEMPOTENCY_CONFLICT',
   );
+
+  const importedResponse = await fetch(
+    `${base}/api/v1/works/${work.id}/transcripts/import`,
+    {
+      method: 'POST',
+      headers: reopenedSession.jsonHeaders,
+      body: JSON.stringify({
+        format: 'srt',
+        content: '1\n00:00:00,100 --> 00:00:00,900\nПривет, мир!\n',
+        timeBase: 'source',
+        audioArtifactId: sourceArtifactId,
+      }),
+    },
+  );
+  await expectStatus(importedResponse, 201, 'import captions for render');
+  const transcript = (await importedResponse.json()) as {
+    id: string;
+    revision: number;
+  };
+  const captionedInput = {
+    ...input,
+    idempotencyKey: 'api-background-render-captions',
+    captions: { transcriptId: transcript.id, revision: transcript.revision },
+  };
+  const captionedAcceptedResponse = await fetch(renderPath, {
+    method: 'POST',
+    headers: asyncHeaders,
+    body: JSON.stringify(captionedInput),
+  });
+  await expectStatus(
+    captionedAcceptedResponse,
+    202,
+    'accept captioned background render',
+  );
+  const captionedAccepted = (await captionedAcceptedResponse.json()) as {
+    runId: string;
+    statusUrl: string;
+  };
+  let captionedRun:
+    | {
+        status: string;
+        steps: Array<{
+          acceptedResultRef: { id: string; revision: number } | null;
+          latestAttempt: { failureCode: string | null } | null;
+        }>;
+      }
+    | undefined;
+  const captionedDeadline =
+    Date.now() + (Number.isFinite(timeoutMs) ? timeoutMs : 30_000);
+  while (Date.now() < captionedDeadline) {
+    const status = await fetch(`${base}${captionedAccepted.statusUrl}`, {
+      headers: reopenedSession.cookieHeaders,
+    });
+    await expectStatus(status, 200, 'read captioned background render');
+    captionedRun = (await status.json()) as typeof captionedRun;
+    if (
+      captionedRun?.status === 'succeeded' ||
+      captionedRun?.status === 'failed' ||
+      captionedRun?.status === 'cancelled'
+    )
+      break;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  assert.equal(
+    captionedRun?.status,
+    'succeeded',
+    `captioned render did not finish: ${JSON.stringify(captionedRun)}`,
+  );
+  const captionedRef = captionedRun?.steps[0]?.acceptedResultRef;
+  assert.ok(captionedRef);
+  assert.notEqual(captionedRef.id, resultRef.id);
+
+  const captionedArtifactResponse = await fetch(
+    `${base}/api/v1/artifacts/${captionedRef.id}`,
+    { headers: reopenedSession.cookieHeaders },
+  );
+  await expectStatus(captionedArtifactResponse, 200, 'read captioned artifact');
+  const captionedArtifact = (await captionedArtifactResponse.json()) as {
+    sha256: string;
+    link: {
+      metadata: {
+        captions?: { transcriptId: string; revision: number };
+      };
+    };
+  };
+  assert.deepEqual(captionedArtifact.link.metadata.captions, {
+    transcriptId: transcript.id,
+    revision: transcript.revision,
+  });
+  assert.notEqual(captionedArtifact.sha256, artifact.sha256);
+
+  const repeatedCaptioned = await fetch(renderPath, {
+    method: 'POST',
+    headers: { ...reopenedSession.jsonHeaders, Prefer: 'respond-async' },
+    body: JSON.stringify(captionedInput),
+  });
+  await expectStatus(repeatedCaptioned, 202, 'repeat captioned render');
+  assert.equal(
+    ((await repeatedCaptioned.json()) as { runId: string }).runId,
+    captionedAccepted.runId,
+  );
+  const captionedConflict = await fetch(renderPath, {
+    method: 'POST',
+    headers: { ...reopenedSession.jsonHeaders, Prefer: 'respond-async' },
+    body: JSON.stringify({ ...captionedInput, captions: undefined }),
+  });
+  await expectStatus(
+    captionedConflict,
+    409,
+    'reject changed caption selection',
+  );
+  assert.equal(
+    ((await captionedConflict.json()) as { code?: string }).code,
+    'IDEMPOTENCY_CONFLICT',
+  );
 });

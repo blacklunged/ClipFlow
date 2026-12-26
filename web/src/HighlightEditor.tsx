@@ -9,6 +9,7 @@ import {
   type SourceWindowPreviewView,
   type WorkArtifactView,
 } from './api.js';
+import type { CaptionSceneSeek } from './captions.js';
 import {
   formatTimecodeMs,
   type HighlightDraft,
@@ -196,10 +197,12 @@ export function HighlightEditor({
   workId,
   csrfToken,
   videos,
+  seekRequest,
 }: {
   workId: string;
   csrfToken: string;
   videos: WorkArtifactView[];
+  seekRequest?: CaptionSceneSeek | null;
 }) {
   const [initialVideos] = useState(() => videos);
   const [stored] = useState(() => readStoredDraft(workId));
@@ -226,6 +229,7 @@ export function HighlightEditor({
   >(null);
   const [sourceWindowError, setSourceWindowError] = useState('');
   const [sourceWindowNotice, setSourceWindowNotice] = useState('');
+  const [captionPreviewSourceId, setCaptionPreviewSourceId] = useState('');
   const [frame, setFrame] = useState<DisplayedFrame | null>(null);
   const [frameBusy, setFrameBusy] = useState(false);
   const [thumbnail, setThumbnail] = useState<DisplayedThumbnail | null>(null);
@@ -243,10 +247,14 @@ export function HighlightEditor({
   const previewControllerRef = useRef<SourceWindowController | null>(null);
   const previewOperationRef = useRef(0);
   const programmaticSeekRef = useRef(false);
+  const handledSeekRequestRef = useRef(0);
 
   const selectedScene = scenes.find((scene) => scene.id === selectedId);
   const sourceVideo = videos.find(
     (item) => item.artifact.id === draft.sourceArtifactId,
+  );
+  const captionPreviewVideo = videos.find(
+    (item) => item.artifact.id === captionPreviewSourceId,
   );
   const parsedStart = parseTimecodeMs(draft.startMs);
   const parsedEnd = parseTimecodeMs(draft.endMs);
@@ -388,6 +396,22 @@ export function HighlightEditor({
   );
 
   useEffect(() => {
+    if (!seekRequest || handledSeekRequestRef.current >= seekRequest.requestId)
+      return;
+    const target = videos.find(
+      (item) => item.artifact.id === seekRequest.sourceArtifactId,
+    );
+    if (!target) {
+      setError(
+        'Видеоисточник реплики не найден среди записей для разметки сцены.',
+      );
+      return;
+    }
+    handledSeekRequestRef.current = seekRequest.requestId;
+    void openCaptionSeek(target, seekRequest.startMs);
+  }, [seekRequest, videos]);
+
+  useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.ctrlKey || event.metaKey || event.altKey) return;
       if (isEditableTarget(event.target)) return;
@@ -395,6 +419,11 @@ export function HighlightEditor({
       if (!action) return;
       const player = playerRef.current;
       if (!player || !sourceWindow) return;
+      if (
+        captionPreviewSourceId &&
+        captionPreviewSourceId !== draft.sourceArtifactId
+      )
+        return;
       event.preventDefault();
       const positionMs = Math.round(
         absoluteSourceMs(sourceWindow.offsetMs, player.currentTime * 1000),
@@ -417,7 +446,7 @@ export function HighlightEditor({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [draft, sourceWindow]);
+  }, [captionPreviewSourceId, draft, sourceWindow]);
 
   function applyBoundary(field: 'startMs' | 'endMs', value: string): void {
     const next = { ...draft, [field]: value };
@@ -460,6 +489,7 @@ export function HighlightEditor({
     setSourceWindowContentUrl(null);
     setSourceWindowError('');
     setSourceWindowNotice('');
+    setCaptionPreviewSourceId('');
   }
 
   function clearFrames(): void {
@@ -676,6 +706,94 @@ export function HighlightEditor({
     } finally {
       if (operation === previewOperationRef.current)
         setSourceWindowContentBusy(false);
+    }
+  }
+
+  async function openCaptionSeek(
+    target: WorkArtifactView,
+    sourceMs: number,
+  ): Promise<void> {
+    const durationMs = artifactDurationMs(target);
+    if (durationMs === null) {
+      setError('У видеоисточника реплики неизвестна длительность.');
+      return;
+    }
+    if (
+      !Number.isSafeInteger(sourceMs) ||
+      sourceMs < 0 ||
+      sourceMs >= durationMs
+    ) {
+      setError('Время реплики выходит за границы видеоисточника.');
+      return;
+    }
+
+    const range = {
+      startMs: sourceMs,
+      endMs: Math.min(durationMs, sourceMs + CONTEXT_MS),
+    };
+    const context = sourceWindowContextKey({
+      sourceArtifactId: target.artifact.id,
+      sourceDurationMs: durationMs,
+      startMs: range.startMs,
+      punchlineMs: null,
+      endMs: range.endMs,
+    });
+
+    clearFrames();
+    clearThumbnails();
+    cancelWindowPreview();
+    setCaptionPreviewSourceId(target.artifact.id);
+    setCursorMs(sourceMs);
+    setMessage(
+      `Переход к реплике: ${formatTimecodeMs(sourceMs)}. Поля сцены не изменены.`,
+    );
+
+    const operation = previewOperationRef.current;
+    setSourceWindowBusy(true);
+    try {
+      let controller = previewControllerRef.current;
+      if (!controller) {
+        controller = createSourceWindowController(client, workId, csrfToken);
+        previewControllerRef.current = controller;
+      }
+      controller.setContext(context);
+      const prepared = await controller.prepare(
+        {
+          sourceArtifactId: target.artifact.id,
+          startMs: range.startMs,
+          endMs: range.endMs,
+          profile: SOURCE_WINDOW_PROFILE,
+        },
+        context,
+      );
+      if (operation !== previewOperationRef.current || !prepared.applied)
+        return;
+      setSourceWindowKey(prepared.key);
+      setSourceWindow(prepared.preview);
+      setSourceWindowBusy(false);
+      setSourceWindowContentBusy(true);
+
+      const loaded = await controller.loadContent(
+        prepared.key,
+        prepared.preview,
+        context,
+      );
+      if (operation !== previewOperationRef.current || !loaded.applied) return;
+      setSourceWindowContentUrl(loaded.url);
+      setSourceWindowNotice(
+        loaded.reused
+          ? `Окно реплики взято из локального кеша: ${formatBytes(prepared.preview.sizeBytes)}.`
+          : `Окно реплики загружено: ${formatBytes(prepared.preview.sizeBytes)}.`,
+      );
+    } catch (seekError) {
+      if (operation !== previewOperationRef.current) return;
+      setSourceWindowContentUrl(null);
+      setSourceWindowError(previewErrorMessage(seekError));
+    } finally {
+      if (operation === previewOperationRef.current) {
+        setSourceWindowBusy(false);
+        setSourceWindowContentBusy(false);
+      }
     }
   }
 
@@ -1060,6 +1178,33 @@ export function HighlightEditor({
                 фактические метаданные; байты загружаются только отдельным явным
                 действием.
               </p>
+              {captionPreviewVideo && (
+                <p className="notice">
+                  {captionPreviewVideo.artifact.id !==
+                  draft.sourceArtifactId ? (
+                    <>
+                      Открыт источник реплики{' '}
+                      <strong>{captionPreviewVideo.link.filename}</strong>. Поля
+                      и выбранная сцена не изменены.{' '}
+                    </>
+                  ) : (
+                    'Открыто время реплики. Поля сцены не изменены. '
+                  )}
+                  {captionPreviewVideo.artifact.id !==
+                    draft.sourceArtifactId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (effectiveScene)
+                          void prepareSourceWindow(windowKind);
+                        else resetWindowView();
+                      }}
+                    >
+                      Вернуться к сцене
+                    </button>
+                  )}
+                </p>
+              )}
               <div className="actions">
                 <button
                   type="button"

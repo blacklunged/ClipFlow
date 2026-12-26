@@ -38,16 +38,25 @@ import {
   sourceUrlKey,
   sourceUrlKeyId,
 } from './config.js';
+import {
+  type PreviewDirection,
+  SOURCE_WINDOW_PROFILE,
+} from './contracts/preview.js';
+import {
+  parseCreateRemoteSourceRequest,
+  parseReplaceRemoteSourceRequest,
+  SourceRequestError,
+} from './contracts/source.js';
 import { sendPreviewBytes } from './infrastructure/http/range-stream.js';
 import { HttpsSourceUrlNormalizer } from './infrastructure/http/source-url.js';
 import { ClipyyyAdapter } from './infrastructure/media/clipyyy-adapter.js';
 import { FfmpegClipRenderer } from './infrastructure/media/ffmpeg-clip-renderer.js';
 import { FfmpegDecoder } from './infrastructure/media/ffmpeg-decoder.js';
-import { FfmpegExactFrameExtractor } from './infrastructure/media/ffmpeg-frame-extractor.js';
 import {
   FfmpegExecutionError,
   FfmpegExecutor,
 } from './infrastructure/media/ffmpeg-executor.js';
+import { FfmpegExactFrameExtractor } from './infrastructure/media/ffmpeg-frame-extractor.js';
 import { FfmpegSilenceDetector } from './infrastructure/media/ffmpeg-silence-detector.js';
 import { FfmpegSourcePreview } from './infrastructure/media/ffmpeg-source-preview.js';
 import { FfmpegSourceWindow } from './infrastructure/media/ffmpeg-source-window.js';
@@ -79,6 +88,21 @@ import {
   WorkRenderError,
   WorkRenderService,
 } from './modules/clips/render/work-render.js';
+import {
+  type HighlightFrameContext,
+  type HighlightFrameDirection,
+  HighlightFrameError,
+  type HighlightFrameExtractor,
+  HighlightFrameService,
+} from './modules/highlights/frames.js';
+import type { HighlightSourceInfo } from './modules/highlights/repository.js';
+import {
+  type CreateHighlightInput,
+  HighlightRevisionConflict,
+  HighlightService,
+  HighlightServiceError,
+  type UpdateHighlightInput,
+} from './modules/highlights/service.js';
 import { BackgroundCopyService } from './modules/pipeline/background-copy.js';
 import { BackgroundRenderService } from './modules/pipeline/background-render.js';
 import { WorkExchange } from './modules/pipeline/exchange.js';
@@ -92,25 +116,15 @@ import {
   WorkRepository,
 } from './modules/pipeline/work.js';
 import {
-  HighlightFrameError,
-  type HighlightFrameContext,
-  type HighlightFrameExtractor,
-  HighlightFrameService,
-  type HighlightFrameDirection,
-} from './modules/highlights/frames.js';
-import type { HighlightSourceInfo } from './modules/highlights/repository.js';
-import {
-  HighlightRevisionConflict,
-  HighlightService,
-  HighlightServiceError,
-  type CreateHighlightInput,
-  type UpdateHighlightInput,
-} from './modules/highlights/service.js';
-import {
   type AcceptedObject,
   LocalAcceptedObjects,
   ObjectError,
 } from './modules/sources/accepted-object.js';
+import { GenericHttpsDirectAdapter } from './modules/sources/adapters/generic-https-direct.js';
+import {
+  UnknownServiceAdapter,
+  UnsupportedPageAdapter,
+} from './modules/sources/adapters/unsupported-page.js';
 import {
   ChunkedUploadService,
   UploadError,
@@ -131,40 +145,28 @@ import {
   MediaValidationError,
   RoleMediaValidator,
 } from './modules/sources/media-validator.js';
-import {
-  S3ImportError,
-  type S3ImportResult,
-  S3MediaImporter,
-  S3SourceError,
-} from './modules/sources/s3-import.js';
-import { GenericHttpsDirectAdapter } from './modules/sources/adapters/generic-https-direct.js';
-import {
-  UnknownServiceAdapter,
-  UnsupportedPageAdapter,
-} from './modules/sources/adapters/unsupported-page.js';
-import {
-  parseCreateRemoteSourceRequest,
-  parseReplaceRemoteSourceRequest,
-  SourceRequestError,
-} from './contracts/source.js';
+import { PreviewError } from './modules/sources/previews/preview-error.js';
+import { SourcePreviewService } from './modules/sources/previews/source-preview-service.js';
+import { SourceWindowService } from './modules/sources/previews/source-window-service.js';
 import {
   RemoteSourceError,
   RemoteSourceService,
   SourceAdapterRegistry,
   SourceRevisionConflict,
 } from './modules/sources/remote-source.js';
-import { StageError } from './modules/sources/stage-object.js';
 import {
-  type PreviewDirection,
-  SOURCE_WINDOW_PROFILE,
-} from './contracts/preview.js';
-import { PreviewError } from './modules/sources/previews/preview-error.js';
-import { SourcePreviewService } from './modules/sources/previews/source-preview-service.js';
-import { SourceWindowService } from './modules/sources/previews/source-window-service.js';
+  S3ImportError,
+  type S3ImportResult,
+  S3MediaImporter,
+  S3SourceError,
+} from './modules/sources/s3-import.js';
+import { StageError } from './modules/sources/stage-object.js';
 import type {
   MediaRole,
   WorkArtifact,
 } from './modules/sources/work-artifacts.js';
+import { TranscriptionError } from './modules/transcription/errors.js';
+import { TranscriptionService } from './modules/transcription/service.js';
 
 function mapDomainError(error: unknown): never {
   if (error instanceof PreviewError) {
@@ -266,6 +268,33 @@ function mapDomainError(error: unknown): never {
     )
       throw new UnprocessableEntityException(payload);
     throw new BadGatewayException(payload);
+  }
+  if (error instanceof TranscriptionError) {
+    const payload = {
+      message: error.code,
+      code: error.code,
+      ...(error.field ? { field: error.field } : {}),
+      ...(error.details ?? {}),
+    };
+    if (
+      error.code === 'WORK_NOT_FOUND' ||
+      error.code === 'SOURCE_NOT_FOUND' ||
+      error.code === 'TRANSCRIPT_NOT_FOUND'
+    )
+      throw new NotFoundException(payload);
+    if (error.code === 'TRANSCRIPT_REVISION_CONFLICT')
+      throw new ConflictException(payload);
+    if (
+      [
+        'UNTIMED_TEXT',
+        'INVALID_TIME_RANGE',
+        'EMPTY_TRANSCRIPT',
+        'CAPTION_TOO_WIDE',
+        'CAPTIONS_EMPTY_IN_RANGE',
+      ].includes(error.code)
+    )
+      throw new UnprocessableEntityException(payload);
+    throw new BadRequestException(payload);
   }
   if (error instanceof WorkRenderError) {
     const payload = {
@@ -417,6 +446,19 @@ function contentDisposition(
     (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`,
   );
   return `${kind}; filename="${safeDownloadName(filename)}"; filename*=UTF-8''${encoded}`;
+}
+
+function optionalQueryInteger(
+  value: unknown,
+  field: string,
+): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || !/^\d+$/.test(value))
+    throw new BadRequestException(`${field} must be a non-negative integer`);
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed))
+    throw new BadRequestException(`${field} must be a safe integer`);
+  return parsed;
 }
 
 function parseBooleanEnv(
@@ -684,6 +726,8 @@ class WorksController {
     @Inject('HIGHLIGHTS') private readonly highlights: HighlightService,
     @Inject('HIGHLIGHT_FRAMES')
     private readonly highlightFrames: HighlightFrameService,
+    @Inject('TRANSCRIPTS')
+    private readonly transcripts: TranscriptionService,
     @Optional()
     @Inject('S3_IMPORTER')
     private readonly s3: S3MediaImporter | null,
@@ -876,6 +920,111 @@ class WorksController {
       return await this.highlights.importCollection(id, actorId, value, {
         ...(sourceArtifactId === undefined ? {} : { sourceArtifactId }),
       });
+    } catch (error) {
+      mapDomainError(error);
+    }
+  }
+
+  @Get(':id/transcripts')
+  async listTranscripts(
+    @Req() request: IncomingMessage,
+    @Param('id') id: string,
+  ) {
+    const { actorId } = this.session.require(request);
+    try {
+      return await this.transcripts.list(id, actorId);
+    } catch (error) {
+      mapDomainError(error);
+    }
+  }
+
+  @Post(':id/transcripts/import')
+  async importTranscript(
+    @Req() request: IncomingMessage,
+    @Param('id') id: string,
+    @Body() body: unknown,
+  ) {
+    const { actorId } = this.session.require(request, true);
+    try {
+      return await this.transcripts.import(id, actorId, body);
+    } catch (error) {
+      mapDomainError(error);
+    }
+  }
+
+  @Patch(':id/transcripts/:transcriptId')
+  async updateTranscript(
+    @Req() request: IncomingMessage,
+    @Param('id') id: string,
+    @Param('transcriptId') transcriptId: string,
+    @Body() body: unknown,
+  ) {
+    const { actorId } = this.session.require(request, true);
+    try {
+      return await this.transcripts.update(id, actorId, transcriptId, body);
+    } catch (error) {
+      mapDomainError(error);
+    }
+  }
+
+  @Get(':id/transcripts/:transcriptId/export')
+  async exportTranscript(
+    @Req() request: IncomingMessage,
+    @Res() response: ServerResponse,
+    @Param('id') id: string,
+    @Param('transcriptId') transcriptId: string,
+    @Query() query: Record<string, unknown>,
+  ): Promise<void> {
+    const { actorId } = this.session.require(request);
+    const format = typeof query.format === 'string' ? query.format : 'srt';
+    const revision = optionalQueryInteger(query.revision, 'revision');
+    const startMs = optionalQueryInteger(query.startMs, 'startMs');
+    const endMs = optionalQueryInteger(query.endMs, 'endMs');
+    try {
+      const exported = await this.transcripts.export(
+        id,
+        actorId,
+        transcriptId,
+        format,
+        { revision, startMs, endMs },
+      );
+      response.setHeader(
+        'Content-Type',
+        exported.format === 'ass'
+          ? 'text/x-ssa; charset=utf-8'
+          : 'application/x-subrip; charset=utf-8',
+      );
+      response.setHeader(
+        'Content-Disposition',
+        contentDisposition(
+          'attachment',
+          `transcript-${transcriptId}-r${exported.revision}.${exported.format}`,
+        ),
+      );
+      response.end(exported.content);
+    } catch (error) {
+      mapDomainError(error);
+    }
+  }
+
+  @Get(':id/transcripts/:transcriptId')
+  async getTranscript(
+    @Req() request: IncomingMessage,
+    @Param('id') id: string,
+    @Param('transcriptId') transcriptId: string,
+    @Query('revision') revisionText?: string,
+  ) {
+    const { actorId } = this.session.require(request);
+    let revision: number | undefined;
+    if (revisionText !== undefined) {
+      if (!/^\d+$/.test(revisionText))
+        throw new BadRequestException('revision must be a positive integer');
+      revision = Number(revisionText);
+      if (!Number.isSafeInteger(revision) || revision < 1)
+        throw new BadRequestException('revision must be a positive integer');
+    }
+    try {
+      return await this.transcripts.get(id, actorId, transcriptId, revision);
     } catch (error) {
       mapDomainError(error);
     }
@@ -1702,6 +1851,7 @@ async function bootstrap(): Promise<void> {
     works,
     highlightSources,
   );
+  const transcripts = new TranscriptionService(works, links);
   const renders = new WorkRenderService(
     new FfmpegClipRenderer(executor, probe),
     new Mp4QualityChecker(
@@ -1722,6 +1872,7 @@ async function bootstrap(): Promise<void> {
         }),
       markActive: markTemporaryPathActive,
     },
+    transcripts,
   );
   const uploads = new ChunkedUploadService(
     new SqlUploadSessionRepository(db),
@@ -1821,6 +1972,7 @@ async function bootstrap(): Promise<void> {
       { provide: 'HIGHLIGHT_FRAMES', useValue: highlightFrames },
       { provide: 'PREVIEWS', useValue: previews },
       { provide: 'SOURCE_WINDOWS', useValue: sourceWindows },
+      { provide: 'TRANSCRIPTS', useValue: transcripts },
       ...(s3Importer ? [{ provide: 'S3_IMPORTER', useValue: s3Importer }] : []),
     ],
   })

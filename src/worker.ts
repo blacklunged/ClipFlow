@@ -44,6 +44,7 @@ import { MediaIntake } from './modules/sources/media-intake.js';
 import { RoleMediaValidator } from './modules/sources/media-validator.js';
 import { RemoteFileImporter } from './modules/sources/remote-file-import.js';
 import { ResumableObjectStager } from './modules/sources/resumable-object-stager.js';
+import { TranscriptionService } from './modules/transcription/service.js';
 
 const databaseUrl = process.env.DATABASE_URL?.trim();
 if (!databaseUrl)
@@ -162,6 +163,7 @@ const uploads = new ChunkedUploadService(
 );
 const executor = new FfmpegExecutor(ffmpegBin);
 const mediaResources = getDefaultMediaResourceManager();
+const transcripts = new TranscriptionService(works, links);
 const renders = new WorkRenderService(
   new FfmpegClipRenderer(executor, probe, mediaResources),
   new Mp4QualityChecker(
@@ -182,6 +184,7 @@ const renders = new WorkRenderService(
       }),
     markActive: markTemporaryPathActive,
   },
+  transcripts,
 );
 const copy = new BackgroundCopyHandler(db, uploads);
 const render = new BackgroundRenderHandler(db, renders);

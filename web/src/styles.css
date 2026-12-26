@@ -205,6 +205,32 @@ button:disabled {
   min-height: 1.5em;
   color: #31546c;
 }
+.notice {
+  border: 1px solid #d6e4ef;
+  border-radius: 8px;
+  background: #f5f9fc;
+  padding: 10px 12px;
+  font-size: 14px;
+}
+.caption-search {
+  margin-top: 16px;
+}
+.caption-match-list {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+}
+.caption-match {
+  display: grid;
+  gap: 4px;
+  text-align: left;
+  color: #17212b;
+  background: #f8fafc;
+  border-color: #cbd6df;
+}
+.caption-match span {
+  white-space: pre-wrap;
+}
 .highlight-editor {
   display: grid;
   gap: 18px;

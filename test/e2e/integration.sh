@@ -269,6 +269,10 @@ TEST_API_URL="http://127.0.0.1:${api_port}" \
   TEST_VFR_FIXTURE="$fixture_dir/vfr.mp4" \
   node --test dist/integration/api-highlights.integration.test.js
 TEST_API_URL="http://127.0.0.1:${api_port}" \
+  TEST_OPERATOR_TOKEN=local-integration-token \
+  TEST_AUDIO_FIXTURE="$fixture_dir/audio.wav" \
+  node --test dist/integration/api-transcripts.integration.test.js
+TEST_API_URL="http://127.0.0.1:${api_port}" \
   TEST_DATABASE_URL="$database_url" \
   TEST_OPERATOR_TOKEN=local-integration-token \
   TEST_MEDIA_FIXTURE="$fixture_dir/full.mp4" \

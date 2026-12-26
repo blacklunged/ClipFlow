@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -15,7 +15,7 @@ import {
   RenderValidationError,
   validateRenderRequest,
 } from './clip-renderer.js';
-import { WorkRenderService } from './work-render.js';
+import { WorkRenderError, WorkRenderService } from './work-render.js';
 
 const probe = {
   formatName: 'mov,mp4',
@@ -96,6 +96,18 @@ test('rejects invalid render boundaries', async () => {
     (error: unknown) =>
       error instanceof RenderValidationError && error.field === 'startMs',
   );
+  await assert.throws(
+    () =>
+      validateRenderRequest({
+        inputPath: 'x',
+        outputPath: 'y',
+        startMs: 0,
+        endMs: 2,
+        subtitlePath: ' ',
+      }),
+    (error: unknown) =>
+      error instanceof RenderValidationError && error.field === 'subtitlePath',
+  );
 });
 
 test('queues a second render instead of rejecting it as busy', async () => {
@@ -138,11 +150,22 @@ test('queues a second render instead of rejecting it as busy', async () => {
     const started = new Promise<void>((resolve) => {
       firstStarted = resolve;
     });
+    const renderRequests: Array<{
+      subtitlePath?: string;
+      startMs: number;
+    }> = [];
     const renderer = {
       render: async (request: {
         outputPath: string;
         startMs: number;
+        subtitlePath?: string;
       }): Promise<void> => {
+        renderRequests.push(request);
+        if (request.subtitlePath)
+          assert.match(
+            await readFile(request.subtitlePath, 'utf8'),
+            /\[Script Info\]/,
+          );
         order.push(request.startMs === 0 ? 'first' : 'second');
         if (order.length === 1) {
           firstStarted();
@@ -166,29 +189,34 @@ test('queues a second render instead of rejecting it as busy', async () => {
       },
       findings: [],
     };
+    const acceptedMetadata: Array<Record<string, unknown>> = [];
     const intake = {
-      accept: async (input: { metadata?: Record<string, unknown> }) => ({
-        artifact: {
-          id: 'clip-1',
-          storageKey: join(root, 'clip-1.mp4'),
-          sizeBytes: 8,
-          sha256: 'b'.repeat(64),
-        },
-        link: {
-          id: 'clip-link',
-          workId: 'work-1',
-          artifactId: 'clip-1',
-          role: 'clip',
-          origin: 'render',
-          originRef: 'render:run:test',
-          filename: 'render.mp4',
-          actorId: 'actor-1',
-          metadata: input.metadata ?? {},
-          createdAt: new Date().toISOString(),
-        },
-        metadata: input.metadata ?? {},
-        reused: false,
-      }),
+      accept: async (input: { metadata?: Record<string, unknown> }) => {
+        const metadata = input.metadata ?? {};
+        acceptedMetadata.push(metadata);
+        return {
+          artifact: {
+            id: 'clip-1',
+            storageKey: join(root, 'clip-1.mp4'),
+            sizeBytes: 8,
+            sha256: 'b'.repeat(64),
+          },
+          link: {
+            id: 'clip-link',
+            workId: 'work-1',
+            artifactId: 'clip-1',
+            role: 'clip',
+            origin: 'render',
+            originRef: 'render:run:test',
+            filename: 'render.mp4',
+            actorId: 'actor-1',
+            metadata,
+            createdAt: new Date().toISOString(),
+          },
+          metadata,
+          reused: false,
+        };
+      },
     } as unknown as MediaIntake;
     let resourceTail = Promise.resolve();
     const resources = {
@@ -208,6 +236,16 @@ test('queues a second render instead of rejecting it as busy', async () => {
       cleanup: async () => undefined,
       markActive: () => () => undefined,
     };
+    const captionCalls: unknown[] = [];
+    const captions = {
+      export: async (...args: unknown[]) => {
+        captionCalls.push(args);
+        return {
+          content: '[Script Info]\n  \n',
+          cues: [{ startMs: 0, endMs: 500, text: 'Привет' }],
+        };
+      },
+    };
     const service = new WorkRenderService(
       renderer,
       { inspect: async () => quality },
@@ -216,12 +254,24 @@ test('queues a second render instead of rejecting it as busy', async () => {
       intake,
       join(root, 'staging'),
       resources,
+      captions,
+    );
+    await assert.rejects(
+      service.render('work-1', 'actor-1', {
+        sourceArtifactId: 'video-1',
+        startMs: 0,
+        endMs: 500,
+        captions: { transcriptId: ' ', revision: 1 },
+      }),
+      (error: unknown) =>
+        error instanceof WorkRenderError && error.code === 'INVALID_REQUEST',
     );
     const first = service.render('work-1', 'actor-1', {
       sourceArtifactId: 'video-1',
       startMs: 0,
       endMs: 500,
       profile: 'vertical-360-preview',
+      captions: { transcriptId: 'transcript-1', revision: 2 },
     });
     await started;
     const second = service.render('work-1', 'actor-1', {
@@ -240,6 +290,21 @@ test('queues a second render instead of rejecting it as busy', async () => {
     releaseFirst();
     await Promise.all([first, second]);
     assert.deepEqual(order, ['first', 'second']);
+    assert.deepEqual(captionCalls, [
+      [
+        'work-1',
+        'actor-1',
+        'transcript-1',
+        'ass',
+        { revision: 2, startMs: 0, endMs: 500 },
+      ],
+    ]);
+    assert.deepEqual(acceptedMetadata[0]?.captions, {
+      transcriptId: 'transcript-1',
+      revision: 2,
+    });
+    assert.match(renderRequests[0]?.subtitlePath ?? '', /captions\.ass$/);
+    assert.equal(renderRequests[1]?.subtitlePath, undefined);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
