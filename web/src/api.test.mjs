@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { ClipFlowApi, formatBytes, manualStep, uploadPercent } from './api.ts';
+import {
+  ClipFlowApi,
+  formatBytes,
+  HighlightConflictError,
+  manualStep,
+  uploadPercent,
+} from './api.ts';
 
 test('session, create, import and export use cookie and CSRF', async () => {
   const calls = [];
@@ -200,6 +206,90 @@ test('chunked upload resumes missing parts and reports progress', async () => {
   );
 });
 
+test('background upload accepts a durable run and polls status by ID', async () => {
+  const bytes = new Uint8Array([1, 2, 3, 4]);
+  const session = {
+    id: 'upload-bg',
+    workId: 'work-1',
+    direction: 'upload',
+    filename: 'clip.mp4',
+    role: 'video',
+    sizeBytes: 4,
+    chunkSizeBytes: 4,
+    totalChunks: 1,
+    receivedBytes: 4,
+    missingChunks: [],
+    status: 'uploading',
+    artifactId: null,
+    createdAt: '2026-12-25T00:00:00.000Z',
+    updatedAt: '2026-12-25T00:00:00.000Z',
+  };
+  let runReads = 0;
+  const calls = [];
+  const request = async (path, init) => {
+    calls.push({ path, init });
+    if (path.endsWith('/complete')) {
+      assert.equal(init.headers.Prefer, 'respond-async');
+      return Response.json(
+        {
+          runId: 'run-bg',
+          stepId: 'step-bg',
+          status: 'queued',
+          statusUrl: '/api/v1/runs/run-bg',
+        },
+        { status: 202 },
+      );
+    }
+    if (path === '/api/v1/runs/run-bg') {
+      runReads += 1;
+      return Response.json({
+        id: 'run-bg',
+        workId: 'work-1',
+        operation: 'copy',
+        status: runReads === 1 ? 'running' : 'succeeded',
+        statusUrl: '/api/v1/runs/run-bg',
+        steps: [
+          {
+            id: 'step-bg',
+            status: runReads === 1 ? 'running' : 'succeeded',
+            acceptedResultRef:
+              runReads === 1 ? null : { id: 'artifact-bg', revision: 1 },
+            latestAttempt: { failureCode: null },
+          },
+        ],
+      });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  const api = new ClipFlowApi(request);
+  const file = {
+    name: 'clip.mp4',
+    size: bytes.length,
+    slice(start, end) {
+      return new Blob([bytes.slice(start, end)]);
+    },
+  };
+  const result = await api.uploadFileBackground(
+    'work-1',
+    file,
+    'video',
+    'csrf-1',
+    { session, pollIntervalMs: 1, timeoutMs: 1_000 },
+  );
+  assert.equal(result.accepted.runId, 'run-bg');
+  assert.equal(result.run.status, 'succeeded');
+  assert.equal(result.run.steps[0].acceptedResultRef.id, 'artifact-bg');
+  assert.equal(runReads, 2);
+  assert.deepEqual(
+    calls.map((call) => call.path),
+    [
+      '/api/v1/works/work-1/uploads/upload-bg/complete',
+      '/api/v1/runs/run-bg',
+      '/api/v1/runs/run-bg',
+    ],
+  );
+});
+
 test('S3 import, clip run and artifact list keep explicit provenance', async () => {
   const calls = [];
   const request = async (path, init) => {
@@ -366,6 +456,78 @@ test('manual render posts millisecond bounds and exposes an explicit download UR
   );
 });
 
+test('background render accepts a durable run and polls its status by ID', async () => {
+  const input = {
+    sourceArtifactId: 'video-1',
+    startMs: 0,
+    endMs: 1_000,
+    profile: 'vertical-360-preview',
+    idempotencyKey: 'background-1',
+  };
+  const calls = [];
+  let runReads = 0;
+  let accepted;
+  const api = new ClipFlowApi(async (path, init) => {
+    calls.push({ path, init });
+    if (path === '/api/v1/works/work-1/renders') {
+      assert.equal(init.method, 'POST');
+      assert.equal(init.headers.Prefer, 'respond-async');
+      assert.equal(init.headers['X-CSRF-Token'], 'csrf');
+      assert.deepEqual(JSON.parse(init.body), input);
+      return Response.json(
+        {
+          runId: 'run-render',
+          stepId: 'step-render',
+          status: 'queued',
+          statusUrl: '/api/v1/runs/run-render',
+        },
+        { status: 202 },
+      );
+    }
+    if (path === '/api/v1/runs/run-render') {
+      runReads += 1;
+      return Response.json({
+        id: 'run-render',
+        workId: 'work-1',
+        operation: 'render',
+        status: runReads === 1 ? 'running' : 'succeeded',
+        statusUrl: '/api/v1/runs/run-render',
+        steps: [
+          {
+            id: 'step-render',
+            status: runReads === 1 ? 'running' : 'succeeded',
+            acceptedResultRef:
+              runReads === 1 ? null : { id: 'render-artifact', revision: 1 },
+            latestAttempt: { failureCode: null },
+          },
+        ],
+      });
+    }
+    throw new Error(`unexpected ${path}`);
+  });
+
+  const result = await api.renderClipBackground('work-1', input, 'csrf', {
+    pollIntervalMs: 1,
+    timeoutMs: 1_000,
+    onAccepted: (value) => {
+      accepted = value;
+    },
+  });
+
+  assert.equal(accepted.runId, 'run-render');
+  assert.equal(result.run.status, 'succeeded');
+  assert.equal(result.run.steps[0].acceptedResultRef.id, 'render-artifact');
+  assert.equal(runReads, 2);
+  assert.deepEqual(
+    calls.map((call) => call.path),
+    [
+      '/api/v1/works/work-1/renders',
+      '/api/v1/runs/run-render',
+      '/api/v1/runs/run-render',
+    ],
+  );
+});
+
 test('manual render surfaces a failed technical check', async () => {
   const quality = {
     passed: false,
@@ -395,4 +557,111 @@ test('default API client calls browser fetch with its global receiver', async ({
     (await new ClipFlowApi().session('token')).actorId,
     'operator-1',
   );
+});
+
+test('highlight client preserves revisions, CSRF and portable JSON', async () => {
+  const scene = {
+    id: 'scene-1',
+    workId: 'work-1',
+    revision: 2,
+    sourceArtifactId: null,
+    timeBase: 'source',
+    unit: 'ms',
+    sourceDurationMs: 180_000,
+    startMs: 120_000,
+    punchlineMs: 140_000,
+    endMs: 165_000,
+    leadMs: 500,
+    draft: true,
+    origin: 'manual',
+    actorId: 'operator-1',
+    createdAt: '2026-12-25T00:00:00.000Z',
+  };
+  const calls = [];
+  const api = new ClipFlowApi(async (path, init) => {
+    calls.push({ path, init });
+    if (path.endsWith('/highlights/export'))
+      return Response.json({ schemaVersion: 1 });
+    if (path.endsWith('/highlights/import')) return Response.json([scene]);
+    if (path.endsWith('/highlights/scene-1')) return Response.json(scene);
+    if (path.endsWith('/highlights') && init.method === 'POST')
+      return Response.json(scene);
+    return Response.json([scene]);
+  });
+  await api.listHighlights('work-1');
+  await api.createHighlight(
+    'work-1',
+    { sourceDurationMs: 180_000, startMs: 120_000, endMs: 165_000 },
+    'csrf',
+  );
+  await api.updateHighlight('work-1', 'scene-1', 1, { endMs: 170_000 }, 'csrf');
+  await api.exportHighlights('work-1');
+  const manifest = {
+    schemaVersion: 1,
+    kind: 'highlights',
+    timeBase: 'source',
+    mediaRef: 'main',
+    durationMs: 180_000,
+    selections: [],
+  };
+  await api.importHighlights('work-1', manifest, 'csrf', 'video-1');
+  assert.equal(calls[2].init.method, 'PATCH');
+  assert.equal(calls[2].init.headers['X-CSRF-Token'], 'csrf');
+  assert.deepEqual(JSON.parse(calls[2].init.body), {
+    endMs: 170_000,
+    expectedRevision: 1,
+  });
+  assert.deepEqual(JSON.parse(calls[4].init.body), {
+    highlights: manifest,
+    sourceArtifactId: 'video-1',
+  });
+});
+
+test('highlight conflict exposes the server copy for safe recovery', async () => {
+  const current = { id: 'scene-1', revision: 3 };
+  const api = new ClipFlowApi(async () =>
+    Response.json(
+      {
+        code: 'HIGHLIGHT_REVISION_CONFLICT',
+        currentRevision: 3,
+        current,
+      },
+      { status: 409 },
+    ),
+  );
+  await assert.rejects(
+    api.updateHighlight('work-1', 'scene-1', 2, { endMs: 10_000 }, 'csrf'),
+    (error) =>
+      error instanceof HighlightConflictError &&
+      error.currentRevision === 3 &&
+      error.current.id === 'scene-1',
+  );
+});
+
+test('exact frame client exposes the server timestamp and image bytes', async () => {
+  const image = new Blob([new Uint8Array([0xff, 0xd8, 0xff, 0xd9])], {
+    type: 'image/jpeg',
+  });
+  const api = new ClipFlowApi(async (path, init) => {
+    assert.equal(
+      path,
+      '/api/v1/works/work-1/highlights/frames?sourceArtifactId=video-1&positionMs=1300&direction=next',
+    );
+    assert.equal(init.method, 'GET');
+    return new Response(image, {
+      headers: {
+        'Content-Type': 'image/jpeg',
+        'X-ClipFlow-Frame-Timestamp-Ms': '1400',
+        'X-ClipFlow-Frame-Index': '3',
+        'X-ClipFlow-Frame-Total': '5',
+        'X-ClipFlow-Frame-Cached': 'true',
+      },
+    });
+  });
+  const frame = await api.getHighlightFrame('work-1', 'video-1', 1300, 'next');
+  assert.equal(frame.timestampMs, 1400);
+  assert.equal(frame.frameIndex, 3);
+  assert.equal(frame.totalFrames, 5);
+  assert.equal(frame.cached, true);
+  assert.equal(frame.blob.size, 4);
 });

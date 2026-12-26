@@ -22,11 +22,21 @@ import {
   type RenderProfileName,
 } from './clip-renderer.js';
 
-interface RenderParameters {
+export interface RenderParameters {
   sourceArtifactId: string;
   startMs: number;
   endMs: number;
   profile: RenderProfileName;
+}
+
+export interface PreparedRenderRequest {
+  parameters: RenderParameters;
+  idempotencyKey: string | null;
+}
+
+interface ResolvedRenderRequest extends PreparedRenderRequest {
+  source: ArtifactWithLink | null;
+  prior: ArtifactWithLink | null;
 }
 
 interface WorkRenderResult extends AcceptedMedia {
@@ -54,6 +64,15 @@ export class WorkRenderError extends Error {
   ) {
     super(code, options);
   }
+}
+
+export interface WorkRenderResources {
+  run<T>(
+    operation: () => Promise<T>,
+    options: { path: string; signal?: AbortSignal },
+  ): Promise<T>;
+  cleanup(rootDirectory: string): Promise<unknown>;
+  markActive(path: string): () => void;
 }
 
 function parseRequest(body: unknown) {
@@ -124,12 +143,13 @@ function assertSameParameters(
 }
 
 export class WorkRenderService {
-  private active?: {
-    workId: string;
-    originRef: string;
-    parameters: RenderParameters;
-    result: Promise<WorkRenderResult>;
-  };
+  private readonly active = new Map<
+    string,
+    {
+      parameters: RenderParameters;
+      result: Promise<WorkRenderResult>;
+    }
+  >();
 
   constructor(
     private readonly renderer: ClipRenderAdapter,
@@ -140,7 +160,21 @@ export class WorkRenderService {
     private readonly links: WorkArtifactRepository,
     private readonly intake: MediaIntake,
     private readonly stagingDirectory: string,
+    private readonly resources: WorkRenderResources,
   ) {}
+
+  async prepare(
+    workId: string,
+    actorId: string,
+    body: unknown,
+  ): Promise<PreparedRenderRequest> {
+    const { parameters, idempotencyKey } = await this.resolveRequest(
+      workId,
+      actorId,
+      body,
+    );
+    return { parameters, idempotencyKey };
+  }
 
   async render(
     workId: string,
@@ -148,16 +182,54 @@ export class WorkRenderService {
     body: unknown,
     signal?: AbortSignal,
   ): Promise<WorkRenderResult> {
-    if (!(await this.works.hasWork(workId, actorId)))
-      throw new WorkRenderError('NOT_FOUND');
+    const { source, parameters, idempotencyKey, prior } =
+      await this.resolveRequest(workId, actorId, body);
+    if (prior) return this.reuse(prior, parameters);
+    if (!source) throw new WorkRenderError('NOT_FOUND');
 
-    const { parameters, idempotencyKey } = parseRequest(body);
     const originRef = idempotencyKey
       ? `render:key:${idempotencyKey}`
       : `render:run:${randomUUID()}`;
-    if (idempotencyKey) {
+    const activeKey = `${workId}\0${originRef}`;
+    const active = this.active.get(activeKey);
+    if (active) {
+      assertSameParameters(active.parameters, parameters);
+      return { ...(await active.result), reused: true };
+    }
+    const result = this.renderAndAccept(
+      workId,
+      actorId,
+      source,
+      originRef,
+      parameters,
+      signal,
+    );
+    this.active.set(activeKey, { parameters, result });
+    try {
+      return await result;
+    } finally {
+      this.active.delete(activeKey);
+    }
+  }
+
+  private async resolveRequest(
+    workId: string,
+    actorId: string,
+    body: unknown,
+  ): Promise<ResolvedRenderRequest> {
+    if (!(await this.works.hasWork(workId, actorId)))
+      throw new WorkRenderError('NOT_FOUND');
+
+    const parsed = parseRequest(body);
+    const { parameters } = parsed;
+    const idempotencyKey = parsed.idempotencyKey ?? null;
+    const originRef = idempotencyKey ? `render:key:${idempotencyKey}` : null;
+    if (originRef) {
       const prior = await this.links.findByOrigin(workId, 'render', originRef);
-      if (prior) return this.reuse(prior, parameters);
+      if (prior) {
+        assertSameParameters(prior.link.metadata, parameters);
+        return { parameters, idempotencyKey, source: null, prior };
+      }
     }
 
     const linked = (await this.links.list(workId, actorId)).filter(
@@ -178,30 +250,14 @@ export class WorkRenderService {
     )
       throw new WorkRenderError('INVALID_RANGE');
 
-    if (idempotencyKey) {
+    if (originRef) {
       const prior = await this.links.findByOrigin(workId, 'render', originRef);
-      if (prior) return this.reuse(prior, parameters);
+      if (prior) {
+        assertSameParameters(prior.link.metadata, parameters);
+        return { parameters, idempotencyKey, source: null, prior };
+      }
     }
-    if (this.active) {
-      if (this.active.workId !== workId || this.active.originRef !== originRef)
-        throw new WorkRenderError('RENDER_BUSY');
-      assertSameParameters(this.active.parameters, parameters);
-      return { ...(await this.active.result), reused: true };
-    }
-    const result = this.renderAndAccept(
-      workId,
-      actorId,
-      source,
-      originRef,
-      parameters,
-      signal,
-    );
-    this.active = { workId, originRef, parameters, result };
-    try {
-      return await result;
-    } finally {
-      this.active = undefined;
-    }
+    return { parameters, idempotencyKey, source, prior: null };
   }
 
   private reuse(
@@ -227,87 +283,97 @@ export class WorkRenderService {
     parameters: RenderParameters,
     signal?: AbortSignal,
   ): Promise<WorkRenderResult> {
-    await mkdir(this.stagingDirectory, { recursive: true, mode: 0o700 });
-    const directory = await mkdtemp(join(this.stagingDirectory, 'render-'));
-    const filename = 'render.mp4';
-    const outputPath = join(directory, filename);
-    const { startMs, endMs, profile } = parameters;
-    try {
-      try {
-        await this.renderer.render({
-          inputPath: source.artifact.storageKey,
-          outputPath,
-          startMs,
-          endMs,
-          profile,
-          signal,
-        });
-      } catch (error) {
-        throw new WorkRenderError('RENDER_FAILED', undefined, { cause: error });
-      }
-      const durationMs = endMs - startMs;
-      const quality = await this.qualityChecker.inspect(
-        outputPath,
-        { allowedVideoCodecs: ['h264'], durationMs },
-        signal,
-      );
-      if (!quality.passed) {
-        const findings = quality.findings.map((finding) =>
-          finding.code === 'PROBE_FAILED' ||
-          finding.code === 'FULL_DECODE_FAILED'
-            ? { ...finding, message: finding.code }
-            : finding,
-        );
-        throw new WorkRenderError('QUALITY_CHECK_FAILED', {
-          ...quality,
-          findings,
-        });
-      }
-      const staged = await stageObject(
-        createReadStream(outputPath),
-        directory,
-        {
-          signal,
-        },
-      );
-      try {
-        const media = await this.intake.accept({
-          workId,
-          actorId,
-          role: 'clip',
-          origin: 'render',
-          originRef,
-          filename,
-          staged,
-          metadata: {
-            ...parameters,
-            sourceSha256: source.artifact.sha256,
-            boundaries: { startMs, endMs, durationMs },
-            quality,
-            warnings: quality.findings
-              .filter(({ severity }) => severity === 'warning')
-              .map(({ code }) => code),
-          },
-          signal,
-        });
-        if (media.reused) return this.reuse(media, parameters);
-        return { ...media, profile, quality };
-      } catch (error) {
-        if (
-          error instanceof MediaIntakeError &&
-          error.code === 'IDEMPOTENCY_CONFLICT'
-        ) {
-          const prior = await this.links.findByOrigin(
-            workId,
-            'render',
-            originRef,
+    return this.resources.run(
+      async () => {
+        await mkdir(this.stagingDirectory, { recursive: true, mode: 0o700 });
+        await this.resources.cleanup(this.stagingDirectory);
+        const directory = await mkdtemp(join(this.stagingDirectory, 'render-'));
+        const releaseActive = this.resources.markActive(directory);
+        const filename = 'render.mp4';
+        const outputPath = join(directory, filename);
+        const { startMs, endMs, profile } = parameters;
+        try {
+          try {
+            await this.renderer.render({
+              inputPath: source.artifact.storageKey,
+              outputPath,
+              startMs,
+              endMs,
+              profile,
+              signal,
+            });
+          } catch (error) {
+            throw new WorkRenderError('RENDER_FAILED', undefined, {
+              cause: error,
+            });
+          }
+          const durationMs = endMs - startMs;
+          const quality = await this.qualityChecker.inspect(
+            outputPath,
+            { allowedVideoCodecs: ['h264'], durationMs },
+            signal,
           );
-          if (prior) return this.reuse(prior, parameters);
+          if (!quality.passed) {
+            const findings = quality.findings.map((finding) =>
+              finding.code === 'PROBE_FAILED' ||
+              finding.code === 'FULL_DECODE_FAILED'
+                ? { ...finding, message: finding.code }
+                : finding,
+            );
+            throw new WorkRenderError('QUALITY_CHECK_FAILED', {
+              ...quality,
+              findings,
+            });
+          }
+          const staged = await stageObject(
+            createReadStream(outputPath),
+            directory,
+            {
+              signal,
+            },
+          );
+          try {
+            const media = await this.intake.accept({
+              workId,
+              actorId,
+              role: 'clip',
+              origin: 'render',
+              originRef,
+              filename,
+              staged,
+              metadata: {
+                ...parameters,
+                sourceSha256: source.artifact.sha256,
+                boundaries: { startMs, endMs, durationMs },
+                quality,
+                warnings: quality.findings
+                  .filter(({ severity }) => severity === 'warning')
+                  .map(({ code }) => code),
+              },
+              signal,
+            });
+            if (media.reused) return this.reuse(media, parameters);
+            return { ...media, profile, quality };
+          } catch (error) {
+            if (
+              error instanceof MediaIntakeError &&
+              error.code === 'IDEMPOTENCY_CONFLICT'
+            ) {
+              const prior = await this.links.findByOrigin(
+                workId,
+                'render',
+                originRef,
+              );
+              if (prior) return this.reuse(prior, parameters);
+            }
+            throw error;
+          }
+        } finally {
+          releaseActive();
+          await rm(directory, { recursive: true, force: true });
         }
-        throw error;
-      }
-    } finally {
-      await rm(directory, { recursive: true, force: true });
-    }
+      },
+      { path: this.stagingDirectory, signal },
+    );
   }
 }

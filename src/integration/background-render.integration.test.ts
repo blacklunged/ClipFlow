@@ -1,0 +1,493 @@
+import assert from 'node:assert/strict';
+import { createReadStream } from 'node:fs';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import postgres from 'postgres';
+import { FfmpegClipRenderer } from '../infrastructure/media/ffmpeg-clip-renderer.js';
+import { FfmpegDecoder } from '../infrastructure/media/ffmpeg-decoder.js';
+import { FfmpegExecutor } from '../infrastructure/media/ffmpeg-executor.js';
+import { FfmpegSilenceDetector } from '../infrastructure/media/ffmpeg-silence-detector.js';
+import { FfprobeMediaProbe } from '../infrastructure/media/ffprobe-media-probe.js';
+import { MediaResourceManager } from '../infrastructure/process/media-resources.js';
+import {
+  cleanupOrphanedTemporaryDirectories,
+  markTemporaryPathActive,
+} from '../infrastructure/process/temporary-artifacts.js';
+import { SqlArtifactRegistry } from '../infrastructure/storage/sql-artifact-registry.js';
+import { SqlWorkArtifactRepository } from '../infrastructure/storage/sql-work-artifact-repository.js';
+import { Mp4QualityChecker } from '../modules/clips/quality/mp4-quality.js';
+import { WorkRenderService } from '../modules/clips/render/work-render.js';
+import {
+  BackgroundRenderHandler,
+  BackgroundRenderService,
+} from '../modules/pipeline/background-render.js';
+import { PipelineRunService } from '../modules/pipeline/run.js';
+import {
+  type PipelineClock,
+  PipelineStepStateService,
+} from '../modules/pipeline/step-state.js';
+import { WorkRepository } from '../modules/pipeline/work.js';
+import {
+  PipelineExecutionError,
+  PipelineWorkerRunner,
+} from '../modules/pipeline/worker-runner.js';
+import { LocalAcceptedObjects } from '../modules/sources/accepted-object.js';
+import { MediaIntake } from '../modules/sources/media-intake.js';
+import { RoleMediaValidator } from '../modules/sources/media-validator.js';
+import { stageObject } from '../modules/sources/stage-object.js';
+
+const databaseUrl = process.env.TEST_DATABASE_URL;
+
+class ManualClock implements PipelineClock {
+  private current: number;
+
+  constructor(isoTime: string) {
+    this.current = Date.parse(isoTime);
+  }
+
+  now(): Date {
+    return new Date(this.current);
+  }
+
+  advance(milliseconds: number): void {
+    this.current += milliseconds;
+  }
+}
+
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((fulfill) => {
+    resolve = fulfill;
+  });
+  return { promise, resolve };
+}
+
+async function within<T>(
+  promise: Promise<T>,
+  milliseconds: number,
+  label: string,
+): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`timed out waiting for ${label}`)),
+          milliseconds,
+        );
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function sleep(milliseconds: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+interface RenderRuntime {
+  db: ReturnType<typeof postgres>;
+  root: string;
+  works: WorkRepository;
+  links: SqlWorkArtifactRepository;
+  intake: MediaIntake;
+  renders: WorkRenderService;
+  renderCalls: { count: number };
+  backgroundRenders: BackgroundRenderService;
+  runs: PipelineRunService;
+}
+
+async function createSource(
+  root: string,
+  seconds: number,
+  size = '320x180',
+): Promise<string> {
+  const path = join(root, `source-${randomUUID()}.mp4`);
+  const mediaResources = new MediaResourceManager({
+    minFreeBytes: 0,
+    lockDirectory: join(root, 'source-locks'),
+  });
+  await new FfmpegExecutor('ffmpeg', mediaResources).run([
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    '-y',
+    '-f',
+    'lavfi',
+    '-i',
+    `testsrc2=size=${size}:rate=25:duration=${seconds}`,
+    '-f',
+    'lavfi',
+    '-i',
+    `sine=frequency=440:sample_rate=48000:duration=${seconds}`,
+    '-c:v',
+    'libx264',
+    '-preset',
+    'ultrafast',
+    '-pix_fmt',
+    'yuv420p',
+    '-c:a',
+    'aac',
+    '-shortest',
+    '-metadata',
+    `comment=clipflow-background-render-${randomUUID()}`,
+    path,
+  ]);
+  return path;
+}
+
+async function createRuntime(
+  db: ReturnType<typeof postgres>,
+  root: string,
+): Promise<RenderRuntime> {
+  const works = new WorkRepository(db);
+  const artifacts = new SqlArtifactRegistry(db, 'video', 'video/mp4');
+  const objects = new LocalAcceptedObjects(join(root, 'objects'), artifacts);
+  const links = new SqlWorkArtifactRepository(db);
+  const probe = new FfprobeMediaProbe('ffprobe', 30_000);
+  const mediaResources = new MediaResourceManager({
+    minFreeBytes: 0,
+    lockDirectory: join(root, 'locks'),
+  });
+  const executor = new FfmpegExecutor('ffmpeg', mediaResources);
+  const decoder = new FfmpegDecoder('ffmpeg', 30_000, mediaResources);
+  const validator = new RoleMediaValidator(probe, decoder);
+  const intake = new MediaIntake(validator, objects, links);
+  const renderCalls = { count: 0 };
+  const renderer = new FfmpegClipRenderer(executor, probe, mediaResources);
+  const renders = new WorkRenderService(
+    {
+      async render(request) {
+        renderCalls.count += 1;
+        return renderer.render(request);
+      },
+    },
+    new Mp4QualityChecker(
+      probe,
+      decoder,
+      new FfmpegSilenceDetector(executor, { timeoutMs: 30_000 }),
+    ),
+    works,
+    links,
+    intake,
+    join(root, 'staging'),
+    {
+      run: (operation, options) => mediaResources.run(operation, options),
+      cleanup: (rootDirectory) =>
+        cleanupOrphanedTemporaryDirectories({
+          rootDirectory,
+          kind: 'render',
+        }),
+      markActive: markTemporaryPathActive,
+    },
+  );
+  const runs = new PipelineRunService(db);
+  return {
+    db,
+    root,
+    works,
+    links,
+    intake,
+    renders,
+    renderCalls,
+    backgroundRenders: new BackgroundRenderService(renders, runs),
+    runs,
+  };
+}
+
+async function acceptSource(
+  runtime: RenderRuntime,
+  workId: string,
+  actorId: string,
+  path: string,
+): Promise<string> {
+  const staged = await stageObject(
+    createReadStream(path),
+    join(runtime.root, 'source-staging'),
+  );
+  const accepted = await runtime.intake.accept({
+    workId,
+    actorId,
+    role: 'video',
+    origin: 'upload',
+    originRef: `source:${randomUUID()}`,
+    filename: 'source.mp4',
+    staged,
+  });
+  return accepted.artifact.id;
+}
+
+function retryPolicy() {
+  return {
+    maxAttempts: 3,
+    maxDelayMs: 1_000,
+    backoff: { kind: 'fixed' as const, delayMs: 100 },
+  };
+}
+
+test('background render retries after a late failure and keeps one final MP4', {
+  skip: !databaseUrl,
+  timeout: 120_000,
+}, async () => {
+  if (!databaseUrl) throw new Error('TEST_DATABASE_URL required');
+  const db = postgres(databaseUrl);
+  const root = await mkdtemp(
+    join(tmpdir(), 'clipflow-background-render-retry-'),
+  );
+  const clock = new ManualClock('2026-12-25T12:00:00.000Z');
+  try {
+    const runtime = await createRuntime(db, root);
+    const workId = `work-${randomUUID()}`;
+    const actorId = 'operator-1';
+    await runtime.works.create(workId, 'Background render retry', actorId);
+    const sourceArtifactId = await acceptSource(
+      runtime,
+      workId,
+      actorId,
+      await createSource(root, 2),
+    );
+    const accepted = await runtime.backgroundRenders.enqueue(workId, actorId, {
+      sourceArtifactId,
+      startMs: 0,
+      endMs: 1_000,
+      profile: 'vertical-360-preview',
+    });
+
+    const actual = new BackgroundRenderHandler(db, runtime.renders);
+    let handlerCalls = 0;
+    const flakyHandler = {
+      async execute(
+        context: Parameters<BackgroundRenderHandler['execute']>[0],
+      ) {
+        handlerCalls += 1;
+        const result = await actual.execute(context);
+        if (handlerCalls === 1)
+          throw new PipelineExecutionError({
+            category: 'transient',
+            code: 'SIMULATED_CRASH',
+          });
+        return result;
+      },
+    };
+    const runner = new PipelineWorkerRunner(db, {
+      workerId: 'worker-retry',
+      handlers: { render: (context) => flakyHandler.execute(context) },
+      leaseDurationMs: 60_000,
+      heartbeatIntervalMs: 30_000,
+      pollIntervalMs: 10,
+      retryPolicy,
+      clock,
+    });
+
+    const first = await runner.runOnce(clock.now());
+    assert.equal(first.outcome, 'retried');
+    assert.equal(handlerCalls, 1);
+    assert.equal(runtime.renderCalls.count, 1);
+    const retrying = await runtime.runs.get(accepted.runId, actorId);
+    assert.equal(retrying?.status, 'queued');
+    assert.equal(
+      retrying?.steps[0]?.latestAttempt?.failureCode,
+      'SIMULATED_CRASH',
+    );
+
+    clock.advance(101);
+    const second = await runner.runOnce(clock.now());
+    assert.equal(second.outcome, 'succeeded');
+    assert.equal(handlerCalls, 2);
+    assert.equal(runtime.renderCalls.count, 1);
+
+    const finished = await runtime.runs.get(accepted.runId, actorId);
+    assert.equal(finished?.status, 'succeeded');
+    const resultRef = finished?.steps[0]?.acceptedResultRef;
+    assert.ok(resultRef);
+    const renders = await db<
+      { artifact_id: string; origin_ref: string | null }[]
+    >`
+      SELECT artifact_id, origin_ref
+      FROM work_artifacts
+      WHERE work_id = ${workId} AND origin = 'render'`;
+    assert.equal(renders.length, 1);
+    assert.equal(renders[0]?.artifact_id, resultRef.id);
+    assert.equal(
+      renders[0]?.origin_ref,
+      `render:key:pipeline:${accepted.stepId}`,
+    );
+  } finally {
+    await db.end();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('cancelling a render step interrupts FFmpeg and leaves no accepted artifact', {
+  skip: !databaseUrl,
+  timeout: 120_000,
+}, async () => {
+  if (!databaseUrl) throw new Error('TEST_DATABASE_URL required');
+  const db = postgres(databaseUrl);
+  const root = await mkdtemp(
+    join(tmpdir(), 'clipflow-background-render-cancel-'),
+  );
+  const clock = new ManualClock('2026-12-25T13:00:00.000Z');
+  try {
+    const runtime = await createRuntime(db, root);
+    const workId = `work-${randomUUID()}`;
+    const actorId = 'operator-1';
+    await runtime.works.create(workId, 'Background render cancel', actorId);
+    const sourceArtifactId = await acceptSource(
+      runtime,
+      workId,
+      actorId,
+      await createSource(root, 45, '640x360'),
+    );
+    const accepted = await runtime.backgroundRenders.enqueue(workId, actorId, {
+      sourceArtifactId,
+      startMs: 0,
+      endMs: 45_000,
+      profile: 'vertical-1080-v1',
+    });
+    const state = new PipelineStepStateService(db, undefined, clock);
+    const started = deferred();
+    const actual = new BackgroundRenderHandler(db, runtime.renders);
+    const runner = new PipelineWorkerRunner(db, {
+      workerId: 'worker-cancel',
+      handlers: {
+        render: async (context) => {
+          started.resolve();
+          return actual.execute(context);
+        },
+      },
+      leaseDurationMs: 5_000,
+      heartbeatIntervalMs: 100,
+      pollIntervalMs: 10,
+      retryPolicy,
+      clock,
+    });
+
+    const execution = runner.runOnce(clock.now());
+    await within(started.promise, 60_000, 'render start');
+    await sleep(200);
+    await state.cancel(accepted.stepId, clock.now());
+    const outcome = await within(execution, 5_000, 'cancelled render');
+    assert.equal(outcome.outcome, 'lost');
+
+    const step = await state.get(accepted.stepId);
+    assert.equal(step?.status, 'cancelled');
+    assert.equal(step?.acceptedResultRef, null);
+    const [{ count }] = await db<{ count: number }[]>`
+      SELECT count(*)::int AS count
+      FROM work_artifacts
+      WHERE work_id = ${workId} AND origin = 'render'`;
+    assert.equal(count, 0);
+    assert.deepEqual(await readdir(join(root, 'staging')), []);
+  } finally {
+    await db.end();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('late expired render worker cannot replace an accepted MP4', {
+  skip: !databaseUrl,
+  timeout: 120_000,
+}, async () => {
+  if (!databaseUrl) throw new Error('TEST_DATABASE_URL required');
+  const db = postgres(databaseUrl);
+  const root = await mkdtemp(
+    join(tmpdir(), 'clipflow-background-render-late-'),
+  );
+  const clock = new ManualClock('2026-12-25T14:00:00.000Z');
+  const releaseOld = deferred();
+  let oldExecution: ReturnType<PipelineWorkerRunner['runOnce']> | undefined;
+  try {
+    const runtime = await createRuntime(db, root);
+    const workId = `work-${randomUUID()}`;
+    const actorId = 'operator-1';
+    await runtime.works.create(
+      workId,
+      'Background render late worker',
+      actorId,
+    );
+    const sourceArtifactId = await acceptSource(
+      runtime,
+      workId,
+      actorId,
+      await createSource(root, 2),
+    );
+    const accepted = await runtime.backgroundRenders.enqueue(workId, actorId, {
+      sourceArtifactId,
+      startMs: 0,
+      endMs: 1_000,
+      profile: 'vertical-360-preview',
+    });
+    const state = new PipelineStepStateService(db, undefined, clock);
+    const actual = new BackgroundRenderHandler(db, runtime.renders);
+    const oldStarted = deferred();
+    const oldRunner = new PipelineWorkerRunner(db, {
+      workerId: 'worker-old',
+      handlers: {
+        render: async (context) => {
+          oldStarted.resolve();
+          await releaseOld.promise;
+          return actual.execute(context);
+        },
+      },
+      leaseDurationMs: 120_000,
+      heartbeatIntervalMs: 60_000,
+      pollIntervalMs: 10,
+      retryPolicy,
+      clock,
+    });
+    oldExecution = oldRunner.runOnce(clock.now());
+    await within(oldStarted.promise, 1_000, 'old worker start');
+    clock.advance(120_001);
+
+    const newRunner = new PipelineWorkerRunner(db, {
+      workerId: 'worker-new',
+      handlers: { render: (context) => actual.execute(context) },
+      leaseDurationMs: 60_000,
+      heartbeatIntervalMs: 30_000,
+      pollIntervalMs: 10,
+      retryPolicy,
+      clock,
+    });
+    const fresh = await within(
+      newRunner.runOnce(clock.now()),
+      60_000,
+      'new worker render',
+    );
+    const finishedRun = await runtime.runs.get(accepted.runId, actorId);
+    const finished = await state.get(accepted.stepId);
+    assert.equal(
+      fresh.outcome,
+      'succeeded',
+      JSON.stringify(finishedRun?.steps[0]?.latestAttempt),
+    );
+    const acceptedRef = finished?.acceptedResultRef;
+    assert.ok(acceptedRef);
+    assert.equal(runtime.renderCalls.count, 1);
+
+    releaseOld.resolve();
+    const late = await within(oldExecution, 10_000, 'late old worker');
+    assert.equal(late.outcome, 'lost');
+    assert.equal(runtime.renderCalls.count, 1);
+
+    const after = await state.get(accepted.stepId);
+    assert.equal(after?.status, 'succeeded');
+    assert.deepEqual(after?.acceptedResultRef, acceptedRef);
+    const renders = await db<{ artifact_id: string }[]>`
+      SELECT artifact_id
+      FROM work_artifacts
+      WHERE work_id = ${workId} AND origin = 'render'`;
+    assert.equal(renders.length, 1);
+    assert.equal(renders[0]?.artifact_id, acceptedRef.id);
+  } finally {
+    releaseOld.resolve();
+    await oldExecution?.catch(() => undefined);
+    await db.end();
+    await rm(root, { recursive: true, force: true });
+  }
+});

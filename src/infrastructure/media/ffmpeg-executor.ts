@@ -3,6 +3,10 @@ import {
   type BoundedProcessResult,
   runBoundedProcess,
 } from '../process/bounded-process.js';
+import {
+  getDefaultMediaResourceManager,
+  type MediaResourceManager,
+} from '../process/media-resources.js';
 
 export interface FfmpegProgress {
   readonly values: ReadonlyMap<string, string>;
@@ -17,6 +21,8 @@ export interface FfmpegExecutionOptions {
   signal?: AbortSignal;
   maxStderrBytes?: number;
   killGraceMs?: number;
+  resourcePath?: string;
+  minFreeDiskBytes?: number;
   onProgress?: (progress: FfmpegProgress) => void;
   onStderr?: (chunk: Buffer) => void;
 }
@@ -28,6 +34,7 @@ export class FfmpegExecutionError extends Error {
       | 'ABORTED'
       | 'OUTPUT_LIMIT'
       | 'SPAWN_FAILED'
+      | 'DISK_SPACE_INSUFFICIENT'
       | 'FAILED',
     message: string = code,
     readonly result?: BoundedProcessResult,
@@ -56,6 +63,7 @@ function parseProgress(lines: string[]): FfmpegProgress {
 export class FfmpegExecutor {
   constructor(
     private readonly binary = process.env.CLIPFLOW_FFMPEG_BIN ?? 'ffmpeg',
+    private readonly resources: MediaResourceManager = getDefaultMediaResourceManager(),
   ) {}
 
   async run(
@@ -72,6 +80,8 @@ export class FfmpegExecutor {
     try {
       const result = await runBoundedProcess(this.binary, args, {
         ...options,
+        mediaResources: this.resources,
+        resourcePath: options.resourcePath ?? options.cwd ?? process.cwd(),
         maxStdoutBytes: 256 * 1024,
         onStdout,
         onStderr: options.onStderr,

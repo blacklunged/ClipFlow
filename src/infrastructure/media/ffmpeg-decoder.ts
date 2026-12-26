@@ -1,16 +1,21 @@
 import {
-  MediaDecodeError,
   type FullDecoder,
+  MediaDecodeError,
 } from '../../modules/sources/media-validator.js';
 import {
   BoundedProcessError,
   runBoundedProcess,
 } from '../process/bounded-process.js';
+import {
+  getDefaultMediaResourceManager,
+  type MediaResourceManager,
+} from '../process/media-resources.js';
 
 export class FfmpegDecoder implements FullDecoder {
   constructor(
     private readonly binary = process.env.CLIPFLOW_FFMPEG_BIN ?? 'ffmpeg',
     private readonly timeoutMs = 30_000,
+    private readonly resources: MediaResourceManager = getDefaultMediaResourceManager(),
   ) {}
 
   async decode(filePath: string, signal?: AbortSignal): Promise<void> {
@@ -33,6 +38,8 @@ export class FfmpegDecoder implements FullDecoder {
         {
           timeoutMs: this.timeoutMs,
           signal,
+          mediaResources: this.resources,
+          resourcePath: filePath,
           maxStdoutBytes: 64 * 1024,
           maxStderrBytes: 128 * 1024,
         },

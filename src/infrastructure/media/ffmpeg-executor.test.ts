@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { MediaResourceManager } from '../process/media-resources.js';
 import { FfmpegExecutionError, FfmpegExecutor } from './ffmpeg-executor.js';
 
 describe('FfmpegExecutor', () => {
@@ -42,6 +43,19 @@ describe('FfmpegExecutor', () => {
         ]),
       (e: unknown) =>
         e instanceof FfmpegExecutionError && e.code === 'OUTPUT_LIMIT',
+    );
+  });
+
+  it('rejects launch before spawning when the media disk budget is exhausted', async () => {
+    const resources = new MediaResourceManager({
+      minFreeBytes: 100,
+      freeBytes: async () => 0,
+    });
+    await assert.rejects(
+      () => new FfmpegExecutor(process.execPath, resources).run(['-e', '']),
+      (error: unknown) =>
+        error instanceof FfmpegExecutionError &&
+        error.code === 'DISK_SPACE_INSUFFICIENT',
     );
   });
 });

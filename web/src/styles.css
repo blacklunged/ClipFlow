@@ -100,7 +100,8 @@ progress {
   height: 14px;
 }
 .intake-panel,
-.artifacts-panel {
+.artifacts-panel,
+.highlights-panel {
   margin-top: 20px;
 }
 .split {
@@ -195,15 +196,114 @@ button:first-child {
 button:hover {
   filter: brightness(0.93);
 }
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
 .status {
   min-height: 1.5em;
   color: #31546c;
+}
+.highlight-editor {
+  display: grid;
+  gap: 18px;
+}
+.highlight-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.highlight-toolbar .actions {
+  margin-top: 0;
+}
+.draft-badge {
+  margin-left: 10px;
+  border-radius: 999px;
+  padding: 3px 9px;
+  background: #fff0cf;
+  color: #7c4d00;
+  font-size: 13px;
+}
+.scene-list {
+  display: grid;
+  gap: 8px;
+}
+.scene-item {
+  display: grid;
+  gap: 4px;
+  text-align: left;
+  color: #17212b;
+  background: #f8fafc;
+  border-color: #cbd6df;
+}
+.scene-item.selected {
+  border-color: #175a88;
+  background: #eaf4fb;
+}
+.highlight-grid {
+  display: grid;
+  grid-template-columns: minmax(280px, 0.9fr) minmax(320px, 1.1fr);
+  gap: 24px;
+}
+.time-fields {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.time-fields label {
+  margin-top: 10px;
+}
+.highlight-player {
+  display: block;
+  width: 100%;
+  max-height: 420px;
+  border-radius: 10px;
+  background: #101820;
+}
+.coordinate-box {
+  border: 1px solid #dbe2e8;
+  border-radius: 10px;
+  background: #f8fafc;
+  padding: 10px 14px;
+  margin: 12px 0;
+}
+.coordinate-box p {
+  margin: 6px 0;
+  font-size: 14px;
+}
+.exact-frame img {
+  display: block;
+  width: 100%;
+  max-height: 320px;
+  object-fit: contain;
+  border-radius: 10px;
+  background: #101820;
+}
+.file-button {
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+  border: 1px solid #8199ab;
+  border-radius: 8px;
+  background: white;
+  padding: 10px 14px;
+  font-weight: 400;
+  margin: 0;
+}
+.file-button input {
+  display: none;
 }
 @media (max-width: 760px) {
   .columns {
     grid-template-columns: 1fr;
   }
   .split {
+    grid-template-columns: 1fr;
+  }
+  .highlight-grid,
+  .time-fields {
     grid-template-columns: 1fr;
   }
   dl {

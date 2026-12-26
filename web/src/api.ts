@@ -72,6 +72,53 @@ export interface UploadCompleteView {
   media: AcceptedMediaView;
 }
 
+export interface BackgroundUploadAcceptedView {
+  runId: string;
+  stepId: string;
+  status: string;
+  statusUrl: string;
+}
+
+export interface BackgroundRenderAcceptedView {
+  runId: string;
+  stepId: string;
+  status: string;
+  statusUrl: string;
+}
+
+export interface PipelineRunView {
+  id: string;
+  workId: string;
+  operation: string;
+  status:
+    | 'pending'
+    | 'queued'
+    | 'running'
+    | 'waiting_manual'
+    | 'waiting_review'
+    | 'succeeded'
+    | 'failed'
+    | 'skipped'
+    | 'cancelled';
+  statusUrl: string;
+  steps: Array<{
+    id: string;
+    status: string;
+    acceptedResultRef: { id: string; revision: number } | null;
+    latestAttempt: { failureCode: string | null } | null;
+  }>;
+}
+
+export interface BackgroundUploadResult {
+  accepted: BackgroundUploadAcceptedView;
+  run: PipelineRunView;
+}
+
+export interface BackgroundRenderResult {
+  accepted: BackgroundRenderAcceptedView;
+  run: PipelineRunView;
+}
+
 export interface S3ImportInput {
   bucket: string;
   key: string;
@@ -139,6 +186,77 @@ export interface Mp4QualityReport {
 export interface RenderResultView extends AcceptedMediaView {
   profile: RenderProfileName;
   quality: Mp4QualityReport;
+}
+
+export interface HighlightSceneView {
+  id: string;
+  workId: string;
+  revision: number;
+  sourceArtifactId: string | null;
+  timeBase: 'source';
+  unit: 'ms';
+  sourceDurationMs: number;
+  startMs: number;
+  punchlineMs: number | null;
+  endMs: number;
+  leadMs: number;
+  draft: boolean;
+  origin: 'manual' | 'import';
+  actorId: string;
+  createdAt: string;
+}
+
+export interface HighlightSelectionInput {
+  id?: string;
+  startMs: number;
+  endMs: number;
+  punchlineMs?: number | null;
+  leadMs?: number;
+  sourceArtifactId?: string | null;
+  durationMs?: number;
+}
+
+export interface HighlightCollectionView {
+  schemaVersion: 1;
+  kind: 'highlights';
+  timeBase: 'source';
+  mediaRef: string | null;
+  durationMs: number;
+  selections: HighlightSelectionInput[];
+}
+
+export interface HighlightCreateInput {
+  sourceArtifactId?: string | null;
+  sourceDurationMs?: number;
+  startMs: number;
+  punchlineMs?: number | null;
+  endMs: number;
+  leadMs?: number;
+}
+
+export type HighlightUpdateInput = Partial<HighlightCreateInput>;
+
+export type HighlightFrameDirection = 'previous' | 'next';
+
+export interface HighlightFrameResult {
+  timestampMs: number;
+  frameIndex: number;
+  totalFrames: number;
+  cached: boolean;
+  mediaType: string;
+  blob: Blob;
+}
+
+export class HighlightConflictError extends Error {
+  readonly currentRevision: number;
+  readonly current: HighlightSceneView;
+
+  constructor(currentRevision: number, current: HighlightSceneView) {
+    super('Сцена уже изменена. Локальная версия будет сохранена копией.');
+    this.name = 'HighlightConflictError';
+    this.currentRevision = currentRevision;
+    this.current = current;
+  }
 }
 
 export class RenderQualityError extends Error {
@@ -255,6 +373,19 @@ export class ClipFlowApi {
       )
         throw new RenderQualityError(error.quality as Mp4QualityReport);
       if (error && typeof error === 'object') {
+        if (
+          'code' in error &&
+          error.code === 'HIGHLIGHT_REVISION_CONFLICT' &&
+          'currentRevision' in error &&
+          typeof error.currentRevision === 'number' &&
+          'current' in error &&
+          error.current !== null &&
+          typeof error.current === 'object'
+        )
+          throw new HighlightConflictError(
+            error.currentRevision,
+            error.current as HighlightSceneView,
+          );
         if ('message' in error && typeof error.message === 'string')
           detail = error.message;
         else if ('code' in error && typeof error.code === 'string')
@@ -266,7 +397,7 @@ export class ClipFlowApi {
   }
   private async json<T>(
     path: string,
-    method: 'GET' | 'POST',
+    method: 'GET' | 'POST' | 'PATCH',
     body?: unknown,
     csrfToken?: string,
     signal?: AbortSignal,
@@ -314,6 +445,94 @@ export class ClipFlowApi {
   }
   listArtifacts(workId: string): Promise<WorkArtifactView[]> {
     return this.json(`/works/${encodeURIComponent(workId)}/artifacts`, 'GET');
+  }
+  listHighlights(workId: string): Promise<HighlightSceneView[]> {
+    return this.json(`/works/${encodeURIComponent(workId)}/highlights`, 'GET');
+  }
+  createHighlight(
+    workId: string,
+    input: HighlightCreateInput,
+    csrfToken: string,
+  ): Promise<HighlightSceneView> {
+    return this.json(
+      `/works/${encodeURIComponent(workId)}/highlights`,
+      'POST',
+      input,
+      csrfToken,
+    );
+  }
+  updateHighlight(
+    workId: string,
+    highlightId: string,
+    expectedRevision: number,
+    input: HighlightUpdateInput,
+    csrfToken: string,
+  ): Promise<HighlightSceneView> {
+    return this.json(
+      `/works/${encodeURIComponent(workId)}/highlights/${encodeURIComponent(highlightId)}`,
+      'PATCH',
+      { ...input, expectedRevision },
+      csrfToken,
+    );
+  }
+  exportHighlights(workId: string): Promise<HighlightCollectionView> {
+    return this.json(
+      `/works/${encodeURIComponent(workId)}/highlights/export`,
+      'GET',
+    );
+  }
+  importHighlights(
+    workId: string,
+    manifest: unknown,
+    csrfToken: string,
+    sourceArtifactId?: string | null,
+  ): Promise<HighlightSceneView[]> {
+    return this.json(
+      `/works/${encodeURIComponent(workId)}/highlights/import`,
+      'POST',
+      sourceArtifactId === undefined
+        ? manifest
+        : { highlights: manifest, sourceArtifactId },
+      csrfToken,
+    );
+  }
+  async getHighlightFrame(
+    workId: string,
+    sourceArtifactId: string,
+    positionMs: number,
+    direction: HighlightFrameDirection,
+    signal?: AbortSignal,
+  ): Promise<HighlightFrameResult> {
+    const query = new URLSearchParams({
+      sourceArtifactId,
+      positionMs: String(positionMs),
+      direction,
+    });
+    const response = await this.send(
+      `/works/${encodeURIComponent(workId)}/highlights/frames?${query.toString()}`,
+      { method: 'GET', signal },
+    );
+    const timestampMs = Number(
+      response.headers.get('X-ClipFlow-Frame-Timestamp-Ms'),
+    );
+    const frameIndex = Number(response.headers.get('X-ClipFlow-Frame-Index'));
+    const totalFrames = Number(response.headers.get('X-ClipFlow-Frame-Total'));
+    if (
+      !Number.isSafeInteger(timestampMs) ||
+      !Number.isSafeInteger(frameIndex) ||
+      !Number.isSafeInteger(totalFrames)
+    )
+      throw new Error('Сервер не вернул точную метку кадра.');
+    return {
+      timestampMs,
+      frameIndex,
+      totalFrames,
+      cached:
+        response.headers.get('X-ClipFlow-Frame-Cached')?.toLowerCase() ===
+        'true',
+      mediaType: response.headers.get('Content-Type') ?? 'image/jpeg',
+      blob: await response.blob(),
+    };
   }
   createUpload(
     workId: string,
@@ -368,7 +587,73 @@ export class ClipFlowApi {
       csrfToken,
     );
   }
-  async uploadFile(
+  async completeUploadBackground(
+    workId: string,
+    sessionId: string,
+    csrfToken: string,
+  ): Promise<BackgroundUploadAcceptedView> {
+    const response = await this.send(
+      `/works/${encodeURIComponent(workId)}/uploads/${encodeURIComponent(sessionId)}/complete`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Prefer: 'respond-async',
+          'X-CSRF-Token': csrfToken,
+        },
+        body: '{}',
+      },
+    );
+    return (await response.json()) as BackgroundUploadAcceptedView;
+  }
+  getRun(runId: string, signal?: AbortSignal): Promise<PipelineRunView> {
+    return this.json(
+      `/runs/${encodeURIComponent(runId)}`,
+      'GET',
+      undefined,
+      undefined,
+      signal,
+    );
+  }
+  async waitForRun(
+    runId: string,
+    options: {
+      signal?: AbortSignal;
+      pollIntervalMs?: number;
+      timeoutMs?: number;
+    } = {},
+  ): Promise<PipelineRunView> {
+    const pollIntervalMs = options.pollIntervalMs ?? 250;
+    const timeoutMs = options.timeoutMs ?? 300_000;
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const run = await this.getRun(runId, options.signal);
+      if (
+        !['pending', 'queued', 'running'].includes(run.status) ||
+        run.status === 'waiting_manual' ||
+        run.status === 'waiting_review'
+      )
+        return run;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0)
+        throw new Error('Фоновая задача не завершилась вовремя.');
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(done, Math.min(pollIntervalMs, remaining));
+        function done(): void {
+          options.signal?.removeEventListener('abort', onAbort);
+          resolve();
+        }
+        function onAbort(): void {
+          clearTimeout(timer);
+          options.signal?.removeEventListener('abort', onAbort);
+          reject(new Error('Ожидание фоновой задачи отменено.'));
+        }
+        if (options.signal?.aborted) onAbort();
+        else options.signal?.addEventListener('abort', onAbort, { once: true });
+      });
+    }
+  }
+  private async uploadChunks(
     workId: string,
     file: UploadFileLike,
     role: UploadRole,
@@ -378,7 +663,7 @@ export class ClipFlowApi {
       onProgress?: (session: UploadSessionView) => void;
       onSession?: (session: UploadSessionView) => void;
     } = {},
-  ): Promise<UploadCompleteView> {
+  ): Promise<UploadSessionView> {
     let session = options.session;
     if (
       !session ||
@@ -408,7 +693,62 @@ export class ClipFlowApi {
       options.onSession?.(session);
       options.onProgress?.(session);
     }
+    return session;
+  }
+  async uploadFile(
+    workId: string,
+    file: UploadFileLike,
+    role: UploadRole,
+    csrfToken: string,
+    options: {
+      session?: UploadSessionView;
+      onProgress?: (session: UploadSessionView) => void;
+      onSession?: (session: UploadSessionView) => void;
+    } = {},
+  ): Promise<UploadCompleteView> {
+    const session = await this.uploadChunks(
+      workId,
+      file,
+      role,
+      csrfToken,
+      options,
+    );
     return this.completeUpload(workId, session.id, csrfToken);
+  }
+  async uploadFileBackground(
+    workId: string,
+    file: UploadFileLike,
+    role: UploadRole,
+    csrfToken: string,
+    options: {
+      session?: UploadSessionView;
+      onProgress?: (session: UploadSessionView) => void;
+      onSession?: (session: UploadSessionView) => void;
+      onAccepted?: (accepted: BackgroundUploadAcceptedView) => void;
+      signal?: AbortSignal;
+      pollIntervalMs?: number;
+      timeoutMs?: number;
+    } = {},
+  ): Promise<BackgroundUploadResult> {
+    const session = await this.uploadChunks(
+      workId,
+      file,
+      role,
+      csrfToken,
+      options,
+    );
+    const accepted = await this.completeUploadBackground(
+      workId,
+      session.id,
+      csrfToken,
+    );
+    options.onAccepted?.(accepted);
+    const run = await this.waitForRun(accepted.runId, {
+      signal: options.signal,
+      pollIntervalMs: options.pollIntervalMs,
+      timeoutMs: options.timeoutMs,
+    });
+    return { accepted, run };
   }
   importS3(
     workId: string,
@@ -447,6 +787,39 @@ export class ClipFlowApi {
       csrfToken,
       signal,
     );
+  }
+  async renderClipBackground(
+    workId: string,
+    input: RenderInput,
+    csrfToken: string,
+    options: {
+      signal?: AbortSignal;
+      pollIntervalMs?: number;
+      timeoutMs?: number;
+      onAccepted?: (accepted: BackgroundRenderAcceptedView) => void;
+    } = {},
+  ): Promise<BackgroundRenderResult> {
+    const response = await this.send(
+      `/works/${encodeURIComponent(workId)}/renders`,
+      {
+        method: 'POST',
+        signal: options.signal,
+        headers: {
+          'Content-Type': 'application/json',
+          Prefer: 'respond-async',
+          'X-CSRF-Token': csrfToken,
+        },
+        body: JSON.stringify(input),
+      },
+    );
+    const accepted = (await response.json()) as BackgroundRenderAcceptedView;
+    options.onAccepted?.(accepted);
+    const run = await this.waitForRun(accepted.runId, {
+      signal: options.signal,
+      pollIntervalMs: options.pollIntervalMs,
+      timeoutMs: options.timeoutMs,
+    });
+    return { accepted, run };
   }
   artifactContentUrl(artifactId: string, download = false): string {
     return `/api/v1/artifacts/${encodeURIComponent(artifactId)}/content${download ? '?download=1' : ''}`;

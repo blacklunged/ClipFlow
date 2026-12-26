@@ -1,3 +1,4 @@
+import { sql } from 'drizzle-orm';
 import {
   bigint,
   char,
@@ -12,7 +13,6 @@ import {
   unique,
   uniqueIndex,
 } from 'drizzle-orm/pg-core';
-import { sql } from 'drizzle-orm';
 
 export const works = pgTable(
   'works',
@@ -131,6 +131,69 @@ export const workArtifacts = pgTable(
   ],
 );
 
+export const highlightRevisions = pgTable(
+  'highlight_revisions',
+  {
+    highlightId: text('highlight_id').notNull(),
+    revision: integer('revision').notNull(),
+    workId: text('work_id')
+      .notNull()
+      .references(() => works.id, { onDelete: 'restrict' }),
+    sourceArtifactId: text('source_artifact_id').references(
+      () => artifacts.id,
+      { onDelete: 'restrict' },
+    ),
+    sourceDurationMs: integer('source_duration_ms').notNull(),
+    startMs: integer('start_ms').notNull(),
+    punchlineMs: integer('punchline_ms'),
+    endMs: integer('end_ms').notNull(),
+    leadMs: integer('lead_ms').notNull().default(0),
+    origin: text('origin').notNull(),
+    actorId: text('actor_id').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.highlightId, table.revision] }),
+    index('highlight_revisions_work_latest_idx').on(
+      table.workId,
+      table.highlightId,
+      table.revision.desc(),
+    ),
+    index('highlight_revisions_source_idx')
+      .on(table.sourceArtifactId)
+      .where(sql`${table.sourceArtifactId} is not null`),
+    check(
+      'highlight_revisions_id_nonempty',
+      sql`length(${table.highlightId}) > 0`,
+    ),
+    check('highlight_revisions_revision_positive', sql`${table.revision} > 0`),
+    check(
+      'highlight_revisions_source_duration_positive',
+      sql`${table.sourceDurationMs} > 0`,
+    ),
+    check('highlight_revisions_start_nonnegative', sql`${table.startMs} >= 0`),
+    check('highlight_revisions_lead_nonnegative', sql`${table.leadMs} >= 0`),
+    check(
+      'highlight_revisions_range',
+      sql`${table.startMs} < ${table.endMs} AND ${table.endMs} <= ${table.sourceDurationMs}`,
+    ),
+    check(
+      'highlight_revisions_punchline_range',
+      sql`${table.punchlineMs} is null OR (${table.punchlineMs} > ${table.startMs} AND ${table.punchlineMs} < ${table.endMs})`,
+    ),
+    check(
+      'highlight_revisions_origin_valid',
+      sql`${table.origin} in ('manual', 'import')`,
+    ),
+    check(
+      'highlight_revisions_actor_nonempty',
+      sql`length(${table.actorId}) > 0`,
+    ),
+  ],
+);
+
 export const uploadSessions = pgTable(
   'upload_sessions',
   {
@@ -207,6 +270,173 @@ export const uploadChunks = pgTable(
     check(
       'upload_chunks_sha256_valid',
       sql`${table.sha256} ~ '^[a-f0-9]{64}$'`,
+    ),
+  ],
+);
+
+export const pipelineRuns = pgTable(
+  'pipeline_runs',
+  {
+    id: text('id').primaryKey(),
+    workId: text('work_id')
+      .notNull()
+      .references(() => works.id, { onDelete: 'restrict' }),
+    operation: text('operation').notNull(),
+    requestKey: text('request_key'),
+    requestFingerprint: text('request_fingerprint').notNull(),
+    requestPayload: jsonb('request_payload').notNull().default({}),
+    initiatorId: text('initiator_id').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('pipeline_runs_request_unique')
+      .on(table.workId, table.operation, table.initiatorId, table.requestKey)
+      .where(sql`${table.requestKey} is not null`),
+    index('pipeline_runs_work_created_idx').on(
+      table.workId,
+      table.createdAt,
+      table.id,
+    ),
+    check(
+      'pipeline_runs_operation_nonempty',
+      sql`length(${table.operation}) > 0`,
+    ),
+    check(
+      'pipeline_runs_fingerprint_nonempty',
+      sql`length(${table.requestFingerprint}) > 0`,
+    ),
+    check(
+      'pipeline_runs_request_payload_object',
+      sql`jsonb_typeof(${table.requestPayload}) = 'object'`,
+    ),
+    check(
+      'pipeline_runs_initiator_nonempty',
+      sql`length(${table.initiatorId}) > 0`,
+    ),
+    check(
+      'pipeline_runs_request_key_nonempty',
+      sql`${table.requestKey} is null or length(${table.requestKey}) > 0`,
+    ),
+  ],
+);
+
+export const pipelineSteps = pgTable(
+  'pipeline_steps',
+  {
+    id: text('id').primaryKey(),
+    runId: text('run_id')
+      .notNull()
+      .references(() => pipelineRuns.id, { onDelete: 'cascade' }),
+    stage: text('stage').notNull(),
+    inputRefs: jsonb('input_refs').notNull().default([]),
+    mode: text('mode').notNull(),
+    status: text('status').notNull(),
+    activeAttemptId: text('active_attempt_id'),
+    nextAttemptAt: timestamp('next_attempt_at', { withTimezone: true }),
+    acceptedResultRef: jsonb('accepted_result_ref'),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index('pipeline_steps_dispatch_idx').on(
+      table.status,
+      table.nextAttemptAt,
+      table.createdAt,
+      table.id,
+    ),
+    index('pipeline_steps_run_created_idx').on(
+      table.runId,
+      table.createdAt,
+      table.id,
+    ),
+    check('pipeline_steps_stage_nonempty', sql`length(${table.stage}) > 0`),
+    check(
+      'pipeline_steps_input_refs_array',
+      sql`jsonb_typeof(${table.inputRefs}) = 'array'`,
+    ),
+    check(
+      'pipeline_steps_mode_valid',
+      sql`${table.mode} IN ('automatic', 'manual')`,
+    ),
+    check(
+      'pipeline_steps_status_valid',
+      sql`${table.status} IN ('pending', 'queued', 'running', 'waiting_manual', 'waiting_review', 'succeeded', 'failed', 'skipped', 'cancelled')`,
+    ),
+    check(
+      'pipeline_steps_accepted_result_object',
+      sql`${table.acceptedResultRef} is null or jsonb_typeof(${table.acceptedResultRef}) = 'object'`,
+    ),
+    check(
+      'pipeline_steps_success_result',
+      sql`(${table.status} = 'succeeded') = (${table.acceptedResultRef} is not null)`,
+    ),
+    check(
+      'pipeline_steps_running_attempt',
+      sql`(${table.status} = 'running') = (${table.activeAttemptId} is not null)`,
+    ),
+  ],
+);
+
+export const pipelineAttempts = pgTable(
+  'pipeline_attempts',
+  {
+    id: text('id').primaryKey(),
+    stepId: text('step_id')
+      .notNull()
+      .references(() => pipelineSteps.id, { onDelete: 'cascade' }),
+    attemptNo: integer('attempt_no').notNull(),
+    status: text('status').notNull(),
+    workerId: text('worker_id'),
+    leaseUntil: timestamp('lease_until', { withTimezone: true }),
+    heartbeatAt: timestamp('heartbeat_at', { withTimezone: true }),
+    progress: jsonb('progress').notNull().default({}),
+    failureCode: text('failure_code'),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    unique('pipeline_attempts_step_attempt_unique').on(
+      table.stepId,
+      table.attemptNo,
+    ),
+    uniqueIndex('pipeline_attempts_one_running_idx')
+      .on(table.stepId)
+      .where(sql`${table.status} = 'running'`),
+    index('pipeline_attempts_expired_idx').on(
+      table.status,
+      table.leaseUntil,
+      table.id,
+    ),
+    check('pipeline_attempts_number_positive', sql`${table.attemptNo} > 0`),
+    check(
+      'pipeline_attempts_status_valid',
+      sql`${table.status} IN ('running', 'succeeded', 'failed', 'cancelled', 'expired')`,
+    ),
+    check(
+      'pipeline_attempts_worker_nonempty',
+      sql`${table.workerId} is null or length(${table.workerId}) > 0`,
+    ),
+    check(
+      'pipeline_attempts_progress_object',
+      sql`jsonb_typeof(${table.progress}) = 'object'`,
+    ),
+    check(
+      'pipeline_attempts_failure_nonempty',
+      sql`${table.failureCode} is null or length(${table.failureCode}) > 0`,
+    ),
+    check(
+      'pipeline_attempts_running_lease',
+      sql`${table.status} <> 'running' or (${table.workerId} is not null and ${table.leaseUntil} is not null)`,
     ),
   ],
 );

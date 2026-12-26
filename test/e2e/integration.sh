@@ -6,6 +6,7 @@ node --test dist/integration/render.integration.test.js
 project="clipflow-test-${GITHUB_RUN_ID:-local}-$$"
 fixture_dir="$(mktemp -d)"
 api_pid=""
+worker_pid=""
 web_pid=""
 compose=(docker compose -p "$project" --env-file deploy/.env.example -f deploy/compose.local.yml)
 cleanup() {
@@ -16,6 +17,10 @@ cleanup() {
   if [[ -n "$web_pid" ]]; then
     kill "$web_pid" >/dev/null 2>&1 || true
     wait "$web_pid" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "$worker_pid" ]]; then
+    kill "$worker_pid" >/dev/null 2>&1 || true
+    wait "$worker_pid" >/dev/null 2>&1 || true
   fi
   "${compose[@]}" down --volumes --remove-orphans >/dev/null 2>&1 || true
   rm -rf -- "$fixture_dir"
@@ -29,7 +34,12 @@ docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d cl
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0003_work_artifacts.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0004_upload_sessions.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0005_render_origin.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0006_pipeline_runs.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0007_pipeline_request_payload.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0008_highlights.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0001.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0006.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0008.sql
 db_host="$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${project}-postgres-1")"
 minio_host="$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${project}-minio-1")"
 database_url="postgres://clipflow:local-example-only-change-me@${db_host}:5432/clipflow"
@@ -61,6 +71,12 @@ ffmpeg -hide_banner -loglevel error -y \
   -vf setsar=4/3 \
   -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -shortest \
   "$fixture_dir/sar.mp4"
+ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i testsrc2=size=160x90:rate=25:duration=0.9 \
+  -f lavfi -i testsrc2=size=160x90:rate=25:duration=1.9 \
+  -filter_complex '[0:v]setpts=PTS-STARTPTS[a];[1:v]setpts=PTS-STARTPTS+0.4/TB[b];[a][b]concat=n=2:v=1:a=0[v]' \
+  -map '[v]' -fps_mode vfr -c:v libx264 -preset ultrafast -pix_fmt yuv420p \
+  -movflags +faststart "$fixture_dir/vfr.mp4"
 ffmpeg -hide_banner -loglevel error -y \
   -f lavfi -i color=c=red:s=64x64 -frames:v 1 "$fixture_dir/banner.png"
 printf '\x89PNG\r\n\x1a\ninvalid' > "$fixture_dir/broken.png"
@@ -118,7 +134,9 @@ SCRIPT
 chmod 755 "$fake_clipyyy_dir/clipyyy"
 
 TEST_DATABASE_URL="$database_url" \
-  node --test dist/modules/pipeline/work.integration.test.js dist/modules/pipeline/exchange.integration.test.js dist/infrastructure/storage/sql-artifact-registry.integration.test.js
+  node --test dist/modules/pipeline/work.integration.test.js dist/modules/pipeline/exchange.integration.test.js dist/modules/pipeline/step-state.integration.test.js dist/modules/pipeline/attempt-lease.integration.test.js dist/modules/pipeline/step-delivery.integration.test.js dist/modules/pipeline/step-control.integration.test.js dist/modules/pipeline/step-retry.integration.test.js dist/modules/pipeline/worker-runner.integration.test.js dist/integration/background-copy.integration.test.js dist/infrastructure/storage/sql-artifact-registry.integration.test.js
+TEST_DATABASE_URL="$database_url" \
+  node --test dist/integration/background-render.integration.test.js
 TEST_DATABASE_URL="$database_url" \
   TEST_MEDIA_FIXTURE="$fixture_dir/full.mp4" \
   node --test dist/integration/sql-media-intake.integration.test.js
@@ -166,7 +184,33 @@ start_api() {
   curl --silent --fail "http://127.0.0.1:${api_port}/health" >/dev/null
 }
 
+start_worker() {
+  env -u OPENROUTER_API_KEY \
+    DATABASE_URL="$database_url" \
+    CLIPFLOW_ARTIFACT_DIR="$fixture_dir/objects" \
+    CLIPFLOW_STAGING_DIR="$fixture_dir/staging" \
+    CLIPFLOW_UPLOAD_DIR="$fixture_dir/uploads" \
+    CLIPFLOW_MAX_UPLOAD_BYTES=4194304 \
+    CLIPFLOW_CHUNK_SIZE_BYTES=65536 \
+    CLIPFLOW_WORKER_LEASE_MS=1000 \
+    CLIPFLOW_WORKER_HEARTBEAT_MS=250 \
+    CLIPFLOW_WORKER_POLL_MS=50 \
+    node dist/worker.js >> "$fixture_dir/worker.log" 2>&1 &
+  worker_pid="$!"
+  for _ in {1..30}; do
+    if grep -q 'ClipFlow worker .* started' "$fixture_dir/worker.log" 2>/dev/null; then break; fi
+    sleep 1
+  done
+  grep -q 'ClipFlow worker .* started' "$fixture_dir/worker.log"
+}
+
 start_api
+TEST_API_URL="http://127.0.0.1:${api_port}" \
+  TEST_OPERATOR_TOKEN=local-integration-token \
+  TEST_MEDIA_FIXTURE="$fixture_dir/full.mp4" \
+  TEST_SHORT_FIXTURE="$fixture_dir/short.mp4" \
+  TEST_VFR_FIXTURE="$fixture_dir/vfr.mp4" \
+  node --test dist/integration/api-highlights.integration.test.js
 TEST_API_URL="http://127.0.0.1:${api_port}" \
   TEST_DATABASE_URL="$database_url" \
   TEST_OPERATOR_TOKEN=local-integration-token \
@@ -201,6 +245,16 @@ TEST_API_URL="http://127.0.0.1:${api_port}" \
   TEST_AUDIO_FIXTURE="$fixture_dir/audio.wav" \
   TEST_VERTICAL_FIXTURE="$fixture_dir/vertical.mp4" \
   node --test dist/integration/api-restart.integration.test.js
+
+start_worker
+TEST_API_URL="http://127.0.0.1:${api_port}" \
+  TEST_OPERATOR_TOKEN=local-integration-token \
+  TEST_MEDIA_FIXTURE="$fixture_dir/full.mp4" \
+  node --test dist/integration/api-background-copy.integration.test.js
+TEST_API_URL="http://127.0.0.1:${api_port}" \
+  TEST_OPERATOR_TOKEN=local-integration-token \
+  TEST_VERTICAL_FIXTURE="$fixture_dir/vertical.mp4" \
+  node --test dist/integration/api-background-render.integration.test.js
 
 web_port="$((41000 + $$ % 10000))"
 VITE_API_TARGET="http://127.0.0.1:${api_port}" \
