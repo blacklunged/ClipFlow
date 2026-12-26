@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { type ContractError, parseTranscript } from '../../contracts/index.js';
+import { CaptionLayoutError, generateAss } from '../clips/captions/ass.js';
 import {
   type CaptionRange,
   formatSrt,
@@ -46,7 +47,7 @@ export interface TranscriptExportOptions {
 }
 
 export interface TranscriptExport {
-  format: 'srt';
+  format: 'srt' | 'ass';
   revision: number;
   content: string;
   cues: TranscriptSegment[];
@@ -134,7 +135,7 @@ export class TranscriptionService {
     format: string,
     options: TranscriptExportOptions = {},
   ): Promise<TranscriptExport> {
-    if (format !== 'srt')
+    if (format !== 'srt' && format !== 'ass')
       throw new TranscriptionError('INVALID_TRANSCRIPT_EXPORT', 'format');
     if (
       options.revision !== undefined &&
@@ -168,10 +169,26 @@ export class TranscriptionService {
         });
       }
     }
+    let content: string;
+    if (format === 'srt') content = formatSrt(cues);
+    else {
+      try {
+        content = generateAss(cues);
+      } catch (error) {
+        if (error instanceof CaptionLayoutError)
+          throw new TranscriptionError(
+            'CAPTION_TOO_WIDE',
+            'segments',
+            { segmentIndex: error.segmentIndex },
+            { cause: error },
+          );
+        throw error;
+      }
+    }
     return {
-      format: 'srt',
+      format,
       revision: transcript.revision,
-      content: formatSrt(cues),
+      content,
       cues,
     };
   }

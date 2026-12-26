@@ -561,12 +561,17 @@ class WorksController {
         format,
         { revision, startMs, endMs },
       );
-      response.setHeader('Content-Type', 'application/x-subrip; charset=utf-8');
+      response.setHeader(
+        'Content-Type',
+        exported.format === 'ass'
+          ? 'text/x-ssa; charset=utf-8'
+          : 'application/x-subrip; charset=utf-8',
+      );
       response.setHeader(
         'Content-Disposition',
         contentDisposition(
           'attachment',
-          `transcript-${transcriptId}-r${exported.revision}.srt`,
+          `transcript-${transcriptId}-r${exported.revision}.${exported.format}`,
         ),
       );
       response.end(exported.content);

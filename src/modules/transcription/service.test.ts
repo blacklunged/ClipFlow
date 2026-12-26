@@ -102,8 +102,17 @@ test('imports a timed subtitle into an immutable work result', async () => {
     { startMs: 0, endMs: 1_000, text: 'Привет, мир!' },
   ]);
   assert.match(exported.content, /00:00:00,000 --> 00:00:01,000/);
+  const ass = await service.export(
+    'work-1',
+    'operator-1',
+    'transcript-1',
+    'ass',
+  );
+  assert.equal(ass.format, 'ass');
+  assert.match(ass.content, /Style: Caption,DejaVu Sans/);
+  assert.match(ass.content, /Dialogue: 0,0:02:00\.00,0:02:02\.00/);
   await assert.rejects(
-    service.export('work-1', 'operator-1', 'transcript-1', 'ass'),
+    service.export('work-1', 'operator-1', 'transcript-1', 'vtt'),
     /INVALID_TRANSCRIPT_EXPORT/,
   );
   await assert.rejects(
