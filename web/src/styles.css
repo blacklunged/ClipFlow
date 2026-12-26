@@ -101,7 +101,8 @@ progress {
 }
 .intake-panel,
 .artifacts-panel,
-.highlights-panel {
+.highlights-panel,
+.remote-source-panel {
   margin-top: 20px;
 }
 .split {
@@ -270,6 +271,66 @@ button:disabled {
   margin: 12px 0;
 }
 .coordinate-box p {
+  margin: 6px 0;
+  font-size: 14px;
+}
+.source-card {
+  margin-top: 16px;
+  border: 1px solid #dbe2e8;
+  border-radius: 10px;
+  padding: 16px;
+  background: #fbfcfd;
+}
+.source-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.source-details {
+  margin: 0;
+  font-size: 14px;
+}
+.source-details code {
+  overflow-wrap: anywhere;
+}
+.source-progress {
+  margin: 12px 0;
+}
+.source-progress p {
+  margin: 0 0 8px;
+  font-size: 14px;
+}
+.source-actions {
+  margin: 12px 0;
+  padding-top: 10px;
+  border-top: 1px solid #e3e9ee;
+}
+.replace-source-form {
+  margin-top: 14px;
+  padding: 14px;
+  border: 1px solid #d9b879;
+  border-radius: 10px;
+  background: #fffaf0;
+}
+.source-record-meta {
+  margin: 0 0 12px;
+  padding: 12px;
+  border: 1px solid #dbe2e8;
+  border-radius: 10px;
+  background: #f8fafc;
+  font-size: 14px;
+}
+.preview-metadata {
+  margin: 12px 0;
+  padding: 12px 14px;
+  border: 1px solid #9eb9cc;
+  border-radius: 10px;
+  background: #f1f8fc;
+}
+.preview-metadata p {
   margin: 6px 0;
   font-size: 14px;
 }

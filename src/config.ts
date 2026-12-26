@@ -20,3 +20,104 @@ export function positiveInteger(
     throw new Error(`${label} must be an integer from 1 to ${maximum}`);
   return parsed;
 }
+
+export interface RemoteSourceConfig {
+  readonly maxBytes: number;
+  readonly timeoutMs: number;
+  readonly idleTimeoutMs: number;
+  readonly maxRedirects: number;
+  readonly maxHeaderBytes: number;
+  readonly credentialTtlMs: number;
+  readonly minFreeDiskBytes: number;
+}
+
+function nonnegativeInteger(
+  value: string | undefined,
+  fallback: number,
+  label: string,
+  maximum: number,
+): number {
+  if (value === undefined) return fallback;
+  if (!/^\d+$/.test(value.trim()))
+    throw new Error(`${label} must be an integer`);
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > maximum)
+    throw new Error(`${label} must be an integer from 0 to ${maximum}`);
+  return parsed;
+}
+
+export function remoteSourceConfig(
+  env: NodeJS.ProcessEnv = process.env,
+): RemoteSourceConfig {
+  const maxBytes = positiveInteger(
+    env.CLIPFLOW_REMOTE_MAX_BYTES,
+    2 * 1024 * 1024 * 1024,
+    'CLIPFLOW_REMOTE_MAX_BYTES',
+  );
+  const timeoutMs = positiveInteger(
+    env.CLIPFLOW_REMOTE_TIMEOUT_MS,
+    30 * 60_000,
+    'CLIPFLOW_REMOTE_TIMEOUT_MS',
+    24 * 60 * 60_000,
+  );
+  const idleTimeoutMs = positiveInteger(
+    env.CLIPFLOW_REMOTE_IDLE_TIMEOUT_MS,
+    30_000,
+    'CLIPFLOW_REMOTE_IDLE_TIMEOUT_MS',
+    timeoutMs,
+  );
+  if (idleTimeoutMs > timeoutMs)
+    throw new Error(
+      'CLIPFLOW_REMOTE_IDLE_TIMEOUT_MS must not exceed CLIPFLOW_REMOTE_TIMEOUT_MS',
+    );
+  return {
+    maxBytes,
+    timeoutMs,
+    idleTimeoutMs,
+    maxRedirects: nonnegativeInteger(
+      env.CLIPFLOW_REMOTE_MAX_REDIRECTS,
+      5,
+      'CLIPFLOW_REMOTE_MAX_REDIRECTS',
+      20,
+    ),
+    maxHeaderBytes: positiveInteger(
+      env.CLIPFLOW_REMOTE_MAX_HEADER_BYTES,
+      64 * 1024,
+      'CLIPFLOW_REMOTE_MAX_HEADER_BYTES',
+      1024 * 1024,
+    ),
+    credentialTtlMs: positiveInteger(
+      env.CLIPFLOW_SOURCE_CREDENTIAL_TTL_MS,
+      60 * 60_000,
+      'CLIPFLOW_SOURCE_CREDENTIAL_TTL_MS',
+      7 * 24 * 60 * 60_000,
+    ),
+    minFreeDiskBytes: positiveInteger(
+      env.CLIPFLOW_MIN_FREE_DISK_BYTES,
+      256 * 1024 * 1024,
+      'CLIPFLOW_MIN_FREE_DISK_BYTES',
+    ),
+  };
+}
+
+export function sourceUrlKey(
+  env: NodeJS.ProcessEnv = process.env,
+): Buffer | undefined {
+  const raw = env.CLIPFLOW_SOURCE_URL_KEY?.trim();
+  if (!raw) return undefined;
+  let key: Buffer;
+  if (/^[a-f0-9]{64}$/i.test(raw)) key = Buffer.from(raw, 'hex');
+  else if (/^[A-Za-z0-9+/_-]+={0,2}$/.test(raw))
+    key = Buffer.from(raw.replaceAll('-', '+').replaceAll('_', '/'), 'base64');
+  else throw new Error('CLIPFLOW_SOURCE_URL_KEY must be hex or base64 data');
+  if (key.byteLength !== 32)
+    throw new Error('CLIPFLOW_SOURCE_URL_KEY must decode to 32 bytes');
+  return key;
+}
+
+export function sourceUrlKeyId(
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  const value = env.CLIPFLOW_SOURCE_URL_KEY_ID?.trim();
+  return value || 'v1';
+}

@@ -30,7 +30,7 @@ export interface WorkArtifactLink {
   workId: string;
   artifactId: string;
   role: MediaRole;
-  origin: 'upload' | 's3' | 'clipyyy' | 'render';
+  origin: 'upload' | 's3' | 'clipyyy' | 'render' | 'remoteFile';
   originRef: string | null;
   filename: string;
   actorId: string;
@@ -247,6 +247,190 @@ export interface HighlightFrameResult {
   blob: Blob;
 }
 
+export type RemoteSourceKind = 'auto' | 'directFile' | 'videoPage' | 'taskPage';
+
+export type RemoteSourceInputKind =
+  Exclude<RemoteSourceKind, 'auto'> | 'unknown';
+
+export type RemoteSourceStatus =
+  | 'needs_manual_upload'
+  | 'queued'
+  | 'fetching'
+  | 'validating'
+  | 'accepted'
+  | 'failed'
+  | 'expired';
+
+export type RemoteSourceAction =
+  'replace_url' | 'upload_local_file' | 'retry' | 'open_source';
+
+export interface RemoteSourceRunView {
+  runId: string;
+  stepId: string;
+  statusUrl: string;
+}
+
+export interface RemoteSourceProgressView {
+  bytesReceived: number;
+  totalBytes: number | null;
+  attemptNo: number;
+  runId?: string;
+  stepId?: string;
+  statusUrl?: string;
+}
+
+export interface RemoteSourceMediaView {
+  artifactId: string;
+  linkId: string;
+  sha256: string;
+  sizeBytes: number;
+  mediaType: string;
+  filename: string;
+  durationMs: number | null;
+  role: UploadRole;
+  origin: 'remoteFile';
+}
+
+export interface RemoteSourceFailureView {
+  code: string;
+  message: string;
+  retryable: boolean;
+  actions: RemoteSourceAction[];
+}
+
+export interface RemoteSourceView {
+  sourceId: string;
+  workId: string;
+  revision: number;
+  inputKind: RemoteSourceInputKind;
+  provider: string | null;
+  adapterVersion: string | null;
+  status: RemoteSourceStatus;
+  role: UploadRole;
+  urlFingerprint: string;
+  credentialExpiresAt: string | null;
+  run: RemoteSourceRunView | null;
+  progress: RemoteSourceProgressView | null;
+  media: RemoteSourceMediaView | null;
+  failure: RemoteSourceFailureView | null;
+  allowedActions: RemoteSourceAction[];
+}
+
+export interface RemoteSourceAcceptedView {
+  sourceId: string;
+  revision: number;
+  status: RemoteSourceStatus;
+  runId?: string | null;
+  stepId?: string;
+  statusUrl?: string;
+  run?: RemoteSourceRunView | null;
+}
+
+export interface RemoteSourceCreateInput {
+  kind: RemoteSourceKind;
+  url: string;
+  role: UploadRole;
+  filename?: string;
+  idempotencyKey?: string;
+}
+
+export interface RemoteSourceReplaceInput {
+  url: string;
+  idempotencyKey?: string;
+}
+
+export interface PreviewThumbnailInput {
+  sourceArtifactId: string;
+  positionsMs: number[];
+  profile?: string;
+}
+
+export interface PreviewThumbnailView {
+  previewId: string;
+  positionMs: number;
+  actualTimestampMs: number;
+  sizeBytes: number;
+  width: number;
+  height: number;
+  cached: boolean;
+  mediaType: string;
+  contentUrl: string;
+}
+
+export interface SourceWindowInput {
+  sourceArtifactId: string;
+  startMs: number;
+  endMs: number;
+  profile?: string;
+}
+
+export interface SourceWindowQuality {
+  profile: string;
+  width: number;
+  height: number;
+  videoBitrateKbps?: number | null;
+  audioBitrateKbps?: number | null;
+  hasAudio: boolean;
+}
+
+export interface SourceWindowPreviewView {
+  previewId: string;
+  requested?: { startMs: number; endMs: number };
+  actual: { startMs: number; endMs: number };
+  offsetMs: number;
+  durationMs: number;
+  sizeBytes: number;
+  mediaType: string;
+  quality: SourceWindowQuality;
+  hasAudio?: boolean;
+  cached: boolean;
+  contentUrl: string;
+}
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string | null;
+  readonly retryable: boolean;
+  readonly payload: unknown;
+
+  constructor(
+    message: string,
+    status: number,
+    code: string | null,
+    retryable: boolean,
+    payload: unknown,
+  ) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+    this.retryable = retryable;
+    this.payload = payload;
+  }
+}
+
+export class SourceRevisionConflictError extends ApiError {
+  readonly currentRevision: number | null;
+  readonly current: RemoteSourceView | null;
+
+  constructor(
+    error: ApiError,
+    currentRevision: number | null,
+    current: RemoteSourceView | null,
+  ) {
+    super(
+      error.message,
+      error.status,
+      error.code,
+      error.retryable,
+      error.payload,
+    );
+    this.name = 'SourceRevisionConflictError';
+    this.currentRevision = currentRevision;
+    this.current = current;
+  }
+}
+
 export class HighlightConflictError extends Error {
   readonly currentRevision: number;
   readonly current: HighlightSceneView;
@@ -303,6 +487,67 @@ async function sha256Hex(bytes: ArrayBuffer): Promise<string | undefined> {
     value.toString(16).padStart(2, '0'),
   ).join('');
 }
+
+function objectValue(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function sourceFromUnknown(value: unknown): RemoteSourceView | null {
+  const source = objectValue(value);
+  if (
+    !source ||
+    typeof source.sourceId !== 'string' ||
+    typeof source.workId !== 'string' ||
+    typeof source.revision !== 'number' ||
+    typeof source.status !== 'string' ||
+    !Array.isArray(source.allowedActions)
+  )
+    return null;
+  return value as RemoteSourceView;
+}
+
+function sourceConflictDetails(value: unknown): {
+  currentRevision: number | null;
+  current: RemoteSourceView | null;
+} {
+  const payload = objectValue(value);
+  if (!payload) return { currentRevision: null, current: null };
+  const currentRevision =
+    typeof payload.currentRevision === 'number'
+      ? payload.currentRevision
+      : typeof payload.revision === 'number'
+        ? payload.revision
+        : null;
+  const current =
+    sourceFromUnknown(payload.current) ??
+    sourceFromUnknown(payload.source) ??
+    sourceFromUnknown(payload);
+  return { currentRevision, current };
+}
+
+export function previewContentPath(workId: string, contentUrl: string): string {
+  const base = globalThis.location?.origin ?? 'https://clipflow.invalid';
+  let parsed: URL;
+  try {
+    parsed = new URL(contentUrl, base);
+  } catch {
+    throw new Error('Сервер вернул некорректный preview URL.');
+  }
+  if (parsed.origin !== base || parsed.username || parsed.password)
+    throw new Error('Preview content must stay on the ClipFlow API origin.');
+  const decodedPath = decodeURIComponent(parsed.pathname);
+  const prefix = `/api/v1/works/${encodeURIComponent(workId)}/previews/`;
+  if (
+    !parsed.pathname.startsWith(prefix) ||
+    decodedPath.includes('..') ||
+    parsed.hash
+  )
+    throw new Error('Preview content URL must address a preview resource.');
+  return `${parsed.pathname.slice('/api/v1'.length)}${parsed.search}`;
+}
+
 export interface ManualResult {
   id: string;
   revision: number;
@@ -362,7 +607,6 @@ export class ClipFlowApi {
       ...init,
     });
     if (!response.ok) {
-      let detail = '';
       const error: unknown = await response.json().catch(() => undefined);
       if (
         error &&
@@ -386,12 +630,19 @@ export class ClipFlowApi {
             error.currentRevision,
             error.current as HighlightSceneView,
           );
-        if ('message' in error && typeof error.message === 'string')
-          detail = error.message;
-        else if ('code' in error && typeof error.code === 'string')
-          detail = error.code;
       }
-      throw new Error(detail || `API вернул HTTP ${response.status}`);
+      const payload = objectValue(error);
+      const code =
+        payload && typeof payload.code === 'string' ? payload.code : null;
+      const message =
+        payload && typeof payload.message === 'string'
+          ? payload.message
+          : code || `API вернул HTTP ${response.status}`;
+      const retryable =
+        payload && typeof payload.retryable === 'boolean'
+          ? payload.retryable
+          : response.status === 429 || response.status >= 500;
+      throw new ApiError(message, response.status, code, retryable, error);
     }
     return response;
   }
@@ -401,6 +652,7 @@ export class ClipFlowApi {
     body?: unknown,
     csrfToken?: string,
     signal?: AbortSignal,
+    extraHeaders: Record<string, string> = {},
   ): Promise<T> {
     const response = await this.send(path, {
       method,
@@ -408,6 +660,7 @@ export class ClipFlowApi {
       headers: {
         ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
         ...(csrfToken ? { 'X-CSRF-Token': csrfToken } : {}),
+        ...extraHeaders,
       },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
@@ -445,6 +698,90 @@ export class ClipFlowApi {
   }
   listArtifacts(workId: string): Promise<WorkArtifactView[]> {
     return this.json(`/works/${encodeURIComponent(workId)}/artifacts`, 'GET');
+  }
+  listSources(
+    workId: string,
+    signal?: AbortSignal,
+  ): Promise<RemoteSourceView[]> {
+    return this.json(
+      `/works/${encodeURIComponent(workId)}/sources`,
+      'GET',
+      undefined,
+      undefined,
+      signal,
+    );
+  }
+  getSource(
+    workId: string,
+    sourceId: string,
+    signal?: AbortSignal,
+  ): Promise<RemoteSourceView> {
+    return this.json(
+      `/works/${encodeURIComponent(workId)}/sources/${encodeURIComponent(sourceId)}`,
+      'GET',
+      undefined,
+      undefined,
+      signal,
+    );
+  }
+  createSource(
+    workId: string,
+    input: RemoteSourceCreateInput,
+    csrfToken: string,
+    signal?: AbortSignal,
+  ): Promise<RemoteSourceAcceptedView> {
+    const idempotencyKey = input.idempotencyKey?.trim();
+    return this.json(
+      `/works/${encodeURIComponent(workId)}/sources`,
+      'POST',
+      {
+        kind: input.kind,
+        url: input.url,
+        role: input.role,
+        ...(input.filename?.trim() ? { filename: input.filename.trim() } : {}),
+        ...(idempotencyKey ? { idempotencyKey } : {}),
+      },
+      csrfToken,
+      signal,
+      idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {},
+    );
+  }
+  async replaceSourceUrl(
+    workId: string,
+    sourceId: string,
+    expectedRevision: number,
+    input: RemoteSourceReplaceInput,
+    csrfToken: string,
+    signal?: AbortSignal,
+  ): Promise<RemoteSourceAcceptedView> {
+    const idempotencyKey = input.idempotencyKey?.trim();
+    try {
+      return await this.json(
+        `/works/${encodeURIComponent(workId)}/sources/${encodeURIComponent(sourceId)}/url`,
+        'POST',
+        {
+          url: input.url,
+          expectedRevision,
+          ...(idempotencyKey ? { idempotencyKey } : {}),
+        },
+        csrfToken,
+        signal,
+        {
+          'If-Match': `"${expectedRevision}"`,
+          ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
+        },
+      );
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 412) {
+        const details = sourceConflictDetails(error.payload);
+        throw new SourceRevisionConflictError(
+          error,
+          details.currentRevision ?? expectedRevision,
+          details.current,
+        );
+      }
+      throw error;
+    }
   }
   listHighlights(workId: string): Promise<HighlightSceneView[]> {
     return this.json(`/works/${encodeURIComponent(workId)}/highlights`, 'GET');
@@ -503,13 +840,46 @@ export class ClipFlowApi {
     direction: HighlightFrameDirection,
     signal?: AbortSignal,
   ): Promise<HighlightFrameResult> {
+    return this.getFrameResult(
+      workId,
+      sourceArtifactId,
+      positionMs,
+      direction,
+      signal,
+      'highlights',
+    );
+  }
+  getPreviewFrame(
+    workId: string,
+    sourceArtifactId: string,
+    positionMs: number,
+    direction: HighlightFrameDirection,
+    signal?: AbortSignal,
+  ): Promise<HighlightFrameResult> {
+    return this.getFrameResult(
+      workId,
+      sourceArtifactId,
+      positionMs,
+      direction,
+      signal,
+      'previews',
+    );
+  }
+  private async getFrameResult(
+    workId: string,
+    sourceArtifactId: string,
+    positionMs: number,
+    direction: HighlightFrameDirection,
+    signal: AbortSignal | undefined,
+    resource: 'highlights' | 'previews',
+  ): Promise<HighlightFrameResult> {
     const query = new URLSearchParams({
       sourceArtifactId,
       positionMs: String(positionMs),
       direction,
     });
     const response = await this.send(
-      `/works/${encodeURIComponent(workId)}/highlights/frames?${query.toString()}`,
+      `/works/${encodeURIComponent(workId)}/${resource}/frames?${query.toString()}`,
       { method: 'GET', signal },
     );
     const timestampMs = Number(
@@ -533,6 +903,76 @@ export class ClipFlowApi {
       mediaType: response.headers.get('Content-Type') ?? 'image/jpeg',
       blob: await response.blob(),
     };
+  }
+  async createPreviewThumbnails(
+    workId: string,
+    input: PreviewThumbnailInput,
+    csrfToken: string,
+    signal?: AbortSignal,
+  ): Promise<PreviewThumbnailView[]> {
+    const response = await this.send(
+      `/works/${encodeURIComponent(workId)}/previews/thumbnails`,
+      {
+        method: 'POST',
+        signal,
+        headers: {
+          'Content-Type': 'application/json',
+          'X-CSRF-Token': csrfToken,
+        },
+        body: JSON.stringify(input),
+      },
+    );
+    const payload: unknown = await response.json();
+    if (Array.isArray(payload)) return payload as PreviewThumbnailView[];
+    const record = objectValue(payload);
+    if (record && Array.isArray(record.items))
+      return record.items as PreviewThumbnailView[];
+    throw new Error('Сервер не вернул миниатюры.');
+  }
+  createSourceWindow(
+    workId: string,
+    input: SourceWindowInput,
+    csrfToken: string,
+    signal?: AbortSignal,
+  ): Promise<SourceWindowPreviewView> {
+    return this.json(
+      `/works/${encodeURIComponent(workId)}/previews/source-windows`,
+      'POST',
+      input,
+      csrfToken,
+      signal,
+    );
+  }
+  async getPreviewContent(
+    workId: string,
+    contentUrl: string,
+    signal?: AbortSignal,
+  ): Promise<Blob> {
+    const response = await this.send(previewContentPath(workId, contentUrl), {
+      method: 'GET',
+      signal,
+    });
+    const mediaType = response.headers.get('content-type') ?? '';
+    if (/^(?:text\/|application\/(?:json|xhtml\+xml|xml))\b/i.test(mediaType))
+      throw new ApiError(
+        'Ссылка вернула страницу, а не медиа.',
+        response.status,
+        'SOURCE_RESPONSE_NOT_MEDIA',
+        false,
+        null,
+      );
+    return response.blob();
+  }
+  getSourceWindowContent(
+    workId: string,
+    previewId: string,
+    signal?: AbortSignal,
+  ): Promise<Blob> {
+    return this.getPreviewContent(
+      workId,
+      `/api/v1/works/${encodeURIComponent(workId)}/previews/source-windows/${encodeURIComponent(previewId)}/content`,
+      signal,
+    );
   }
   createUpload(
     workId: string,

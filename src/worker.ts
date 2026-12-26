@@ -2,9 +2,17 @@ import 'reflect-metadata';
 import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import postgres from 'postgres';
-import { positiveInteger } from './config.js';
-import { FfmpegDecoder } from './infrastructure/media/ffmpeg-decoder.js';
+import {
+  positiveInteger,
+  remoteSourceConfig,
+  sourceUrlKey,
+  sourceUrlKeyId,
+} from './config.js';
+import { SourceHttpClient } from './infrastructure/http/source-http-client.js';
+import { SourceNetworkPolicy } from './infrastructure/http/source-network-policy.js';
+import { HttpsSourceUrlNormalizer } from './infrastructure/http/source-url.js';
 import { FfmpegClipRenderer } from './infrastructure/media/ffmpeg-clip-renderer.js';
+import { FfmpegDecoder } from './infrastructure/media/ffmpeg-decoder.js';
 import { FfmpegExecutor } from './infrastructure/media/ffmpeg-executor.js';
 import { FfmpegSilenceDetector } from './infrastructure/media/ffmpeg-silence-detector.js';
 import { FfprobeMediaProbe } from './infrastructure/media/ffprobe-media-probe.js';
@@ -14,11 +22,17 @@ import {
   markTemporaryPathActive,
 } from './infrastructure/process/temporary-artifacts.js';
 import { SqlArtifactRegistry } from './infrastructure/storage/sql-artifact-registry.js';
+import { SqlRemoteImportRepository } from './infrastructure/storage/sql-remote-import-repository.js';
+import {
+  AesGcmSourceCredentialCodec,
+  SqlSourceRepository,
+} from './infrastructure/storage/sql-source-repository.js';
 import { SqlUploadSessionRepository } from './infrastructure/storage/sql-upload-session-repository.js';
 import { SqlWorkArtifactRepository } from './infrastructure/storage/sql-work-artifact-repository.js';
 import { Mp4QualityChecker } from './modules/clips/quality/mp4-quality.js';
 import { WorkRenderService } from './modules/clips/render/work-render.js';
 import { BackgroundCopyHandler } from './modules/pipeline/background-copy.js';
+import { BackgroundRemoteImportHandler } from './modules/pipeline/background-remote-import.js';
 import { BackgroundRenderHandler } from './modules/pipeline/background-render.js';
 import { WorkRepository } from './modules/pipeline/work.js';
 import { PipelineWorkerRunner } from './modules/pipeline/worker-runner.js';
@@ -26,6 +40,8 @@ import { LocalAcceptedObjects } from './modules/sources/accepted-object.js';
 import { ChunkedUploadService } from './modules/sources/chunked-upload.js';
 import { MediaIntake } from './modules/sources/media-intake.js';
 import { RoleMediaValidator } from './modules/sources/media-validator.js';
+import { RemoteFileImporter } from './modules/sources/remote-file-import.js';
+import { ResumableObjectStager } from './modules/sources/resumable-object-stager.js';
 
 const databaseUrl = process.env.DATABASE_URL?.trim();
 if (!databaseUrl)
@@ -77,6 +93,8 @@ const pollIntervalMs = positiveInteger(
 const workerId =
   process.env.CLIPFLOW_WORKER_ID?.trim() ||
   `worker-${hostname()}-${process.pid}-${randomUUID().slice(0, 8)}`;
+const remoteConfig = remoteSourceConfig(process.env);
+const remoteMaxAttempts = 4;
 
 const db = postgres(databaseUrl);
 const works = new WorkRepository(db);
@@ -91,6 +109,44 @@ const ffmpegBin = process.env.CLIPFLOW_FFMPEG_BIN ?? 'ffmpeg';
 const decoder = new FfmpegDecoder(ffmpegBin, ffmpegTimeoutMs);
 const validator = new RoleMediaValidator(probe, decoder);
 const intake = new MediaIntake(validator, objects, links);
+const sourceCredentials = new AesGcmSourceCredentialCodec({
+  key: sourceUrlKey(process.env),
+  keyId: sourceUrlKeyId(process.env),
+});
+const sourceRepository = new SqlSourceRepository(db, sourceCredentials);
+const remoteImports = new SqlRemoteImportRepository(db);
+const sourceUrls = new HttpsSourceUrlNormalizer();
+const sourceHttpClient = new SourceHttpClient(
+  sourceUrls,
+  new SourceNetworkPolicy(),
+  {
+    timeoutMs: remoteConfig.timeoutMs,
+    idleTimeoutMs: remoteConfig.idleTimeoutMs,
+    maxRedirects: remoteConfig.maxRedirects,
+    maxHeaderBytes: remoteConfig.maxHeaderBytes,
+  },
+);
+const remoteImporter = new RemoteFileImporter(
+  (repositories) =>
+    new MediaIntake(
+      validator,
+      new LocalAcceptedObjects(artifactDir, repositories.artifacts),
+      repositories.links,
+    ),
+  remoteImports,
+  sourceRepository,
+  sourceCredentials,
+  sourceHttpClient,
+  sourceUrls,
+  new ResumableObjectStager(stagingDir, undefined, {
+    minFreeDiskBytes: remoteConfig.minFreeDiskBytes,
+  }),
+  {
+    maxBytes: remoteConfig.maxBytes,
+    timeoutMs: remoteConfig.timeoutMs,
+    idleTimeoutMs: remoteConfig.idleTimeoutMs,
+  },
+);
 const uploads = new ChunkedUploadService(
   new SqlUploadSessionRepository(db),
   works,
@@ -125,17 +181,23 @@ const renders = new WorkRenderService(
 );
 const copy = new BackgroundCopyHandler(db, uploads);
 const render = new BackgroundRenderHandler(db, renders);
+const remoteImport = new BackgroundRemoteImportHandler(
+  remoteImports,
+  remoteImporter,
+  remoteMaxAttempts,
+);
 const runner = new PipelineWorkerRunner(db, {
   workerId,
   handlers: {
     copy: (context) => copy.execute(context),
     render: (context) => render.execute(context),
+    remoteFetch: (context) => remoteImport.execute(context),
   },
   leaseDurationMs,
   heartbeatIntervalMs,
   pollIntervalMs,
-  retryPolicy: () => ({
-    maxAttempts: 5,
+  retryPolicy: ({ operation }) => ({
+    maxAttempts: operation === 'remoteFetch' ? remoteMaxAttempts : 5,
     maxDelayMs: 30_000,
     backoff: { kind: 'exponential', initialDelayMs: 500, multiplier: 2 },
   }),
