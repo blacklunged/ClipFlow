@@ -74,6 +74,7 @@ export function createCostRequestFingerprint(input: {
   actorId: string;
   currency: string;
   amountMicros: bigint;
+  budgetId?: string | null;
   evidence: CostJsonObject;
   metadata: CostJsonObject;
 }): string {
@@ -87,6 +88,7 @@ export function createCostRequestFingerprint(input: {
       actorId: input.actorId,
       currency: input.currency,
       amountMicros: input.amountMicros.toString(),
+      ...(input.budgetId ? { budgetId: input.budgetId } : {}),
       evidence: canonicalJsonObject(input.evidence, 'evidence'),
       metadata: canonicalJsonObject(input.metadata, 'metadata'),
     },

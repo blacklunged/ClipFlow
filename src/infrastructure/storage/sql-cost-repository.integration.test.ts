@@ -35,6 +35,7 @@ describe('SQL cost repository', { skip: !databaseUrl }, () => {
       await applyMigration(db, 'migrations/0001_works_artifacts.sql');
       await applyMigration(db, 'migrations/0006_pipeline_runs.sql');
       await applyMigration(db, 'migrations/0012_costs.sql');
+      await applyMigration(db, 'migrations/0014_budgets.sql');
 
       await db`
         insert into works (id, owner_id, title)

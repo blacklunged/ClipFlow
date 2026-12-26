@@ -4,6 +4,14 @@ import {
   validateCurrency,
 } from '../../modules/costs/money.js';
 import {
+  BudgetConflictError,
+  BudgetCurrencyMismatchError,
+  BudgetLimitExceededError,
+  BudgetNotFoundError,
+  type Budget,
+  type BudgetListFilter,
+  type BudgetRecordResult,
+  type BudgetUsage,
   CostCurrencyMismatchError,
   type CostEntry,
   CostIdempotencyConflictError,
@@ -19,6 +27,7 @@ import {
   type CostStatus,
   type CostUsage,
   CostValidationError,
+  type NewBudget,
   type NewCostEntry,
   type ReleaseReserveRecord,
   type SettleReserveRecord,
@@ -32,6 +41,7 @@ type CostRow = {
   actorId: string;
   workId: string | null;
   pipelineAttemptId: string | null;
+  budgetId: string | null;
   currency: string;
   amountMicros: string | number | bigint;
   requestFingerprint: string;
@@ -55,10 +65,26 @@ type UsageRow = {
   actualMicros: string | number | bigint;
 };
 
+type BudgetRow = {
+  id: string;
+  scope: string;
+  periodStart: Date | string;
+  periodEnd: Date | string;
+  currency: string;
+  limitMicros: string | number | bigint;
+  createdAt: Date | string;
+  updatedAt: Date | string;
+};
+
+type BudgetSpendRow = {
+  actualMicros: string | number | bigint;
+  activeReserveMicros: string | number | bigint;
+};
+
 const columns = (sql: Sql) => sql`
   id, operation_id as "operationId", kind, status,
   actor_id as "actorId", work_id as "workId",
-  pipeline_attempt_id as "pipelineAttemptId", currency,
+  pipeline_attempt_id as "pipelineAttemptId", budget_id as "budgetId", currency,
   amount_micros as "amountMicros",
   request_fingerprint as "requestFingerprint", evidence, metadata,
   reserve_id as "reserveId", release_actor_id as "releaseActorId",
@@ -67,6 +93,12 @@ const columns = (sql: Sql) => sql`
   release_evidence as "releaseEvidence",
   release_metadata as "releaseMetadata",
   closed_at as "closedAt", created_at as "createdAt",
+  updated_at as "updatedAt"
+`;
+
+const budgetColumns = (sql: Sql) => sql`
+  id, scope, period_start as "periodStart", period_end as "periodEnd",
+  currency, limit_micros as "limitMicros", created_at as "createdAt",
   updated_at as "updatedAt"
 `;
 
@@ -112,6 +144,7 @@ function toEntry(row: CostRow): CostEntry {
     actorId: row.actorId,
     currency: row.currency,
     amountMicros: validateAmountMicros(bigintValue(row.amountMicros)),
+    budgetId: row.budgetId,
     requestFingerprint: row.requestFingerprint,
     evidence: jsonObject(row.evidence),
     metadata: jsonObject(row.metadata),
@@ -123,10 +156,112 @@ function toEntry(row: CostRow): CostEntry {
   };
 }
 
+function toBudget(row: BudgetRow): Budget {
+  return {
+    id: row.id,
+    scope: row.scope,
+    periodStart: isoDate(row.periodStart),
+    periodEnd: isoDate(row.periodEnd),
+    currency: validateCurrency(row.currency),
+    limitMicros: validateAmountMicros(
+      bigintValue(row.limitMicros),
+      'limitMicros',
+    ),
+    createdAt: isoDate(row.createdAt),
+    updatedAt: isoDate(row.updatedAt),
+  };
+}
+
+function toBudgetUsage(
+  budget: Budget,
+  spend: BudgetSpendRow | undefined,
+): BudgetUsage {
+  const actualMicros = spend ? bigintValue(spend.actualMicros) : 0n;
+  const activeReserveMicros = spend
+    ? bigintValue(spend.activeReserveMicros)
+    : 0n;
+  return {
+    budgetId: budget.id,
+    scope: budget.scope,
+    periodStart: budget.periodStart,
+    periodEnd: budget.periodEnd,
+    currency: budget.currency,
+    limitMicros: budget.limitMicros,
+    actualMicros,
+    activeReserveMicros,
+    availableMicros: budget.limitMicros - actualMicros - activeReserveMicros,
+  };
+}
+
 export class SqlCostRepository implements CostRepository {
   constructor(private readonly sql: Sql) {}
 
+  async createBudget(budget: NewBudget): Promise<BudgetRecordResult> {
+    return this.sql.begin(async (transaction) => {
+      const tx = transaction as unknown as Sql;
+      const inserted = await tx<BudgetRow[]>`
+        insert into budgets
+          (id, scope, period_start, period_end, currency, limit_micros)
+        values
+          (${budget.id}, ${budget.scope}, ${budget.periodStart}::timestamptz,
+           ${budget.periodEnd}::timestamptz, ${budget.currency},
+           ${budget.limitMicros})
+        on conflict do nothing
+        returning ${budgetColumns(tx)}
+      `;
+      if (inserted[0]) return { budget: toBudget(inserted[0]), reused: false };
+
+      const existingRows = await tx<BudgetRow[]>`
+        select ${budgetColumns(tx)}
+        from budgets
+        where scope = ${budget.scope}
+          and period_start = ${budget.periodStart}::timestamptz
+          and period_end = ${budget.periodEnd}::timestamptz
+          and currency = ${budget.currency}
+        limit 1
+      `;
+      const existing = existingRows[0];
+      if (!existing) throw new BudgetConflictError(budget.id);
+      if (bigintValue(existing.limitMicros) !== budget.limitMicros)
+        throw new BudgetConflictError(existing.id);
+      return { budget: toBudget(existing), reused: true };
+    });
+  }
+
+  async findBudgetById(id: string): Promise<Budget | undefined> {
+    const rows = await this.sql<BudgetRow[]>`
+      select ${budgetColumns(this.sql)}
+      from budgets
+      where id = ${id}
+      limit 1
+    `;
+    return rows[0] ? toBudget(rows[0]) : undefined;
+  }
+
+  async listBudgets(filter: BudgetListFilter = {}): Promise<Budget[]> {
+    const scope = filter.scope ?? null;
+    const currency = filter.currency ?? null;
+    const rows = await this.sql<BudgetRow[]>`
+      select ${budgetColumns(this.sql)}
+      from budgets
+      where (${scope}::text is null or scope = ${scope})
+        and (${currency}::text is null or currency = ${currency})
+      order by period_start, scope, currency, id
+    `;
+    return rows.map(toBudget);
+  }
+
+  async getBudgetUsage(id: string): Promise<BudgetUsage | undefined> {
+    const budget = await this.selectBudgetById(this.sql, id);
+    if (!budget) return undefined;
+    return toBudgetUsage(
+      budget,
+      await this.selectBudgetSpend(this.sql, budget.id),
+    );
+  }
+
   async record(entry: NewCostEntry): Promise<CostRecordResult> {
+    if (entry.budgetId) return this.recordBudgeted(entry);
     const status: CostStatus = entry.kind === 'reserve' ? 'active' : 'recorded';
     const rows = await this.sql<CostRow[]>`
       insert into cost_entries
@@ -178,6 +313,20 @@ export class SqlCostRepository implements CostRepository {
           reserve.currency,
           input.actual.currency,
         );
+      const reserveBudgetId = reserve.budgetId ?? null;
+      if (
+        input.expectedBudgetId !== undefined &&
+        input.expectedBudgetId !== null &&
+        input.expectedBudgetId !== reserveBudgetId
+      )
+        throw new CostIdempotencyConflictError(
+          input.actual.operationId,
+          input.actual.kind,
+        );
+      if (reserveBudgetId) {
+        const budget = await this.selectBudgetById(tx, reserveBudgetId, true);
+        if (!budget) throw new BudgetNotFoundError(reserveBudgetId);
+      }
 
       const finishExisting = async (
         existing: CostEntry,
@@ -205,12 +354,24 @@ export class SqlCostRepository implements CostRepository {
             reserve.operationId,
             reserve.status,
           );
+        if (
+          reserveBudgetId !== null &&
+          existing.budgetId !== undefined &&
+          existing.budgetId !== null &&
+          existing.budgetId !== reserveBudgetId
+        )
+          throw new CostIdempotencyConflictError(
+            input.actual.operationId,
+            input.actual.kind,
+          );
 
         let linked = existing;
         if (existing.reserveId === null) {
           const linkedRows = await tx<CostRow[]>`
             update cost_entries
-            set reserve_id = ${reserve.id}, updated_at = now()
+            set reserve_id = ${reserve.id},
+                budget_id = coalesce(budget_id, ${reserveBudgetId}::text),
+                updated_at = now()
             where id = ${existing.id}
             returning ${columns(tx)}
           `;
@@ -254,14 +415,14 @@ export class SqlCostRepository implements CostRepository {
         insert into cost_entries
           (id, operation_id, kind, status, actor_id, work_id,
            pipeline_attempt_id, currency, amount_micros,
-           request_fingerprint, evidence, metadata, reserve_id)
+           request_fingerprint, evidence, metadata, reserve_id, budget_id)
         values
           (${input.actual.id}, ${input.actual.operationId}, 'actual',
            'recorded', ${input.actual.actorId}, ${input.actual.workId},
            ${input.actual.pipelineAttemptId}, ${input.actual.currency},
            ${input.actual.amountMicros}, ${input.actual.requestFingerprint},
            ${tx.json(input.actual.evidence)}, ${tx.json(input.actual.metadata)},
-           ${reserve.id})
+           ${reserve.id}, ${reserveBudgetId})
         on conflict (operation_id, kind) do nothing
         returning ${columns(tx)}
       `;
@@ -317,6 +478,11 @@ export class SqlCostRepository implements CostRepository {
           reserve.operationId,
           reserve.status,
         );
+      const reserveBudgetId = reserve.budgetId ?? null;
+      if (reserveBudgetId) {
+        const budget = await this.selectBudgetById(tx, reserveBudgetId, true);
+        if (!budget) throw new BudgetNotFoundError(reserveBudgetId);
+      }
 
       const rows = await tx<CostRow[]>`
         update cost_entries
@@ -395,6 +561,122 @@ export class SqlCostRepository implements CostRepository {
       activeReserveMicros: row ? bigintValue(row.activeReserveMicros) : 0n,
       actualMicros: row ? bigintValue(row.actualMicros) : 0n,
     };
+  }
+
+  private async recordBudgeted(entry: NewCostEntry): Promise<CostRecordResult> {
+    if (!entry.budgetId) throw new CostValidationError('budgetId');
+    const budgetId = entry.budgetId;
+    return this.sql.begin(async (transaction) => {
+      const tx = transaction as unknown as Sql;
+      const existingBeforeLock = await this.selectByOperation(
+        tx,
+        entry.operationId,
+        entry.kind,
+      );
+      if (existingBeforeLock)
+        return this.reuseRecord(existingBeforeLock, entry);
+
+      const budget = await this.selectBudgetById(tx, budgetId, true);
+      if (!budget) throw new BudgetNotFoundError(budgetId);
+      if (budget.currency !== entry.currency)
+        throw new BudgetCurrencyMismatchError(
+          budget.id,
+          budget.currency,
+          entry.currency,
+        );
+
+      const existingAfterLock = await this.selectByOperation(
+        tx,
+        entry.operationId,
+        entry.kind,
+      );
+      if (existingAfterLock) return this.reuseRecord(existingAfterLock, entry);
+
+      if (entry.kind === 'reserve') {
+        const usage = toBudgetUsage(
+          budget,
+          await this.selectBudgetSpend(tx, budget.id),
+        );
+        if (entry.amountMicros > usage.availableMicros)
+          throw new BudgetLimitExceededError(
+            budget.id,
+            budget.currency,
+            budget.limitMicros,
+            usage.actualMicros,
+            usage.activeReserveMicros,
+            entry.amountMicros,
+            usage.availableMicros,
+          );
+      }
+
+      const status: CostStatus =
+        entry.kind === 'reserve' ? 'active' : 'recorded';
+      const rows = await tx<CostRow[]>`
+        insert into cost_entries
+          (id, operation_id, kind, status, actor_id, work_id,
+           pipeline_attempt_id, currency, amount_micros,
+           request_fingerprint, evidence, metadata, budget_id)
+        values
+          (${entry.id}, ${entry.operationId}, ${entry.kind}, ${status},
+           ${entry.actorId}, ${entry.workId}, ${entry.pipelineAttemptId},
+           ${entry.currency}, ${entry.amountMicros},
+           ${entry.requestFingerprint}, ${tx.json(entry.evidence)},
+           ${tx.json(entry.metadata)}, ${budget.id})
+        on conflict (operation_id, kind) do nothing
+        returning ${columns(tx)}
+      `;
+      if (rows[0]) return { entry: toEntry(rows[0]), reused: false };
+
+      const raced = await this.selectByOperation(
+        tx,
+        entry.operationId,
+        entry.kind,
+      );
+      if (!raced) throw new Error('COST_RECORD_NOT_FOUND_AFTER_CONFLICT');
+      return this.reuseRecord(raced, entry);
+    });
+  }
+
+  private reuseRecord(
+    existing: CostEntry,
+    entry: NewCostEntry,
+  ): CostRecordResult {
+    if (existing.requestFingerprint !== entry.requestFingerprint)
+      throw new CostIdempotencyConflictError(entry.operationId, entry.kind);
+    return { entry: existing, reused: true };
+  }
+
+  private async selectBudgetById(
+    sql: Sql,
+    id: string,
+    lock = false,
+  ): Promise<Budget | undefined> {
+    const lockClause = lock ? sql`for update` : sql``;
+    const rows = await sql<BudgetRow[]>`
+      select ${budgetColumns(sql)}
+      from budgets
+      where id = ${id}
+      limit 1
+      ${lockClause}
+    `;
+    return rows[0] ? toBudget(rows[0]) : undefined;
+  }
+
+  private async selectBudgetSpend(
+    sql: Sql,
+    budgetId: string,
+  ): Promise<BudgetSpendRow> {
+    const rows = await sql<BudgetSpendRow[]>`
+      select
+        coalesce(sum(amount_micros) filter (where kind = 'actual'), 0)::text
+          as "actualMicros",
+        coalesce(sum(amount_micros) filter (
+          where kind = 'reserve' and status = 'active'
+        ), 0)::text as "activeReserveMicros"
+      from cost_entries
+      where budget_id = ${budgetId}
+    `;
+    return rows[0] ?? { actualMicros: '0', activeReserveMicros: '0' };
   }
 
   async withCurrencyLock<T>(

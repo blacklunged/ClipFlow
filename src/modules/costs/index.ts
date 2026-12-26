@@ -5,6 +5,10 @@ export {
   normalizeJsonObject,
 } from './fingerprint.js';
 export {
+  validateBudgetDefinition,
+  validateBudgetScope,
+} from './budget.js';
+export {
   COST_AMOUNT_SCALE,
   formatDecimalMoney,
   MAX_COST_AMOUNT_MICROS,
@@ -16,7 +20,16 @@ export {
 } from './money.js';
 export { CostService } from './service.js';
 export {
+  type Budget,
+  BudgetConflictError,
+  type BudgetListFilter,
+  BudgetCurrencyMismatchError,
+  BudgetLimitExceededError,
+  BudgetNotFoundError,
+  type BudgetRecordResult,
+  type BudgetUsage,
   CostCurrencyMismatchError,
+  type CreateBudgetInput,
   type CostEntry,
   CostError,
   type CostErrorCode,

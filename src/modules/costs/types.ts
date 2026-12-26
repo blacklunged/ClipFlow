@@ -22,6 +22,7 @@ export interface CostEntry {
   readonly actorId: string;
   readonly currency: string;
   readonly amountMicros: bigint;
+  readonly budgetId?: string | null;
   readonly requestFingerprint: string;
   readonly evidence: CostJsonObject;
   readonly metadata: CostJsonObject;
@@ -37,6 +38,7 @@ export interface RecordCostInput {
   readonly actorId: string;
   readonly currency: string;
   readonly amountMicros: bigint;
+  readonly budgetId?: string | null;
   readonly workId?: string | null;
   readonly pipelineAttemptId?: string | null;
   readonly evidence?: CostJsonObject;
@@ -60,6 +62,7 @@ export interface NewCostEntry {
   readonly actorId: string;
   readonly currency: string;
   readonly amountMicros: bigint;
+  readonly budgetId?: string | null;
   readonly requestFingerprint: string;
   readonly evidence: CostJsonObject;
   readonly metadata: CostJsonObject;
@@ -68,6 +71,7 @@ export interface NewCostEntry {
 export interface SettleReserveRecord {
   readonly reserveOperationId: string;
   readonly actual: NewCostEntry;
+  readonly expectedBudgetId?: string | null;
 }
 
 export interface ReleaseReserveRecord {
@@ -110,7 +114,61 @@ export interface CostUsage {
   readonly actualMicros: bigint;
 }
 
+export interface Budget {
+  readonly id: string;
+  readonly scope: string;
+  readonly periodStart: string;
+  readonly periodEnd: string;
+  readonly currency: string;
+  readonly limitMicros: bigint;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface CreateBudgetInput {
+  readonly scope: string;
+  readonly periodStart: string;
+  readonly periodEnd: string;
+  readonly currency: string;
+  readonly limitMicros: bigint;
+}
+
+export interface NewBudget {
+  readonly id: string;
+  readonly scope: string;
+  readonly periodStart: string;
+  readonly periodEnd: string;
+  readonly currency: string;
+  readonly limitMicros: bigint;
+}
+
+export interface BudgetRecordResult {
+  readonly budget: Budget;
+  readonly reused: boolean;
+}
+
+export interface BudgetListFilter {
+  readonly scope?: string;
+  readonly currency?: string;
+}
+
+export interface BudgetUsage {
+  readonly budgetId: string;
+  readonly scope: string;
+  readonly periodStart: string;
+  readonly periodEnd: string;
+  readonly currency: string;
+  readonly limitMicros: bigint;
+  readonly actualMicros: bigint;
+  readonly activeReserveMicros: bigint;
+  readonly availableMicros: bigint;
+}
+
 export interface CostRepository {
+  createBudget(budget: NewBudget): Promise<BudgetRecordResult>;
+  findBudgetById(id: string): Promise<Budget | undefined>;
+  listBudgets(filter?: BudgetListFilter): Promise<Budget[]>;
+  getBudgetUsage(id: string): Promise<BudgetUsage | undefined>;
   record(entry: NewCostEntry): Promise<CostRecordResult>;
   settleReserve(input: SettleReserveRecord): Promise<CostSettlementResult>;
   releaseReserve(input: ReleaseReserveRecord): Promise<CostReleaseResult>;
@@ -132,7 +190,11 @@ export type CostErrorCode =
   | 'COST_IDEMPOTENCY_CONFLICT'
   | 'COST_RESERVE_NOT_FOUND'
   | 'COST_RESERVE_STATE_CONFLICT'
-  | 'COST_CURRENCY_MISMATCH';
+  | 'COST_CURRENCY_MISMATCH'
+  | 'BUDGET_LIMIT_EXCEEDED'
+  | 'BUDGET_NOT_FOUND'
+  | 'BUDGET_CURRENCY_MISMATCH'
+  | 'BUDGET_CONFLICT';
 
 export class CostError extends Error {
   constructor(
@@ -189,5 +251,48 @@ export class CostCurrencyMismatchError extends CostError {
       `${operationId}:${reserveCurrency}:${actualCurrency}`,
     );
     this.name = 'CostCurrencyMismatchError';
+  }
+}
+
+export class BudgetLimitExceededError extends CostError {
+  constructor(
+    readonly budgetId: string,
+    readonly currency: string,
+    readonly limitMicros: bigint,
+    readonly actualMicros: bigint,
+    readonly activeReserveMicros: bigint,
+    readonly requestedMicros: bigint,
+    readonly availableMicros: bigint,
+  ) {
+    super('BUDGET_LIMIT_EXCEEDED', budgetId);
+    this.name = 'BudgetLimitExceededError';
+  }
+}
+
+export class BudgetNotFoundError extends CostError {
+  constructor(readonly budgetId: string) {
+    super('BUDGET_NOT_FOUND', budgetId);
+    this.name = 'BudgetNotFoundError';
+  }
+}
+
+export class BudgetCurrencyMismatchError extends CostError {
+  constructor(
+    readonly budgetId: string,
+    readonly budgetCurrency: string,
+    readonly requestedCurrency: string,
+  ) {
+    super(
+      'BUDGET_CURRENCY_MISMATCH',
+      `${budgetId}:${budgetCurrency}:${requestedCurrency}`,
+    );
+    this.name = 'BudgetCurrencyMismatchError';
+  }
+}
+
+export class BudgetConflictError extends CostError {
+  constructor(readonly budgetId: string) {
+    super('BUDGET_CONFLICT', budgetId);
+    this.name = 'BudgetConflictError';
   }
 }

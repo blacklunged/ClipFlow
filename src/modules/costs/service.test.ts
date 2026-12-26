@@ -8,6 +8,14 @@ import {
 } from './money.js';
 import { CostService } from './service.js';
 import {
+  BudgetConflictError,
+  BudgetCurrencyMismatchError,
+  BudgetLimitExceededError,
+  BudgetNotFoundError,
+  type Budget,
+  type BudgetListFilter,
+  type BudgetRecordResult,
+  type BudgetUsage,
   CostCurrencyMismatchError,
   type CostEntry,
   CostIdempotencyConflictError,
@@ -21,6 +29,7 @@ import {
   type CostSettlementResult,
   type CostUsage,
   CostValidationError,
+  type NewBudget,
   type NewCostEntry,
   type ReleaseReserveRecord,
   type SettleReserveRecord,
@@ -28,7 +37,59 @@ import {
 
 class MemoryCostRepository implements CostRepository {
   readonly entries = new Map<string, CostEntry>();
+  readonly budgets = new Map<string, Budget>();
   private tick = Date.parse('2026-12-26T10:00:00.000Z');
+
+  async createBudget(input: NewBudget): Promise<BudgetRecordResult> {
+    const existing = [...this.budgets.values()].find(
+      (budget) =>
+        budget.scope === input.scope &&
+        budget.periodStart === input.periodStart &&
+        budget.periodEnd === input.periodEnd &&
+        budget.currency === input.currency,
+    );
+    if (existing) {
+      if (existing.limitMicros !== input.limitMicros)
+        throw new BudgetConflictError(existing.id);
+      return { budget: structuredClone(existing), reused: true };
+    }
+    const now = this.nextDate();
+    const budget: Budget = {
+      ...input,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.budgets.set(budget.id, budget);
+    return { budget: structuredClone(budget), reused: false };
+  }
+
+  async findBudgetById(id: string): Promise<Budget | undefined> {
+    const budget = this.budgets.get(id);
+    return budget ? structuredClone(budget) : undefined;
+  }
+
+  async listBudgets(filter: BudgetListFilter = {}): Promise<Budget[]> {
+    return [...this.budgets.values()]
+      .filter(
+        (budget) =>
+          (filter.scope === undefined || budget.scope === filter.scope) &&
+          (filter.currency === undefined ||
+            budget.currency === filter.currency),
+      )
+      .sort(
+        (left, right) =>
+          left.periodStart.localeCompare(right.periodStart) ||
+          left.scope.localeCompare(right.scope) ||
+          left.currency.localeCompare(right.currency) ||
+          left.id.localeCompare(right.id),
+      )
+      .map((budget) => structuredClone(budget));
+  }
+
+  async getBudgetUsage(id: string): Promise<BudgetUsage | undefined> {
+    const budget = this.budgets.get(id);
+    return budget ? this.budgetUsage(budget) : undefined;
+  }
 
   async record(entry: NewCostEntry): Promise<CostRecordResult> {
     const existing = this.find(entry.operationId, entry.kind);
@@ -36,6 +97,27 @@ class MemoryCostRepository implements CostRepository {
       if (existing.requestFingerprint !== entry.requestFingerprint)
         throw new CostIdempotencyConflictError(entry.operationId, entry.kind);
       return { entry: structuredClone(existing), reused: true };
+    }
+    if (entry.kind === 'reserve' && entry.budgetId) {
+      const budget = this.budgets.get(entry.budgetId);
+      if (!budget) throw new BudgetNotFoundError(entry.budgetId);
+      if (budget.currency !== entry.currency)
+        throw new BudgetCurrencyMismatchError(
+          budget.id,
+          budget.currency,
+          entry.currency,
+        );
+      const usage = this.budgetUsage(budget);
+      if (entry.amountMicros > usage.availableMicros)
+        throw new BudgetLimitExceededError(
+          budget.id,
+          budget.currency,
+          budget.limitMicros,
+          usage.actualMicros,
+          usage.activeReserveMicros,
+          entry.amountMicros,
+          usage.availableMicros,
+        );
     }
     const now = this.nextDate();
     const created: CostEntry = {
@@ -48,6 +130,7 @@ class MemoryCostRepository implements CostRepository {
       actorId: entry.actorId,
       currency: entry.currency,
       amountMicros: entry.amountMicros,
+      budgetId: entry.budgetId ?? null,
       requestFingerprint: entry.requestFingerprint,
       evidence: structuredClone(entry.evidence),
       metadata: structuredClone(entry.metadata),
@@ -71,6 +154,15 @@ class MemoryCostRepository implements CostRepository {
         reserve.operationId,
         reserve.currency,
         input.actual.currency,
+      );
+    if (
+      input.expectedBudgetId !== undefined &&
+      input.expectedBudgetId !== null &&
+      input.expectedBudgetId !== reserve.budgetId
+    )
+      throw new CostIdempotencyConflictError(
+        input.actual.operationId,
+        input.actual.kind,
       );
     const existing = this.find(input.actual.operationId, 'actual');
     if (existing) {
@@ -102,7 +194,12 @@ class MemoryCostRepository implements CostRepository {
           reserve.status,
         );
       const now = this.nextDate();
-      const linked = { ...existing, reserveId: reserve.id, updatedAt: now };
+      const linked = {
+        ...existing,
+        budgetId: reserve.budgetId ?? existing.budgetId ?? null,
+        reserveId: reserve.id,
+        updatedAt: now,
+      };
       const settledReserve: CostEntry = {
         ...reserve,
         status: 'settled',
@@ -136,6 +233,7 @@ class MemoryCostRepository implements CostRepository {
       actorId: input.actual.actorId,
       currency: input.actual.currency,
       amountMicros: input.actual.amountMicros,
+      budgetId: reserve.budgetId ?? null,
       requestFingerprint: input.actual.requestFingerprint,
       evidence: structuredClone(input.actual.evidence),
       metadata: structuredClone(input.actual.metadata),
@@ -252,6 +350,28 @@ class MemoryCostRepository implements CostRepository {
     return `${operationId}:${kind}`;
   }
 
+  private budgetUsage(budget: Budget): BudgetUsage {
+    let actualMicros = 0n;
+    let activeReserveMicros = 0n;
+    for (const entry of this.entries.values()) {
+      if (entry.budgetId !== budget.id) continue;
+      if (entry.kind === 'actual') actualMicros += entry.amountMicros;
+      if (entry.kind === 'reserve' && entry.status === 'active')
+        activeReserveMicros += entry.amountMicros;
+    }
+    return {
+      budgetId: budget.id,
+      scope: budget.scope,
+      periodStart: budget.periodStart,
+      periodEnd: budget.periodEnd,
+      currency: budget.currency,
+      limitMicros: budget.limitMicros,
+      actualMicros,
+      activeReserveMicros,
+      availableMicros: budget.limitMicros - actualMicros - activeReserveMicros,
+    };
+  }
+
   private find(operationId: string, kind: CostKind): CostEntry | undefined {
     return this.entries.get(this.key(operationId, kind));
   }
@@ -268,7 +388,11 @@ function service() {
   let nextId = 0;
   return {
     repository,
-    value: new CostService(repository, () => `cost-${++nextId}`),
+    value: new CostService(
+      repository,
+      () => `cost-${++nextId}`,
+      () => `budget-${++nextId}`,
+    ),
   };
 }
 
@@ -468,6 +592,306 @@ describe('cost service', () => {
         reason: 'missing',
       }),
       (error: unknown) => error instanceof CostReserveNotFoundError,
+    );
+  });
+});
+
+describe('cost budgets', () => {
+  it('stores exact scoped half-open budgets and rejects invalid definitions', async () => {
+    const { value } = service();
+    const created = await value.createBudget({
+      scope: 'provider:openrouter',
+      periodStart: '2026-12-01T03:00:00+03:00',
+      periodEnd: '2026-12-02T00:00:00Z',
+      currency: 'USD',
+      limitMicros: 9_007_199_254_740_993n,
+    });
+
+    assert.equal(created.reused, false);
+    assert.equal(created.budget.periodStart, '2026-12-01T00:00:00.000Z');
+    assert.equal(created.budget.periodEnd, '2026-12-02T00:00:00.000Z');
+    assert.equal(created.budget.limitMicros, 9_007_199_254_740_993n);
+
+    const repeated = await value.createBudget({
+      scope: 'provider:openrouter',
+      periodStart: '2026-12-01T00:00:00Z',
+      periodEnd: '2026-12-02T00:00:00Z',
+      currency: 'USD',
+      limitMicros: 9_007_199_254_740_993n,
+    });
+    assert.equal(repeated.reused, true);
+    assert.equal(repeated.budget.id, created.budget.id);
+
+    await assert.rejects(
+      value.createBudget({
+        scope: 'provider:openrouter',
+        periodStart: '2026-12-01T00:00:00Z',
+        periodEnd: '2026-12-02T00:00:00Z',
+        currency: 'USD',
+        limitMicros: 1n,
+      }),
+      (error: unknown) => error instanceof BudgetConflictError,
+    );
+    assert.throws(
+      () =>
+        value.createBudget({
+          scope: 'provider:openrouter',
+          periodStart: '2026-12-02T00:00:00Z',
+          periodEnd: '2026-12-02T00:00:00Z',
+          currency: 'USD',
+          limitMicros: 1n,
+        }),
+      (error: unknown) =>
+        error instanceof CostValidationError && error.field === 'periodEnd',
+    );
+    assert.throws(
+      () =>
+        value.createBudget({
+          scope: '   ',
+          periodStart: '2026-12-01T00:00:00Z',
+          periodEnd: '2026-12-02T00:00:00Z',
+          currency: 'USD',
+          limitMicros: 1n,
+        }),
+      (error: unknown) =>
+        error instanceof CostValidationError && error.field === 'scope',
+    );
+    assert.throws(
+      () =>
+        value.createBudget({
+          scope: 'provider:openrouter',
+          periodStart: '2026-12-01T00:00:00Z',
+          periodEnd: '2026-12-02T00:00:00Z',
+          currency: 'USD',
+          limitMicros: 1 as unknown as bigint,
+        }),
+      (error: unknown) =>
+        error instanceof CostValidationError && error.field === 'limitMicros',
+    );
+  });
+
+  it('enforces limits, currency and idempotency without partial reserves', async () => {
+    const { value } = service();
+    const budget = (
+      await value.createBudget({
+        scope: 'provider:openrouter',
+        periodStart: '2026-12-01T00:00:00Z',
+        periodEnd: '2026-12-02T00:00:00Z',
+        currency: 'USD',
+        limitMicros: 100n,
+      })
+    ).budget;
+    const otherBudget = (
+      await value.createBudget({
+        scope: 'provider:other',
+        periodStart: '2026-12-01T00:00:00Z',
+        periodEnd: '2026-12-02T00:00:00Z',
+        currency: 'USD',
+        limitMicros: 100n,
+      })
+    ).budget;
+
+    const firstInput = {
+      operationId: 'budget-operation-1',
+      actorId: 'operator-1',
+      currency: 'USD',
+      amountMicros: 60n,
+      budgetId: budget.id,
+      metadata: { model: 'fixture-v1' },
+    };
+    const first = await value.reserve(firstInput);
+    assert.equal(first.reused, false);
+    assert.equal(first.entry.budgetId, budget.id);
+
+    const repeated = await value.reserve(firstInput);
+    assert.equal(repeated.reused, true);
+    assert.equal(repeated.entry.id, first.entry.id);
+    await assert.rejects(
+      value.reserve({ ...firstInput, amountMicros: 61n }),
+      (error: unknown) => error instanceof CostIdempotencyConflictError,
+    );
+    await assert.rejects(
+      value.reserve({ ...firstInput, budgetId: otherBudget.id }),
+      (error: unknown) => error instanceof CostIdempotencyConflictError,
+    );
+
+    await assert.rejects(
+      value.reserve({
+        operationId: 'budget-too-large',
+        actorId: 'operator-1',
+        currency: 'USD',
+        amountMicros: 41n,
+        budgetId: budget.id,
+      }),
+      (error: unknown) =>
+        error instanceof BudgetLimitExceededError &&
+        error.availableMicros === 40n &&
+        error.requestedMicros === 41n,
+    );
+    assert.equal(
+      await value.findByOperation('budget-too-large', 'reserve'),
+      undefined,
+    );
+    assert.equal(
+      (await value.list({ operationId: 'budget-too-large' })).length,
+      0,
+    );
+
+    await assert.rejects(
+      value.reserve({
+        operationId: 'budget-wrong-currency',
+        actorId: 'operator-1',
+        currency: 'EUR',
+        amountMicros: 1n,
+        budgetId: budget.id,
+      }),
+      (error: unknown) => error instanceof BudgetCurrencyMismatchError,
+    );
+    await assert.rejects(
+      value.reserve({
+        operationId: 'budget-missing',
+        actorId: 'operator-1',
+        currency: 'USD',
+        amountMicros: 1n,
+        budgetId: 'missing-budget',
+      }),
+      (error: unknown) => error instanceof BudgetNotFoundError,
+    );
+    assert.deepEqual(await value.budgetUsage(budget.id), {
+      budgetId: budget.id,
+      scope: budget.scope,
+      periodStart: budget.periodStart,
+      periodEnd: budget.periodEnd,
+      currency: budget.currency,
+      limitMicros: 100n,
+      actualMicros: 0n,
+      activeReserveMicros: 60n,
+      availableMicros: 40n,
+    });
+  });
+
+  it('allows one of two concurrent reservations when one operation remains', async () => {
+    const { value } = service();
+    const budget = (
+      await value.createBudget({
+        scope: 'provider:openrouter',
+        periodStart: '2026-12-01T00:00:00Z',
+        periodEnd: '2026-12-02T00:00:00Z',
+        currency: 'USD',
+        limitMicros: 100n,
+      })
+    ).budget;
+    const providerCalls: string[] = [];
+    const attempt = async (operationId: string) => {
+      const result = await value.reserve({
+        operationId,
+        actorId: 'operator-1',
+        currency: 'USD',
+        amountMicros: 100n,
+        budgetId: budget.id,
+      });
+      providerCalls.push(operationId);
+      return result;
+    };
+
+    const results = await Promise.allSettled([
+      attempt('budget-concurrent-a'),
+      attempt('budget-concurrent-b'),
+    ]);
+    const succeeded = results.filter(
+      (result): result is PromiseFulfilledResult<CostRecordResult> =>
+        result.status === 'fulfilled',
+    );
+    const rejected = results.filter(
+      (result): result is PromiseRejectedResult => result.status === 'rejected',
+    );
+
+    assert.equal(succeeded.length, 1);
+    assert.equal(rejected.length, 1);
+    assert.equal(rejected[0]?.reason instanceof BudgetLimitExceededError, true);
+    assert.equal(providerCalls.length, 1);
+    assert.equal((await value.list({ kind: 'reserve' })).length, 1);
+    assert.equal((await value.budgetUsage(budget.id))?.availableMicros, 0n);
+  });
+
+  it('restores room after release and counts settled actuals once', async () => {
+    const { value } = service();
+    const budget = (
+      await value.createBudget({
+        scope: 'provider:openrouter',
+        periodStart: '2026-12-01T00:00:00Z',
+        periodEnd: '2026-12-02T00:00:00Z',
+        currency: 'USD',
+        limitMicros: 100n,
+      })
+    ).budget;
+    await value.reserve({
+      operationId: 'budget-release',
+      actorId: 'operator-1',
+      currency: 'USD',
+      amountMicros: 100n,
+      budgetId: budget.id,
+    });
+    await assert.rejects(
+      value.reserve({
+        operationId: 'budget-blocked',
+        actorId: 'operator-1',
+        currency: 'USD',
+        amountMicros: 1n,
+        budgetId: budget.id,
+      }),
+      (error: unknown) => error instanceof BudgetLimitExceededError,
+    );
+
+    await value.release({
+      operationId: 'budget-release',
+      actorId: 'operator-1',
+      reason: 'provider confirmed no charge',
+    });
+    assert.deepEqual(
+      {
+        active: (await value.budgetUsage(budget.id))?.activeReserveMicros,
+        available: (await value.budgetUsage(budget.id))?.availableMicros,
+      },
+      { active: 0n, available: 100n },
+    );
+
+    await value.reserve({
+      operationId: 'budget-settle',
+      actorId: 'operator-1',
+      currency: 'USD',
+      amountMicros: 60n,
+      budgetId: budget.id,
+    });
+    const settled = await value.settle({
+      operationId: 'budget-settle',
+      actorId: 'operator-1',
+      currency: 'USD',
+      amountMicros: 150n,
+    });
+    assert.equal(settled.entry.budgetId, budget.id);
+    assert.deepEqual(await value.budgetUsage(budget.id), {
+      budgetId: budget.id,
+      scope: budget.scope,
+      periodStart: budget.periodStart,
+      periodEnd: budget.periodEnd,
+      currency: budget.currency,
+      limitMicros: 100n,
+      actualMicros: 150n,
+      activeReserveMicros: 0n,
+      availableMicros: -50n,
+    });
+    await assert.rejects(
+      value.reserve({
+        operationId: 'budget-after-overspend',
+        actorId: 'operator-1',
+        currency: 'USD',
+        amountMicros: 1n,
+        budgetId: budget.id,
+      }),
+      (error: unknown) =>
+        error instanceof BudgetLimitExceededError &&
+        error.availableMicros === -50n,
     );
   });
 });

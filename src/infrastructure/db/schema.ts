@@ -442,6 +442,46 @@ export const pipelineAttempts = pgTable(
   ],
 );
 
+export const budgets = pgTable(
+  'budgets',
+  {
+    id: text('id').primaryKey(),
+    scope: text('scope').notNull(),
+    periodStart: timestamp('period_start', { withTimezone: true }).notNull(),
+    periodEnd: timestamp('period_end', { withTimezone: true }).notNull(),
+    currency: char('currency', { length: 3 }).notNull(),
+    limitMicros: bigint('limit_micros', { mode: 'bigint' }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    unique('budgets_scope_period_currency_unique').on(
+      table.scope,
+      table.periodStart,
+      table.periodEnd,
+      table.currency,
+    ),
+    check('budgets_id_length', sql`length(${table.id}) between 1 and 128`),
+    check(
+      'budgets_scope_valid',
+      sql`length(${table.scope}) between 1 and 128 and length(btrim(${table.scope})) > 0 and ${table.scope} !~ '[[:cntrl:]]'`,
+    ),
+    check(
+      'budgets_period_valid',
+      sql`${table.periodStart} < ${table.periodEnd}`,
+    ),
+    check('budgets_currency_valid', sql`${table.currency} ~ '^[A-Z]{3}$'`),
+    check(
+      'budgets_limit_micros_range',
+      sql`${table.limitMicros} between 0 and 9223372036854775807`,
+    ),
+  ],
+);
+
 export const costEntries = pgTable(
   'cost_entries',
   {
@@ -457,6 +497,9 @@ export const costEntries = pgTable(
       () => pipelineAttempts.id,
       { onDelete: 'restrict' },
     ),
+    budgetId: text('budget_id').references(() => budgets.id, {
+      onDelete: 'restrict',
+    }),
     currency: char('currency', { length: 3 }).notNull(),
     amountMicros: bigint('amount_micros', { mode: 'bigint' }).notNull(),
     requestFingerprint: char('request_fingerprint', { length: 64 }).notNull(),
@@ -500,6 +543,9 @@ export const costEntries = pgTable(
       table.kind,
       table.status,
     ),
+    index('cost_entries_budget_usage_idx')
+      .on(table.budgetId, table.kind, table.status)
+      .where(sql`${table.budgetId} is not null`),
     check('cost_entries_id_length', sql`length(${table.id}) between 1 and 128`),
     check(
       'cost_entries_operation_id_valid',
@@ -533,6 +579,10 @@ export const costEntries = pgTable(
     check(
       'cost_entries_kind_status_valid',
       sql`(${table.kind} in ('estimate', 'actual') and ${table.status} = 'recorded') or (${table.kind} = 'reserve' and ${table.status} in ('active', 'settled', 'released'))`,
+    ),
+    check(
+      'cost_entries_budget_kind_valid',
+      sql`${table.budgetId} is null or ${table.kind} in ('reserve', 'actual')`,
     ),
     check(
       'cost_entries_reserve_link_valid',

@@ -4,8 +4,12 @@ import {
   createCostRequestFingerprint,
   normalizeJsonObject,
 } from './fingerprint.js';
+import { validateBudgetDefinition } from './budget.js';
 import { validateAmountMicros, validateCurrency } from './money.js';
 import {
+  type BudgetListFilter,
+  type BudgetRecordResult,
+  type BudgetUsage,
   type CostEntry,
   type CostKind,
   type CostListFilter,
@@ -15,6 +19,7 @@ import {
   type CostSettlementResult,
   type CostUsage,
   CostValidationError,
+  type CreateBudgetInput,
   type NewCostEntry,
   type RecordCostInput,
   type ReleaseCostInput,
@@ -67,7 +72,39 @@ export class CostService {
   constructor(
     private readonly repository: CostRepository,
     private readonly newId: () => string = () => `cost-${randomUUID()}`,
+    private readonly newBudgetId: () => string = () => `budget-${randomUUID()}`,
   ) {}
+
+  createBudget(input: CreateBudgetInput): Promise<BudgetRecordResult> {
+    const definition = validateBudgetDefinition(input);
+    return this.repository.createBudget({
+      id: identifier(this.newBudgetId(), 'id'),
+      ...definition,
+    });
+  }
+
+  findBudgetById(
+    id: string,
+  ): Promise<BudgetRecordResult['budget'] | undefined> {
+    return this.repository.findBudgetById(identifier(id, 'id'));
+  }
+
+  listBudgets(
+    filter: BudgetListFilter = {},
+  ): Promise<BudgetRecordResult['budget'][]> {
+    return this.repository.listBudgets({
+      ...(filter.scope === undefined
+        ? {}
+        : { scope: identifier(filter.scope, 'scope') }),
+      ...(filter.currency === undefined
+        ? {}
+        : { currency: validateCurrency(filter.currency) }),
+    });
+  }
+
+  budgetUsage(id: string): Promise<BudgetUsage | undefined> {
+    return this.repository.getBudgetUsage(identifier(id, 'id'));
+  }
 
   recordEstimate(input: RecordCostInput): Promise<CostRecordResult> {
     return this.repository.record(this.prepareRecord(input, 'estimate'));
@@ -82,10 +119,12 @@ export class CostService {
   }
 
   settle(input: RecordCostInput): Promise<CostSettlementResult> {
-    const actual = this.prepareRecord(input, 'actual');
+    const expectedBudgetId = optionalIdentifier(input.budgetId, 'budgetId');
+    const actual = this.prepareRecord({ ...input, budgetId: null }, 'actual');
     return this.repository.settleReserve({
       reserveOperationId: actual.operationId,
       actual,
+      expectedBudgetId,
     });
   }
 
@@ -158,7 +197,8 @@ export class CostService {
   ): Promise<T> {
     return this.repository.withCurrencyLock(
       validateCurrency(currency),
-      (repository) => work(new CostService(repository, this.newId)),
+      (repository) =>
+        work(new CostService(repository, this.newId, this.newBudgetId)),
     );
   }
 
@@ -173,6 +213,16 @@ export class CostService {
     );
     const currency = validateCurrency(input.currency);
     const amountMicros = validateAmountMicros(input.amountMicros);
+    if (
+      kind !== 'reserve' &&
+      input.budgetId !== undefined &&
+      input.budgetId !== null
+    )
+      throw new CostValidationError('budgetId');
+    const budgetId =
+      kind === 'reserve'
+        ? optionalIdentifier(input.budgetId, 'budgetId')
+        : null;
     const evidence = normalizeJsonObject(input.evidence ?? {}, 'evidence');
     const metadata = normalizeJsonObject(input.metadata ?? {}, 'metadata');
     return {
@@ -184,6 +234,7 @@ export class CostService {
       actorId,
       currency,
       amountMicros,
+      budgetId,
       evidence,
       metadata,
       requestFingerprint: createCostRequestFingerprint({
@@ -194,6 +245,7 @@ export class CostService {
         actorId,
         currency,
         amountMicros,
+        budgetId,
         evidence,
         metadata,
       }),
