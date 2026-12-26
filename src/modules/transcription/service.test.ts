@@ -1,0 +1,102 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import type { ManualResult, WorkView } from '../pipeline/work.js';
+import { RevisionConflict } from '../pipeline/work.js';
+import type { ArtifactWithLink } from '../sources/work-artifacts.js';
+import { TranscriptionService } from './service.js';
+
+const checksum = 'a'.repeat(64);
+const source: ArtifactWithLink = {
+  artifact: {
+    id: 'video-1',
+    storageKey: '/private/video.mp4',
+    sizeBytes: 10,
+    sha256: checksum,
+    kind: 'video',
+    mediaType: 'video/mp4',
+  },
+  link: {
+    id: 'link-1',
+    workId: 'work-1',
+    artifactId: 'video-1',
+    role: 'video',
+    origin: 'upload',
+    originRef: null,
+    filename: 'video.mp4',
+    actorId: 'operator-1',
+    metadata: {},
+    createdAt: '2026-12-26T10:00:00.000Z',
+  },
+};
+
+class MemoryWorks {
+  private view: WorkView = {
+    id: 'work-1',
+    title: 'Subtitles',
+    ownerId: 'operator-1',
+    revision: 1,
+    results: [],
+  };
+
+  async get(id: string, actorId: string): Promise<WorkView | null> {
+    return id === 'work-1' && actorId === 'operator-1'
+      ? structuredClone(this.view)
+      : null;
+  }
+
+  async addManualResult(
+    workId: string,
+    actorId: string,
+    expectedRevision: number,
+    result: ManualResult,
+  ): Promise<number> {
+    const current = await this.get(workId, actorId);
+    assert.ok(current);
+    if (current.revision !== expectedRevision)
+      throw new RevisionConflict(current.revision);
+    this.view.results.push(structuredClone(result));
+    this.view.revision += 1;
+    return this.view.revision;
+  }
+}
+
+test('imports a timed subtitle into an immutable work result', async () => {
+  const works = new MemoryWorks();
+  const service = new TranscriptionService(
+    works,
+    { list: async () => [source] },
+    () => 'transcript-1',
+  );
+  const imported = await service.import('work-1', 'operator-1', {
+    format: 'srt',
+    content: '1\n00:02:00,000 --> 00:02:02,000\nПривет, мир!\n',
+    timeBase: 'source',
+    audioArtifactId: 'video-1',
+  });
+  assert.deepEqual(imported, {
+    id: 'transcript-1',
+    revision: 1,
+    audioArtifactId: 'video-1',
+    timeBase: 'source',
+    segments: [{ startMs: 120_000, endMs: 122_000, text: 'Привет, мир!' }],
+  });
+  assert.deepEqual(await service.list('work-1', 'operator-1'), [imported]);
+  const view = await works.get('work-1', 'operator-1');
+  assert.equal(view?.results.length, 1);
+  assert.deepEqual(view?.results[0]?.inputRefs, [
+    {
+      kind: 'artifact',
+      id: 'video-1',
+      checksum: { algorithm: 'sha256', hex: checksum },
+    },
+  ]);
+  await assert.rejects(
+    service.import('work-1', 'operator-1', {
+      format: 'srt',
+      content: '1\n00:00:00,000 --> 00:00:01,000\nТекст\n',
+      timeBase: 'source',
+      audioArtifactId: 'missing',
+    }),
+    /SOURCE_NOT_FOUND/,
+  );
+});

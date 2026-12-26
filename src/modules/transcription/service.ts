@@ -1,0 +1,213 @@
+import { randomUUID } from 'node:crypto';
+import { type ContractError, parseTranscript } from '../../contracts/index.js';
+import type {
+  ManualResult,
+  WorkRepository,
+  WorkView,
+} from '../pipeline/work.js';
+import { RevisionConflict } from '../pipeline/work.js';
+import type {
+  ArtifactWithLink,
+  WorkArtifactRepository,
+} from '../sources/work-artifacts.js';
+import { TranscriptionError } from './errors.js';
+import {
+  parseTranscriptImport,
+  type TranscriptImportFormat,
+  type TranscriptSegment,
+  type TranscriptTimeBase,
+} from './importers.js';
+
+export interface TranscriptView {
+  id: string;
+  revision: number;
+  audioArtifactId: string;
+  timeBase: 'source';
+  segments: TranscriptSegment[];
+}
+
+export interface ImportTranscriptInput {
+  format: TranscriptImportFormat;
+  content: string;
+  timeBase: TranscriptTimeBase;
+  fragmentStartMs?: number;
+  audioArtifactId: string;
+}
+
+function parseStoredTranscript(result: ManualResult): TranscriptView {
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = parseTranscript(result.payload);
+  } catch (error) {
+    throw new TranscriptionError(
+      'INVALID_TRANSCRIPT',
+      'stored',
+      { resultId: result.id, revision: result.revision },
+      { cause: error as ContractError },
+    );
+  }
+  return {
+    id: parsed.id as string,
+    revision: parsed.revision as number,
+    audioArtifactId: parsed.audioArtifactId as string,
+    timeBase: parsed.timeBase as 'source',
+    segments: parsed.segments as TranscriptSegment[],
+  };
+}
+
+function latestTranscripts(work: WorkView): TranscriptView[] {
+  const latest = new Map<string, TranscriptView>();
+  for (const result of work.results) {
+    if (result.kind !== 'transcript') continue;
+    const transcript = parseStoredTranscript(result);
+    const previous = latest.get(transcript.id);
+    if (!previous || previous.revision < transcript.revision)
+      latest.set(transcript.id, transcript);
+  }
+  return [...latest.values()].sort((left, right) =>
+    left.id.localeCompare(right.id),
+  );
+}
+
+function inputRef(file: ArtifactWithLink) {
+  return {
+    kind: 'artifact',
+    id: file.artifact.id,
+    checksum: { algorithm: 'sha256', hex: file.artifact.sha256 },
+  };
+}
+
+export class TranscriptionService {
+  constructor(
+    private readonly works: Pick<WorkRepository, 'get' | 'addManualResult'>,
+    private readonly links: Pick<WorkArtifactRepository, 'list'>,
+    private readonly newId: () => string = () => `transcript-${randomUUID()}`,
+  ) {}
+
+  async list(workId: string, actorId: string): Promise<TranscriptView[]> {
+    const work = await this.works.get(workId, actorId);
+    if (!work) throw new TranscriptionError('WORK_NOT_FOUND');
+    return latestTranscripts(work);
+  }
+
+  async get(
+    workId: string,
+    actorId: string,
+    transcriptId: string,
+    revision?: number,
+  ): Promise<TranscriptView> {
+    const work = await this.works.get(workId, actorId);
+    if (!work) throw new TranscriptionError('WORK_NOT_FOUND');
+    const matches = work.results
+      .filter(
+        (result) => result.kind === 'transcript' && result.id === transcriptId,
+      )
+      .map(parseStoredTranscript)
+      .filter((item) => revision === undefined || item.revision === revision)
+      .sort((left, right) => right.revision - left.revision);
+    if (!matches[0]) throw new TranscriptionError('TRANSCRIPT_NOT_FOUND');
+    return matches[0];
+  }
+
+  async import(
+    workId: string,
+    actorId: string,
+    value: unknown,
+  ): Promise<TranscriptView> {
+    if (value === null || typeof value !== 'object' || Array.isArray(value))
+      throw new TranscriptionError('INVALID_IMPORT_REQUEST');
+    const input = value as Partial<ImportTranscriptInput> &
+      Record<string, unknown>;
+    const allowed = [
+      'format',
+      'content',
+      'timeBase',
+      'fragmentStartMs',
+      'audioArtifactId',
+    ];
+    if (
+      Object.keys(input).some((key) => !allowed.includes(key)) ||
+      !['srt', 'vtt', 'json'].includes(input.format ?? '') ||
+      typeof input.content !== 'string' ||
+      (input.timeBase !== 'source' && input.timeBase !== 'fragment') ||
+      typeof input.audioArtifactId !== 'string' ||
+      !input.audioArtifactId.trim()
+    )
+      throw new TranscriptionError('INVALID_IMPORT_REQUEST');
+    const work = await this.works.get(workId, actorId);
+    if (!work) throw new TranscriptionError('WORK_NOT_FOUND');
+    const files = await this.links.list(workId, actorId);
+    const source = files.find(
+      (item) =>
+        item.artifact.id === input.audioArtifactId &&
+        (item.link.role === 'video' || item.link.role === 'audio'),
+    );
+    if (!source) throw new TranscriptionError('SOURCE_NOT_FOUND');
+
+    const segments = parseTranscriptImport(
+      input.format as TranscriptImportFormat,
+      input.content as string,
+      {
+        timeBase: input.timeBase as TranscriptTimeBase,
+        ...(input.fragmentStartMs === undefined
+          ? {}
+          : { fragmentStartMs: input.fragmentStartMs as number }),
+      },
+    );
+    const id = this.newId();
+    const result: ManualResult = {
+      id,
+      revision: 1,
+      kind: 'transcript',
+      schemaVersion: 1,
+      actorId,
+      inputRefs: [inputRef(source)],
+      validationStatus: 'accepted',
+      payload: {
+        schemaVersion: 1,
+        kind: 'transcript',
+        id,
+        revision: 1,
+        audioArtifactId: source.artifact.id,
+        timeBase: 'source',
+        segments,
+      },
+    };
+    await this.append(workId, actorId, result);
+    return {
+      id,
+      revision: 1,
+      audioArtifactId: source.artifact.id,
+      timeBase: 'source',
+      segments,
+    };
+  }
+
+  private async append(
+    workId: string,
+    actorId: string,
+    result: ManualResult,
+  ): Promise<void> {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const work = await this.works.get(workId, actorId);
+      if (!work) throw new TranscriptionError('WORK_NOT_FOUND');
+      try {
+        await this.works.addManualResult(
+          workId,
+          actorId,
+          work.revision,
+          result,
+        );
+        return;
+      } catch (error) {
+        if (error instanceof RevisionConflict && attempt < 2) continue;
+        throw new TranscriptionError(
+          'TRANSCRIPT_REVISION_CONFLICT',
+          undefined,
+          { currentRevision: work.revision },
+          { cause: error },
+        );
+      }
+    }
+  }
+}

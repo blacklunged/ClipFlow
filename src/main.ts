@@ -30,11 +30,11 @@ import { apiPort, positiveInteger } from './config.js';
 import { ClipyyyAdapter } from './infrastructure/media/clipyyy-adapter.js';
 import { FfmpegClipRenderer } from './infrastructure/media/ffmpeg-clip-renderer.js';
 import { FfmpegDecoder } from './infrastructure/media/ffmpeg-decoder.js';
-import { FfmpegExactFrameExtractor } from './infrastructure/media/ffmpeg-frame-extractor.js';
 import {
   FfmpegExecutionError,
   FfmpegExecutor,
 } from './infrastructure/media/ffmpeg-executor.js';
+import { FfmpegExactFrameExtractor } from './infrastructure/media/ffmpeg-frame-extractor.js';
 import { FfmpegSilenceDetector } from './infrastructure/media/ffmpeg-silence-detector.js';
 import { FfprobeMediaProbe } from './infrastructure/media/ffprobe-media-probe.js';
 import { getDefaultMediaResourceManager } from './infrastructure/process/media-resources.js';
@@ -55,6 +55,18 @@ import {
   WorkRenderError,
   WorkRenderService,
 } from './modules/clips/render/work-render.js';
+import {
+  type HighlightFrameDirection,
+  HighlightFrameError,
+  HighlightFrameService,
+} from './modules/highlights/frames.js';
+import {
+  type CreateHighlightInput,
+  HighlightRevisionConflict,
+  HighlightService,
+  HighlightServiceError,
+  type UpdateHighlightInput,
+} from './modules/highlights/service.js';
 import { BackgroundCopyService } from './modules/pipeline/background-copy.js';
 import { BackgroundRenderService } from './modules/pipeline/background-render.js';
 import { WorkExchange } from './modules/pipeline/exchange.js';
@@ -67,18 +79,6 @@ import {
   RevisionConflict,
   WorkRepository,
 } from './modules/pipeline/work.js';
-import {
-  HighlightFrameError,
-  HighlightFrameService,
-  type HighlightFrameDirection,
-} from './modules/highlights/frames.js';
-import {
-  HighlightRevisionConflict,
-  HighlightService,
-  HighlightServiceError,
-  type CreateHighlightInput,
-  type UpdateHighlightInput,
-} from './modules/highlights/service.js';
 import {
   type AcceptedObject,
   LocalAcceptedObjects,
@@ -115,6 +115,8 @@ import type {
   MediaRole,
   WorkArtifact,
 } from './modules/sources/work-artifacts.js';
+import { TranscriptionError } from './modules/transcription/errors.js';
+import { TranscriptionService } from './modules/transcription/service.js';
 
 function mapDomainError(error: unknown): never {
   if (error instanceof PipelineRunConflict)
@@ -157,6 +159,33 @@ function mapDomainError(error: unknown): never {
     )
       throw new UnprocessableEntityException(payload);
     throw new BadGatewayException(payload);
+  }
+  if (error instanceof TranscriptionError) {
+    const payload = {
+      message: error.code,
+      code: error.code,
+      ...(error.field ? { field: error.field } : {}),
+      ...(error.details ?? {}),
+    };
+    if (
+      error.code === 'WORK_NOT_FOUND' ||
+      error.code === 'SOURCE_NOT_FOUND' ||
+      error.code === 'TRANSCRIPT_NOT_FOUND'
+    )
+      throw new NotFoundException(payload);
+    if (error.code === 'TRANSCRIPT_REVISION_CONFLICT')
+      throw new ConflictException(payload);
+    if (
+      [
+        'UNTIMED_TEXT',
+        'INVALID_TIME_RANGE',
+        'EMPTY_TRANSCRIPT',
+        'CAPTION_TOO_WIDE',
+        'CAPTIONS_EMPTY_IN_RANGE',
+      ].includes(error.code)
+    )
+      throw new UnprocessableEntityException(payload);
+    throw new BadRequestException(payload);
   }
   if (error instanceof WorkRenderError) {
     const payload = {
@@ -350,6 +379,8 @@ class WorksController {
     @Inject('HIGHLIGHTS') private readonly highlights: HighlightService,
     @Inject('HIGHLIGHT_FRAMES')
     private readonly highlightFrames: HighlightFrameService,
+    @Inject('TRANSCRIPTS')
+    private readonly transcripts: TranscriptionService,
     @Optional()
     @Inject('S3_IMPORTER')
     private readonly s3: S3MediaImporter | null,
@@ -464,6 +495,56 @@ class WorksController {
       return await this.highlights.importCollection(id, actorId, value, {
         ...(sourceArtifactId === undefined ? {} : { sourceArtifactId }),
       });
+    } catch (error) {
+      mapDomainError(error);
+    }
+  }
+
+  @Get(':id/transcripts')
+  async listTranscripts(
+    @Req() request: IncomingMessage,
+    @Param('id') id: string,
+  ) {
+    const { actorId } = this.session.require(request);
+    try {
+      return await this.transcripts.list(id, actorId);
+    } catch (error) {
+      mapDomainError(error);
+    }
+  }
+
+  @Post(':id/transcripts/import')
+  async importTranscript(
+    @Req() request: IncomingMessage,
+    @Param('id') id: string,
+    @Body() body: unknown,
+  ) {
+    const { actorId } = this.session.require(request, true);
+    try {
+      return await this.transcripts.import(id, actorId, body);
+    } catch (error) {
+      mapDomainError(error);
+    }
+  }
+
+  @Get(':id/transcripts/:transcriptId')
+  async getTranscript(
+    @Req() request: IncomingMessage,
+    @Param('id') id: string,
+    @Param('transcriptId') transcriptId: string,
+    @Query('revision') revisionText?: string,
+  ) {
+    const { actorId } = this.session.require(request);
+    let revision: number | undefined;
+    if (revisionText !== undefined) {
+      if (!/^\d+$/.test(revisionText))
+        throw new BadRequestException('revision must be a positive integer');
+      revision = Number(revisionText);
+      if (!Number.isSafeInteger(revision) || revision < 1)
+        throw new BadRequestException('revision must be a positive integer');
+    }
+    try {
+      return await this.transcripts.get(id, actorId, transcriptId, revision);
     } catch (error) {
       mapDomainError(error);
     }
@@ -1096,6 +1177,7 @@ async function bootstrap(): Promise<void> {
     works,
     highlightSources,
   );
+  const transcripts = new TranscriptionService(works, links);
   const renders = new WorkRenderService(
     new FfmpegClipRenderer(executor, probe),
     new Mp4QualityChecker(
@@ -1192,6 +1274,7 @@ async function bootstrap(): Promise<void> {
       { provide: 'BACKGROUND_RENDERS', useValue: backgroundRenders },
       { provide: 'HIGHLIGHTS', useValue: highlights },
       { provide: 'HIGHLIGHT_FRAMES', useValue: highlightFrames },
+      { provide: 'TRANSCRIPTS', useValue: transcripts },
       ...(s3Importer ? [{ provide: 'S3_IMPORTER', useValue: s3Importer }] : []),
     ],
   })
