@@ -1,0 +1,17 @@
+{
+  "language": "ru",
+  "model": "small",
+  "words": [
+    { "word": "Здравствуйте.", "start": 0.12, "end": 0.71 },
+    { "word": "Проверка.", "start": 0.92, "end": 1.48 }
+  ],
+  "sentences": [
+    { "text": "Здравствуйте. Проверка.", "start": 0.12, "end": 1.48 }
+  ],
+  "resources": {
+    "wallMs": 1274,
+    "cpuMs": 1168,
+    "peakRssBytes": 843120640,
+    "diskBytes": 204800
+  }
+}
