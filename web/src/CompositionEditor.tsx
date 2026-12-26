@@ -323,18 +323,7 @@ export function CompositionEditor({
                     className={`composition-window composition-window-${active.layout.kind}`}
                     style={windowStyle}
                     aria-hidden="true"
-                  >
-                    {active.layout.kind !== 'contain' &&
-                      active.layout.kind !== 'cover' && (
-                        <span
-                          className="composition-focus"
-                          style={{
-                            left: `${active.layout.focusX * 100}%`,
-                            top: `${active.layout.focusY * 100}%`,
-                          }}
-                        />
-                      )}
-                  </div>
+                  />
                 )}
               </div>
               <fieldset className="composition-guide-controls">

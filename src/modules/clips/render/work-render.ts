@@ -13,6 +13,12 @@ import type {
   WorkArtifactRepository,
 } from '../../sources/work-artifacts.js';
 import { TranscriptionError } from '../../transcription/errors.js';
+import {
+  type CompositionLayout,
+  CompositionLayoutError,
+  resolveLayoutWindow,
+  validateCompositionLayout,
+} from '../composition/layout.js';
 import type {
   Mp4QualityChecker,
   Mp4QualityReport,
@@ -29,6 +35,7 @@ export interface RenderParameters {
   endMs: number;
   profile: RenderProfileName;
   captions?: RenderCaptionReference;
+  layout?: CompositionLayout;
 }
 
 export interface RenderCaptionReference {
@@ -57,6 +64,7 @@ type ErrorCode =
   | 'INVALID_SOURCE'
   | 'INVALID_RANGE'
   | 'INVALID_PROFILE'
+  | 'INVALID_LAYOUT'
   | 'INVALID_IDEMPOTENCY_KEY'
   | 'IDEMPOTENCY_CONFLICT'
   | 'RENDER_BUSY'
@@ -82,6 +90,23 @@ export interface WorkRenderResources {
   markActive(path: string): () => void;
 }
 
+export function parseRenderLayout(
+  value: unknown,
+  profile: RenderProfileName,
+): CompositionLayout | undefined {
+  if (value === undefined) return undefined;
+  try {
+    const layout = validateCompositionLayout(value);
+    const { width, height } = RENDER_PROFILES[profile];
+    resolveLayoutWindow(layout, width, height);
+    return layout;
+  } catch (error) {
+    if (error instanceof CompositionLayoutError)
+      throw new WorkRenderError('INVALID_LAYOUT', undefined, { cause: error });
+    throw error;
+  }
+}
+
 function parseRequest(body: unknown) {
   if (
     !body ||
@@ -95,6 +120,7 @@ function parseRequest(body: unknown) {
           'endMs',
           'profile',
           'captions',
+          'layout',
           'idempotencyKey',
         ].includes(key),
     )
@@ -106,6 +132,7 @@ function parseRequest(body: unknown) {
     endMs,
     profile,
     captions: rawCaptions,
+    layout: rawLayout,
     idempotencyKey,
   } = body as Record<string, unknown>;
   if (typeof sourceArtifactId !== 'string' || !sourceArtifactId.trim())
@@ -158,12 +185,16 @@ function parseRequest(body: unknown) {
       ))
   )
     throw new WorkRenderError('INVALID_IDEMPOTENCY_KEY');
+  const profileName =
+    (profile as RenderProfileName | undefined) ?? 'vertical-1080-v1';
+  const layout = parseRenderLayout(rawLayout, profileName);
   const parameters: RenderParameters = {
     sourceArtifactId,
     startMs,
     endMs,
-    profile: (profile as RenderProfileName | undefined) ?? 'vertical-1080-v1',
+    profile: profileName,
     ...(captions ? { captions } : {}),
+    ...(layout ? { layout } : {}),
   };
   return { parameters, idempotencyKey: idempotencyKey?.trim() };
 }
@@ -177,9 +208,28 @@ function assertSameParameters(
     previous.startMs !== requested.startMs ||
     previous.endMs !== requested.endMs ||
     previous.profile !== requested.profile ||
-    !sameCaptionReference(previous.captions, requested.captions)
+    !sameCaptionReference(previous.captions, requested.captions) ||
+    !sameLayout(previous.layout, requested.layout)
   )
     throw new WorkRenderError('IDEMPOTENCY_CONFLICT');
+}
+
+function sameLayout(
+  previous: unknown,
+  requested: CompositionLayout | undefined,
+): boolean {
+  if (previous === undefined || requested === undefined)
+    return previous === requested;
+  try {
+    // PostgreSQL JSONB does not preserve the original order of object keys.
+    return (
+      JSON.stringify(validateCompositionLayout(previous)) ===
+      JSON.stringify(requested)
+    );
+  } catch (error) {
+    if (error instanceof CompositionLayoutError) return false;
+    throw error;
+  }
 }
 
 function sameCaptionReference(
@@ -356,7 +406,7 @@ export class WorkRenderService {
         const releaseActive = this.resources.markActive(directory);
         const filename = 'render.mp4';
         const outputPath = join(directory, filename);
-        const { startMs, endMs, profile, captions } = parameters;
+        const { startMs, endMs, profile, captions, layout } = parameters;
         try {
           let subtitlePath: string | undefined;
           if (captions) {
@@ -390,6 +440,7 @@ export class WorkRenderService {
               startMs,
               endMs,
               profile,
+              ...(layout ? { layout } : {}),
               ...(subtitlePath ? { subtitlePath } : {}),
               signal,
             });

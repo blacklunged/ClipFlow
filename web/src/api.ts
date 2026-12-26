@@ -1,3 +1,4 @@
+import type { CompositionLayout } from '../../src/modules/clips/composition/layout.js';
 import type { RenderProfileName } from '../../src/modules/clips/render/clip-renderer.js';
 
 export type { RenderProfileName };
@@ -178,6 +179,7 @@ export interface RenderInput {
   endMs: number;
   profile?: RenderProfileName;
   captions?: RenderCaptionReference | null;
+  layout?: CompositionLayout;
   idempotencyKey?: string;
 }
 

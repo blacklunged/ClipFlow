@@ -100,15 +100,6 @@
 .composition-window-circle {
   border-radius: 50%;
 }
-.composition-focus {
-  position: absolute;
-  width: 8px;
-  height: 8px;
-  border: 1px solid #17212b;
-  border-radius: 50%;
-  background: #fff;
-  transform: translate(-50%, -50%);
-}
 .composition-guide {
   position: absolute;
   z-index: 2;
