@@ -5,6 +5,7 @@ node --test dist/integration/render.integration.test.js
 
 project="clipflow-test-${GITHUB_RUN_ID:-local}-$$"
 fixture_dir="$(mktemp -d)"
+source_url_key="$(printf '5a%.0s' {1..32})"
 api_pid=""
 worker_pid=""
 web_pid=""
@@ -37,10 +38,14 @@ docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d cl
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0006_pipeline_runs.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0007_pipeline_request_payload.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0008_highlights.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0009_sources_and_credentials.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0010_remote_imports_and_origin.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0011_media_previews.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0001.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0006.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0008.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0009.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0010.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0011.sql
 db_host="$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${project}-postgres-1")"
 minio_host="$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${project}-minio-1")"
@@ -85,6 +90,16 @@ ffmpeg -hide_banner -loglevel error -y \
   -filter_complex '[0:v]setpts=PTS-STARTPTS[a];[1:v]setpts=PTS-STARTPTS+0.4/TB[b];[a][b]concat=n=2:v=1:a=0[v]' \
   -map '[v]' -fps_mode vfr -c:v libx264 -preset ultrafast -pix_fmt yuv420p \
   -movflags +faststart "$fixture_dir/vfr.mp4"
+ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i testsrc2=size=320x180:rate=25:duration=1.2 \
+  -f lavfi -i sine=frequency=440:sample_rate=48000:duration=1.2 \
+  -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -shortest \
+  -fflags +bitexact -flags:v +bitexact -flags:a +bitexact \
+  -movflags +faststart "$fixture_dir/a06.mp4"
+openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 1 \
+  -subj '/CN=fixture.test' \
+  -keyout "$fixture_dir/a06-fixture-key.pem" \
+  -out "$fixture_dir/a06-fixture-cert.pem" >/dev/null 2>&1
 ffmpeg -hide_banner -loglevel error -y \
   -f lavfi -i color=c=red:s=64x64 -frames:v 1 "$fixture_dir/banner.png"
 printf '\x89PNG\r\n\x1a\ninvalid' > "$fixture_dir/broken.png"
@@ -170,6 +185,7 @@ start_api() {
     CLIPFLOW_OPERATOR_ID=operator-1 CLIPFLOW_OPERATOR_TOKEN=local-integration-token \
     CLIPFLOW_ARTIFACT_DIR="$fixture_dir/objects" \
     CLIPFLOW_STAGING_DIR="$fixture_dir/staging" \
+    CLIPFLOW_PREVIEW_DIR="$fixture_dir/previews" \
     CLIPFLOW_UPLOAD_DIR="$fixture_dir/uploads" \
     CLIPFLOW_JOB_DIR="$fixture_dir/jobs" \
     CLIPFLOW_MODEL_CACHE_DIR="$fixture_dir/models" \
@@ -181,6 +197,11 @@ start_api() {
     CLIPFLOW_S3_ACCESS_KEY_ID=local-example-admin \
     CLIPFLOW_S3_SECRET_ACCESS_KEY=local-example-only-change-me \
     CLIPFLOW_S3_FORCE_PATH_STYLE=true \
+    CLIPFLOW_SOURCE_URL_KEY="$source_url_key" \
+    CLIPFLOW_SOURCE_URL_KEY_ID=integration-v1 \
+    CLIPFLOW_REMOTE_MAX_BYTES=4194304 \
+    CLIPFLOW_REMOTE_TIMEOUT_MS=30000 \
+    CLIPFLOW_REMOTE_IDLE_TIMEOUT_MS=10000 \
     CLIPFLOW_CLIPYYY_BIN="$fake_clipyyy_dir/clipyyy" \
     PORT="$api_port" \
     node dist/main.js >> "$fixture_dir/api.log" 2>&1 &
@@ -200,6 +221,8 @@ start_worker() {
     CLIPFLOW_UPLOAD_DIR="$fixture_dir/uploads" \
     CLIPFLOW_MAX_UPLOAD_BYTES=4194304 \
     CLIPFLOW_CHUNK_SIZE_BYTES=65536 \
+    CLIPFLOW_SOURCE_URL_KEY="$source_url_key" \
+    CLIPFLOW_SOURCE_URL_KEY_ID=integration-v1 \
     CLIPFLOW_WORKER_LEASE_MS=1000 \
     CLIPFLOW_WORKER_HEARTBEAT_MS=250 \
     CLIPFLOW_WORKER_POLL_MS=50 \
@@ -214,11 +237,43 @@ start_worker() {
 
 start_api
 TEST_API_URL="http://127.0.0.1:${api_port}" \
+  TEST_DATABASE_URL="$database_url" \
+  TEST_OPERATOR_TOKEN=local-integration-token \
+  TEST_A06_FIXTURE="$fixture_dir/a06.mp4" \
+  TEST_A06_CERT_FILE="$fixture_dir/a06-fixture-cert.pem" \
+  TEST_A06_KEY_FILE="$fixture_dir/a06-fixture-key.pem" \
+  TEST_A06_ARTIFACT_DIR="$fixture_dir/objects" \
+  TEST_A06_STAGING_DIR="$fixture_dir/staging" \
+  TEST_A06_WORKER_ENTRY="$PWD/dist/integration/a06-test-worker.js" \
+  TEST_S3_ENDPOINT="http://${minio_host}:9000" \
+  TEST_S3_REGION=us-east-1 \
+  TEST_S3_ACCESS_KEY=local-example-admin \
+  TEST_S3_SECRET_KEY=local-example-only-change-me \
+  CLIPFLOW_SOURCE_URL_KEY="$source_url_key" \
+  CLIPFLOW_SOURCE_URL_KEY_ID=integration-v1 \
+  node --test dist/integration/api-remote-source.integration.test.js
+TEST_API_URL="http://127.0.0.1:${api_port}" \
+  TEST_DATABASE_URL="$database_url" \
+  TEST_OPERATOR_TOKEN=local-integration-token \
+  node --test dist/integration/api-remote.integration.test.js
+TEST_API_URL="http://127.0.0.1:${api_port}" \
+  TEST_DATABASE_URL="$database_url" \
+  TEST_OPERATOR_TOKEN=local-integration-token \
+  node --test dist/integration/api-source-replace.integration.test.js
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow \
+  -c "UPDATE pipeline_steps SET status = 'cancelled', next_attempt_at = NULL, updated_at = now() WHERE stage = 'remoteFetch' AND status = 'queued'"
+TEST_API_URL="http://127.0.0.1:${api_port}" \
   TEST_OPERATOR_TOKEN=local-integration-token \
   TEST_MEDIA_FIXTURE="$fixture_dir/full.mp4" \
   TEST_SHORT_FIXTURE="$fixture_dir/short.mp4" \
   TEST_VFR_FIXTURE="$fixture_dir/vfr.mp4" \
   node --test dist/integration/api-highlights.integration.test.js
+TEST_API_URL="http://127.0.0.1:${api_port}" \
+  TEST_DATABASE_URL="$database_url" \
+  TEST_OPERATOR_TOKEN=local-integration-token \
+  TEST_MEDIA_FIXTURE="$fixture_dir/full.mp4" \
+  TEST_VFR_FIXTURE="$fixture_dir/vfr.mp4" \
+  node --test dist/integration/api-previews.integration.test.js
 TEST_API_URL="http://127.0.0.1:${api_port}" \
   TEST_DATABASE_URL="$database_url" \
   TEST_OPERATOR_TOKEN=local-integration-token \
