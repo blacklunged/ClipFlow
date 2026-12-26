@@ -618,3 +618,87 @@ export const costEntries = pgTable(
     ),
   ],
 );
+
+export const recognitionOperations = pgTable(
+  'recognition_operations',
+  {
+    id: text('id').primaryKey(),
+    actorId: text('actor_id').notNull(),
+    workId: text('work_id').references(() => works.id, {
+      onDelete: 'restrict',
+    }),
+    pipelineStepId: text('pipeline_step_id').references(
+      () => pipelineSteps.id,
+      { onDelete: 'restrict' },
+    ),
+    pipelineAttemptId: text('pipeline_attempt_id').references(
+      () => pipelineAttempts.id,
+      { onDelete: 'restrict' },
+    ),
+    requestKey: text('request_key').notNull(),
+    requestFingerprint: char('request_fingerprint', { length: 64 }).notNull(),
+    budgetId: text('budget_id')
+      .notNull()
+      .references(() => budgets.id, { onDelete: 'restrict' }),
+    requestPayload: jsonb('request_payload').notNull(),
+    currency: char('currency', { length: 3 }).notNull(),
+    estimatedMicros: bigint('estimated_micros', { mode: 'bigint' }).notNull(),
+    state: text('state').notNull(),
+    reconciliationStatus: text('reconciliation_status').notNull(),
+    providerRequestId: text('provider_request_id'),
+    actualMicros: bigint('actual_micros', { mode: 'bigint' }),
+    resultRef: jsonb('result_ref'),
+    errorCode: text('error_code'),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    dispatchedAt: timestamp('dispatched_at', { withTimezone: true }),
+    reconciledAt: timestamp('reconciled_at', { withTimezone: true }),
+  },
+  (table) => [
+    unique('recognition_operations_actor_request_unique').on(
+      table.actorId,
+      table.requestKey,
+    ),
+    index('recognition_operations_actor_created_idx').on(
+      table.actorId,
+      table.createdAt.desc(),
+      table.id,
+    ),
+    index('recognition_operations_state_updated_idx').on(
+      table.state,
+      table.reconciliationStatus,
+      table.updatedAt,
+      table.id,
+    ),
+    index('recognition_operations_attempt_idx')
+      .on(table.pipelineAttemptId, table.createdAt, table.id)
+      .where(sql`${table.pipelineAttemptId} is not null`),
+    index('recognition_operations_step_idx')
+      .on(table.pipelineStepId, table.createdAt, table.id)
+      .where(sql`${table.pipelineStepId} is not null`),
+    check(
+      'recognition_operations_state_valid',
+      sql`${table.state} in ('prepared', 'dispatched', 'uncertain', 'succeeded', 'not_charged', 'failed')`,
+    ),
+    check(
+      'recognition_operations_reconciliation_valid',
+      sql`${table.reconciliationStatus} in ('not_required', 'pending', 'completed', 'no_charge')`,
+    ),
+    check(
+      'recognition_operations_currency_valid',
+      sql`${table.currency} ~ '^[A-Z]{3}$'`,
+    ),
+    check(
+      'recognition_operations_estimate_range',
+      sql`${table.estimatedMicros} between 0 and 9223372036854775807`,
+    ),
+    check(
+      'recognition_operations_actual_range',
+      sql`${table.actualMicros} is null or ${table.actualMicros} between 0 and 9223372036854775807`,
+    ),
+  ],
+);
