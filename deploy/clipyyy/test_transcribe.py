@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -29,7 +30,8 @@ class TranscribeContractTests(unittest.TestCase):
             model_dir = root / "small-snapshot"
             model_dir.mkdir()
             (model_dir / "model.bin").write_bytes(b"model")
-            (model_dir / "config.json").write_text("{}", encoding="utf-8")
+            for name in ("config.json", "tokenizer.json", "vocabulary.txt"):
+                (model_dir / name).write_text("{}", encoding="utf-8")
             calls: list[tuple[Path, Path, str, str]] = []
 
             def fake_engine(audio: Path, work: Path, model: str, language: str) -> dict:
@@ -54,7 +56,7 @@ class TranscribeContractTests(unittest.TestCase):
             stdout = io.StringIO()
             with patch.dict(os.environ, environment, clear=True), patch.object(
                 wrapper, "_limit_cpu", lambda: None
-            ), patch.object(wrapper, "_load_engine", return_value=(ModuleType("unused"), fake_engine)), contextlib.redirect_stdout(stdout):
+            ), patch.object(wrapper, "MODEL_SHA256", hashlib.sha256(b"model").hexdigest()), patch.object(wrapper, "_load_engine", return_value=(ModuleType("unused"), fake_engine)), contextlib.redirect_stdout(stdout):
                 code = wrapper.main([str(source)])
 
             self.assertEqual(code, 0)

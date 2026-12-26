@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { Sql } from 'postgres';
+import type { Sql, TransactionSql } from 'postgres';
 import {
   type PipelineClock,
   type PipelineInputRef,
@@ -18,6 +18,7 @@ export interface CompletePipelineAttemptCommand {
   attemptId: string;
   workerId: string;
   resultRef: PipelineInputRef;
+  persist?: (tx: TransactionSql) => Promise<void>;
 }
 
 export interface RenewPipelineAttemptLeaseCommand {
@@ -213,6 +214,7 @@ export class PipelineAttemptLeaseService {
       )
         throw new PipelineStepTransitionError('ATTEMPT_NOT_ACTIVE');
 
+      await command.persist?.(tx);
       return this.state.transitionInTransaction(
         tx,
         stepId,

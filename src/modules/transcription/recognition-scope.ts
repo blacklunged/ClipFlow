@@ -1,3 +1,4 @@
+import type { PipelineStepStatus } from '../pipeline/step-state.js';
 import type { WorkRepository } from '../pipeline/work.js';
 import {
   AudioExtractionError,
@@ -13,20 +14,18 @@ import type {
   TranscriptCacheIdentity,
   TranscriptTimeRange,
 } from './cache-coverage.js';
+import { CLIPYYY_NORMALIZATION_VERSION } from './clipyyy-normalization.js';
 import {
-  DEEPGRAM_ASR_CONTRACT,
-  DEEPGRAM_ASR_CONTRACT_VERSION,
-  DEEPGRAM_PRICING,
-} from './deepgram-contract.js';
-import { DEEPGRAM_NORMALIZATION_VERSION } from './deepgram-normalization.js';
-import type {
-  ExecuteRecognitionCommand,
-  RecognitionExecutionResult,
-  RecognitionOperationView,
-  RecognitionPlan,
-  RecognitionPlanInput,
-} from './recognition-types.js';
-import { RecognitionError } from './recognition-types.js';
+  CLIPYYY_ASR_IDENTITY,
+  CLIPYYY_ASR_LANGUAGE,
+  CLIPYYY_ASR_MODEL,
+  type ClipyyyAsrResources,
+} from './clipyyy-profile.js';
+
+export const LOCAL_ASR_COST = {
+  currency: 'USD',
+  amountMicros: '0',
+} as const;
 
 export type RecognitionScopeMode = 'full' | 'selection';
 
@@ -47,7 +46,6 @@ export interface RecognitionScopeRequest
 
 export interface RecognitionScopeExecuteRequest
   extends RecognitionScopeRequest {
-  readonly budgetId: string;
   readonly idempotencyKey: string;
 }
 
@@ -58,8 +56,7 @@ export type RecognitionScopeErrorCode =
   | 'INVALID_TRACK_SELECTION'
   | 'AUDIO_TRACK_NOT_FOUND'
   | 'INVALID_RANGE'
-  | 'SOURCE_DURATION_UNAVAILABLE'
-  | 'PRICE_UNAVAILABLE';
+  | 'SOURCE_DURATION_UNAVAILABLE';
 
 export class RecognitionScopeError extends Error {
   constructor(
@@ -82,39 +79,6 @@ export interface RecognitionTrackView {
   readonly label: string;
 }
 
-export type RecognitionPriceEstimate =
-  | {
-      readonly status: 'estimated';
-      readonly currency: 'USD';
-      readonly amount: string;
-      readonly amountMicros: string;
-      readonly rateUsdPerMinute: string;
-      readonly rateMicrosPerMinute: string;
-      readonly basis: string;
-      readonly checkedAt: string;
-      readonly rounding: 'up-to-micro-unit';
-    }
-  | {
-      readonly status: 'unknown';
-      readonly currency: null;
-      readonly amount: null;
-      readonly amountMicros: null;
-      readonly rateUsdPerMinute: null;
-      readonly rateMicrosPerMinute: null;
-      readonly basis: string;
-      readonly checkedAt: string;
-      readonly rounding: null;
-      readonly reason: string;
-    };
-
-export interface RecognitionPriceCalculation {
-  readonly estimate: RecognitionPriceEstimate;
-  readonly money: {
-    readonly currency: string;
-    readonly amountMicros: bigint;
-  } | null;
-}
-
 export interface RecognitionScopePlanView {
   readonly workId: string;
   readonly source: {
@@ -132,10 +96,12 @@ export interface RecognitionScopePlanView {
     readonly endMs: number | null;
     readonly durationMs: number | null;
   };
-  readonly estimate: RecognitionPriceEstimate;
+  readonly directCost: typeof LOCAL_ASR_COST;
+  readonly amortizedCost: 'unknown';
   readonly provider: {
-    readonly name: 'deepgram';
-    readonly model: 'nova-3';
+    readonly name: 'clipyyy';
+    readonly model: typeof CLIPYYY_ASR_MODEL;
+    readonly language: typeof CLIPYYY_ASR_LANGUAGE;
     readonly available: boolean;
     readonly reason: string | null;
   };
@@ -150,72 +116,51 @@ export interface RecognitionScopePlanView {
   } | null;
 }
 
-export interface RecognitionPlanPayload {
-  readonly cacheKey: string;
-  readonly cacheHit: boolean;
-  readonly requestedIntervals: readonly TranscriptTimeRange[];
-  readonly coveredIntervals: readonly TranscriptTimeRange[];
-  readonly missingIntervals: readonly TranscriptTimeRange[];
-  readonly matchingRecordIds: readonly string[];
-  readonly estimate: {
-    readonly currency: string;
-    readonly amountMicros: string;
-  };
-  readonly providerConfigured: boolean;
-  readonly manualImportAvailable: boolean;
-}
-
-export interface RecognitionExpensePayload {
-  readonly state: 'reserved' | 'charged' | 'released' | 'unknown';
-  readonly currency: string;
-  readonly estimateMicros: string;
-  readonly reserveMicros: string | null;
-  readonly actualMicros: string | null;
+export interface RecognitionScopeSnapshot {
+  readonly identity: TranscriptCacheIdentity;
+  readonly interval: TranscriptTimeRange;
 }
 
 export interface RecognitionOperationPayload {
   readonly id: string;
-  readonly actorId: string;
-  readonly workId: string | null;
-  readonly pipelineStepId: string | null;
-  readonly pipelineAttemptId: string | null;
-  readonly requestKey: string;
-  readonly provider: string;
-  readonly model: string;
-  readonly providerRequestId: string | null;
-  readonly state: RecognitionOperationView['state'];
-  readonly reconciliationStatus: RecognitionOperationView['reconciliationStatus'];
-  readonly expense: RecognitionExpensePayload;
-  readonly error: { readonly code: string } | null;
-  readonly resultRef: RecognitionOperationView['resultRef'];
-  readonly manualImportAvailable: boolean;
-  readonly createdAt: string;
-  readonly updatedAt: string;
-  readonly dispatchedAt: string | null;
-  readonly reconciledAt: string | null;
+  readonly status: PipelineStepStatus;
+  readonly error: { code: string } | null;
+  readonly resultRef: { transcriptId: string; revision: number } | null;
+  readonly resultState: 'complete' | 'partial' | 'empty' | null;
+  readonly conflictCount: number;
+  readonly resources: (ClipyyyAsrResources & { errorCount: number }) | null;
+  readonly directCost: typeof LOCAL_ASR_COST;
+  readonly amortizedCost: 'unknown';
+  readonly manualImportAvailable: true;
 }
 
-export type RecognitionExecutionPayload =
-  | {
-      readonly kind: 'cache_hit';
-      readonly operation: null;
-      readonly coverage: RecognitionPlanPayload;
-    }
-  | {
-      readonly kind: 'operation';
-      readonly operation: RecognitionOperationPayload;
-      readonly created: boolean;
-      readonly dispatch: 'attempted' | 'reused';
-    };
+export interface RecognitionExecutionPayload {
+  readonly created: boolean;
+  readonly operation: RecognitionOperationPayload;
+}
 
 export interface RecognitionOperationsPort {
-  plan(input: RecognitionPlanInput): Promise<RecognitionPlan>;
-  execute(
-    command: ExecuteRecognitionCommand,
-  ): Promise<RecognitionExecutionResult>;
-  get(operationId: string): Promise<RecognitionOperationView>;
-  reconcile(operationId: string): Promise<RecognitionOperationView>;
-  isProviderAvailable(): boolean;
+  coverage(
+    workId: string,
+    snapshot: RecognitionScopeSnapshot,
+  ): Promise<NonNullable<RecognitionScopePlanView['coverage']>>;
+  enqueue(
+    workId: string,
+    actorId: string,
+    key: string,
+    snapshot: RecognitionScopeSnapshot,
+  ): Promise<RecognitionExecutionPayload>;
+  get(
+    workId: string,
+    actorId: string,
+    operationId: string,
+  ): Promise<RecognitionOperationPayload>;
+  cancel(
+    workId: string,
+    actorId: string,
+    operationId: string,
+  ): Promise<RecognitionOperationPayload>;
+  unavailableReason(): Promise<string | null>;
 }
 
 export interface RecognitionScopeServiceDependencies {
@@ -340,7 +285,6 @@ export function parseRecognitionScopeQuery(
 
 export function parseRecognitionExecuteBody(value: unknown): {
   readonly selection: RecognitionScopeSelectionInput;
-  readonly budgetId: string;
 } {
   if (!isRecord(value))
     throw new RecognitionScopeError('INVALID_RECOGNITION_SCOPE', 'body');
@@ -351,7 +295,6 @@ export function parseRecognitionExecuteBody(value: unknown): {
     'streamIndex',
     'startMs',
     'endMs',
-    'budgetId',
   ]);
   for (const key of Object.keys(value)) {
     if (!allowed.has(key))
@@ -366,7 +309,6 @@ export function parseRecognitionExecuteBody(value: unknown): {
   const streamIndex = optionalSelector(value.streamIndex, 'streamIndex');
   const startMs = scopeInteger(value.startMs, 'startMs');
   const endMs = scopeInteger(value.endMs, 'endMs');
-  const budgetId = requiredText(value.budgetId, 'budgetId');
   return {
     selection: {
       sourceArtifactId,
@@ -375,68 +317,6 @@ export function parseRecognitionExecuteBody(value: unknown): {
       ...(streamIndex === undefined ? {} : { streamIndex }),
       ...(startMs === undefined ? {} : { startMs }),
       ...(endMs === undefined ? {} : { endMs }),
-    },
-    budgetId,
-  };
-}
-
-function formatMicros(amountMicros: bigint): string {
-  const whole = amountMicros / 1_000_000n;
-  const fraction = (amountMicros % 1_000_000n).toString().padStart(6, '0');
-  return `${whole}.${fraction}`;
-}
-
-function unknownPrice(reason: string): RecognitionPriceCalculation {
-  return {
-    money: null,
-    estimate: {
-      status: 'unknown',
-      currency: null,
-      amount: null,
-      amountMicros: null,
-      rateUsdPerMinute: null,
-      rateMicrosPerMinute: null,
-      basis: DEEPGRAM_PRICING.basis,
-      checkedAt: DEEPGRAM_PRICING.checkedAt,
-      rounding: null,
-      reason,
-    },
-  };
-}
-
-export function estimateRecognitionPrice(input: {
-  readonly provider: string;
-  readonly model: string;
-  readonly language: string;
-  readonly durationMs: number | null;
-}): RecognitionPriceCalculation {
-  if (input.provider !== 'deepgram' || input.model !== 'nova-3')
-    return unknownPrice('PRICE_NOT_APPLICABLE');
-  if (input.language !== 'ru' && input.language !== 'multi')
-    return unknownPrice('PRICE_NOT_APPLICABLE');
-  if (
-    input.durationMs === null ||
-    !Number.isSafeInteger(input.durationMs) ||
-    input.durationMs <= 0
-  )
-    return unknownPrice('DURATION_UNAVAILABLE');
-
-  const language = input.language;
-  const rateMicrosPerMinute = DEEPGRAM_PRICING.ratesMicrosPerMinute[language];
-  const amountMicros =
-    (BigInt(input.durationMs) * rateMicrosPerMinute + 59_999n) / 60_000n;
-  return {
-    money: { currency: DEEPGRAM_PRICING.currency, amountMicros },
-    estimate: {
-      status: 'estimated',
-      currency: DEEPGRAM_PRICING.currency,
-      amount: formatMicros(amountMicros),
-      amountMicros: amountMicros.toString(),
-      rateUsdPerMinute: DEEPGRAM_PRICING.ratesUsdPerMinute[language],
-      rateMicrosPerMinute: rateMicrosPerMinute.toString(),
-      basis: DEEPGRAM_PRICING.basis,
-      checkedAt: DEEPGRAM_PRICING.checkedAt,
-      rounding: 'up-to-micro-unit',
     },
   };
 }
@@ -537,77 +417,10 @@ function identityFor(
     audioRef: `artifact:${source.artifact.sha256}:track:${track.trackIndex}:stream:${track.streamIndex}`,
     trackIndex: track.trackIndex,
     streamIndex: track.streamIndex,
-    language: DEEPGRAM_ASR_CONTRACT.language,
-    contractVersion: DEEPGRAM_ASR_CONTRACT_VERSION,
-    normalizationVersion: DEEPGRAM_NORMALIZATION_VERSION,
-    asr: {
-      provider: 'deepgram',
-      endpoint: DEEPGRAM_ASR_CONTRACT.endpoint,
-      model: DEEPGRAM_ASR_CONTRACT.model,
-      options: {
-        smart_format: DEEPGRAM_ASR_CONTRACT.request.smartFormat,
-        utterances: DEEPGRAM_ASR_CONTRACT.request.utterances,
-        utt_split: DEEPGRAM_ASR_CONTRACT.request.utteranceSplitSeconds,
-        mip_opt_out: DEEPGRAM_ASR_CONTRACT.request.mipOptOut,
-      },
-    },
-  };
-}
-
-function operationPayload(
-  operation: RecognitionOperationView,
-): RecognitionOperationPayload {
-  return {
-    ...operation,
-    expense: {
-      state: operation.expense.state,
-      currency: operation.expense.currency,
-      estimateMicros: operation.expense.estimateMicros.toString(),
-      reserveMicros: operation.expense.reserveMicros?.toString() ?? null,
-      actualMicros: operation.expense.actualMicros?.toString() ?? null,
-    },
-  };
-}
-
-export function recognitionPlanPayload(
-  plan: RecognitionPlan,
-): RecognitionPlanPayload {
-  return {
-    cacheKey: plan.cacheKey,
-    cacheHit: plan.cacheHit,
-    requestedIntervals: plan.requestedIntervals,
-    coveredIntervals: plan.coveredIntervals,
-    missingIntervals: plan.missingIntervals,
-    matchingRecordIds: plan.matchingRecordIds,
-    estimate: {
-      currency: plan.estimate.currency,
-      amountMicros: plan.estimate.amountMicros.toString(),
-    },
-    providerConfigured: plan.providerConfigured,
-    manualImportAvailable: plan.manualImportAvailable,
-  };
-}
-
-export function recognitionOperationPayload(
-  operation: RecognitionOperationView,
-): RecognitionOperationPayload {
-  return operationPayload(operation);
-}
-
-export function recognitionExecutionPayload(
-  result: RecognitionExecutionResult,
-): RecognitionExecutionPayload {
-  if (result.kind === 'cache_hit')
-    return {
-      kind: 'cache_hit',
-      operation: null,
-      coverage: recognitionPlanPayload(result.coverage),
-    };
-  return {
-    kind: 'operation',
-    operation: operationPayload(result.operation),
-    created: result.created,
-    dispatch: result.dispatch,
+    language: CLIPYYY_ASR_LANGUAGE,
+    contractVersion: 'clipyyy-transcribe-v1',
+    normalizationVersion: CLIPYYY_NORMALIZATION_VERSION,
+    asr: CLIPYYY_ASR_IDENTITY,
   };
 }
 
@@ -657,7 +470,6 @@ interface ResolvedRecognitionScope {
   readonly tracks: readonly RecognitionTrackView[];
   readonly selectedTrack: AudioTrackDescriptor;
   readonly interval: TranscriptTimeRange | null;
-  readonly estimate: RecognitionPriceCalculation;
 }
 
 export class RecognitionScopeService {
@@ -669,26 +481,13 @@ export class RecognitionScopeService {
     input: RecognitionScopeRequest,
   ): Promise<RecognitionScopePlanView> {
     const resolved = await this.resolve(input);
-    let coverage: RecognitionScopePlanView['coverage'] = null;
-    let providerAvailable = this.dependencies.recognition.isProviderAvailable();
-
-    if (resolved.interval && resolved.estimate.money) {
-      const recognitionPlan = await this.dependencies.recognition.plan({
-        workId: resolved.workId,
-        identity: identityFor(resolved.source, resolved.selectedTrack),
-        intervals: [resolved.interval],
-        estimate: resolved.estimate.money,
-      });
-      providerAvailable = recognitionPlan.providerConfigured;
-      coverage = {
-        cacheKey: recognitionPlan.cacheKey,
-        cacheHit: recognitionPlan.cacheHit,
-        requestedIntervals: recognitionPlan.requestedIntervals,
-        coveredIntervals: recognitionPlan.coveredIntervals,
-        missingIntervals: recognitionPlan.missingIntervals,
-        matchingRecordIds: recognitionPlan.matchingRecordIds,
-      };
-    }
+    const reason = await this.dependencies.recognition.unavailableReason();
+    const coverage = resolved.interval
+      ? await this.dependencies.recognition.coverage(resolved.workId, {
+          identity: identityFor(resolved.source, resolved.selectedTrack),
+          interval: resolved.interval,
+        })
+      : null;
 
     return {
       workId: resolved.workId,
@@ -710,12 +509,14 @@ export class RecognitionScopeService {
             ? null
             : resolved.interval.endMs - resolved.interval.startMs,
       },
-      estimate: resolved.estimate.estimate,
+      directCost: LOCAL_ASR_COST,
+      amortizedCost: 'unknown',
       provider: {
-        name: 'deepgram',
-        model: 'nova-3',
-        available: providerAvailable,
-        reason: providerAvailable ? null : 'PROVIDER_NOT_CONFIGURED',
+        name: 'clipyyy',
+        model: CLIPYYY_ASR_MODEL,
+        language: CLIPYYY_ASR_LANGUAGE,
+        available: reason === null,
+        reason,
       },
       manualImportAvailable: true,
       coverage,
@@ -726,53 +527,25 @@ export class RecognitionScopeService {
     input: RecognitionScopeExecuteRequest,
   ): Promise<RecognitionExecutionPayload> {
     const resolved = await this.resolve(input);
-    if (!resolved.interval || !resolved.estimate.money)
+    if (!resolved.interval)
       throw new RecognitionScopeError('SOURCE_DURATION_UNAVAILABLE', 'scope');
-    const result = await this.dependencies.recognition.execute({
-      workId: resolved.workId,
-      actorId: resolved.actorId,
-      idempotencyKey: input.idempotencyKey,
-      budgetId: input.budgetId,
-      identity: identityFor(resolved.source, resolved.selectedTrack),
-      intervals: [resolved.interval],
-      estimate: resolved.estimate.money,
-    });
-    return recognitionExecutionPayload(result);
+    return this.dependencies.recognition.enqueue(
+      resolved.workId,
+      resolved.actorId,
+      input.idempotencyKey,
+      {
+        identity: identityFor(resolved.source, resolved.selectedTrack),
+        interval: resolved.interval,
+      },
+    );
   }
 
-  async getOperation(
-    workId: string,
-    actorId: string,
-    operationId: string,
-  ): Promise<RecognitionOperationPayload> {
-    const operation = await this.scopedOperation(workId, actorId, operationId);
-    return operationPayload(operation);
+  getOperation(workId: string, actorId: string, operationId: string) {
+    return this.dependencies.recognition.get(workId, actorId, operationId);
   }
 
-  async reconcile(
-    workId: string,
-    actorId: string,
-    operationId: string,
-  ): Promise<RecognitionOperationPayload> {
-    await this.scopedOperation(workId, actorId, operationId);
-    const reconciled =
-      await this.dependencies.recognition.reconcile(operationId);
-    if (reconciled.workId !== workId || reconciled.actorId !== actorId)
-      throw new RecognitionError('RECOGNITION_OPERATION_NOT_FOUND');
-    return operationPayload(reconciled);
-  }
-
-  private async scopedOperation(
-    workId: string,
-    actorId: string,
-    operationId: string,
-  ): Promise<RecognitionOperationView> {
-    if (!workId.trim() || !actorId.trim() || !operationId.trim())
-      throw new RecognitionError('INVALID_RECOGNITION_REQUEST', 'operationId');
-    const operation = await this.dependencies.recognition.get(operationId);
-    if (operation.workId !== workId || operation.actorId !== actorId)
-      throw new RecognitionError('RECOGNITION_OPERATION_NOT_FOUND');
-    return operation;
+  cancel(workId: string, actorId: string, operationId: string) {
+    return this.dependencies.recognition.cancel(workId, actorId, operationId);
   }
 
   private async resolve(
@@ -841,12 +614,6 @@ export class RecognitionScopeService {
       interval = { startMs, endMs };
     }
 
-    const estimate = estimateRecognitionPrice({
-      provider: 'deepgram',
-      model: 'nova-3',
-      language: 'ru',
-      durationMs: interval === null ? null : interval.endMs - interval.startMs,
-    });
     return {
       workId,
       actorId,
@@ -855,7 +622,6 @@ export class RecognitionScopeService {
       tracks: tracks.map(toTrackView),
       selectedTrack,
       interval,
-      estimate,
     };
   }
 }

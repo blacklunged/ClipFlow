@@ -45,6 +45,7 @@ docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d cl
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0013_extracted_audio.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0014_budgets.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0015_recognition_operations.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0016_local_transcription.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0001.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0006.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0008.sql
@@ -172,6 +173,42 @@ printf '{"run_id":"fake-run-1","status":"completed","clips":[{"id":"clip-1","ran
 SCRIPT
 chmod 755 "$fake_clipyyy_dir/clipyyy"
 
+fake_asr_dir="$fixture_dir/fake-asr"
+mkdir -p "$fake_asr_dir"
+touch "$fake_asr_dir/config.json" "$fake_asr_dir/model.bin" "$fake_asr_dir/tokenizer.json" "$fake_asr_dir/vocabulary.txt"
+cat > "$fake_asr_dir/python" <<'SCRIPT'
+#!/usr/bin/python3
+import json
+import os
+import sys
+import time
+import wave
+from pathlib import Path
+
+assert sys.argv[1] == "-I" and Path(sys.argv[2]).name == "transcribe.py"
+assert Path(os.environ["CLIPYYY_HOME"]).is_absolute()
+assert os.environ["HF_HUB_OFFLINE"] == "1"
+assert not any("OPENROUTER" in key or "CLIPYYY_LLM" in key for key in os.environ)
+with wave.open(sys.argv[3], "rb") as audio:
+    duration_ms = audio.getnframes() * 1000 / audio.getframerate()
+if 600 <= duration_ms < 700:
+    sys.exit(1)
+if 700 <= duration_ms < 800:
+    time.sleep(15)
+silent = 800 <= duration_ms < 900
+print(json.dumps({
+    "language": "ru",
+    "model": "small",
+    "words": [] if silent else [
+        {"word": "Проверка", "start": 0.1, "end": 0.2},
+        {"word": "речи.", "start": 0.3, "end": 0.5},
+    ],
+    "sentences": [] if silent else [{"text": "Проверка речи.", "start": 0.1, "end": 0.5}],
+    "resources": {"wallMs": 12, "cpuMs": 5, "peakRssBytes": 1024, "diskBytes": 512},
+}))
+SCRIPT
+chmod 755 "$fake_asr_dir/python"
+
 TEST_DATABASE_URL="$database_url" \
   node --test dist/modules/pipeline/work.integration.test.js dist/modules/pipeline/exchange.integration.test.js dist/modules/pipeline/step-state.integration.test.js dist/modules/pipeline/attempt-lease.integration.test.js dist/modules/pipeline/step-delivery.integration.test.js dist/modules/pipeline/step-control.integration.test.js dist/modules/pipeline/step-retry.integration.test.js dist/modules/pipeline/worker-runner.integration.test.js dist/integration/background-copy.integration.test.js dist/infrastructure/storage/sql-artifact-registry.integration.test.js
 TEST_DATABASE_URL="$database_url" \
@@ -197,6 +234,8 @@ TEST_MEDIA_FIXTURE="$fixture_dir/full.mp4" \
 api_port="$((31000 + $$ % 10000))"
 start_api() {
   env -u OPENROUTER_API_KEY \
+    CLIPFLOW_ASR_PYTHON="${CLIPFLOW_TEST_ASR_PYTHON:-$fake_asr_dir/python}" \
+    CLIPFLOW_WHISPER_MODEL_DIR="${CLIPFLOW_TEST_WHISPER_MODEL_DIR:-$fake_asr_dir}" \
     DATABASE_URL="$database_url" \
     CLIPFLOW_OPERATOR_ID=operator-1 CLIPFLOW_OPERATOR_TOKEN=local-integration-token \
     CLIPFLOW_ARTIFACT_DIR="$fixture_dir/objects" \
@@ -231,8 +270,11 @@ start_api() {
 
 start_worker() {
   env -u OPENROUTER_API_KEY \
+    CLIPFLOW_ASR_PYTHON="${CLIPFLOW_TEST_ASR_PYTHON:-$fake_asr_dir/python}" \
+    CLIPFLOW_WHISPER_MODEL_DIR="${CLIPFLOW_TEST_WHISPER_MODEL_DIR:-$fake_asr_dir}" \
     DATABASE_URL="$database_url" \
     CLIPFLOW_ARTIFACT_DIR="$fixture_dir/objects" \
+    CLIPFLOW_JOB_DIR="$fixture_dir/jobs" \
     CLIPFLOW_STAGING_DIR="$fixture_dir/staging" \
     CLIPFLOW_UPLOAD_DIR="$fixture_dir/uploads" \
     CLIPFLOW_MAX_UPLOAD_BYTES=4194304 \
@@ -291,11 +333,6 @@ TEST_API_URL="http://127.0.0.1:${api_port}" \
 TEST_API_URL="http://127.0.0.1:${api_port}" \
   TEST_DATABASE_URL="$database_url" \
   TEST_OPERATOR_TOKEN=local-integration-token \
-  TEST_MULTI_AUDIO_FIXTURE="$fixture_dir/multi-audio.mp4" \
-  node --test dist/integration/api-recognition.integration.test.js
-TEST_API_URL="http://127.0.0.1:${api_port}" \
-  TEST_DATABASE_URL="$database_url" \
-  TEST_OPERATOR_TOKEN=local-integration-token \
   TEST_MEDIA_FIXTURE="$fixture_dir/full.mp4" \
   TEST_VFR_FIXTURE="$fixture_dir/vfr.mp4" \
   node --test dist/integration/api-previews.integration.test.js
@@ -335,6 +372,13 @@ TEST_API_URL="http://127.0.0.1:${api_port}" \
   node --test dist/integration/api-restart.integration.test.js
 
 start_worker
+TEST_API_URL="http://127.0.0.1:${api_port}" \
+  TEST_DATABASE_URL="$database_url" \
+  TEST_OPERATOR_TOKEN=local-integration-token \
+  TEST_MULTI_AUDIO_FIXTURE="$fixture_dir/multi-audio.mp4" \
+  TEST_REAL_ASR_FIXTURE="${TEST_REAL_ASR_FIXTURE:-}" \
+  TEST_ASR_MODE="${TEST_ASR_MODE:-fake}" \
+  node --test dist/integration/api-recognition.integration.test.js
 TEST_API_URL="http://127.0.0.1:${api_port}" \
   TEST_OPERATOR_TOKEN=local-integration-token \
   TEST_MEDIA_FIXTURE="$fixture_dir/full.mp4" \

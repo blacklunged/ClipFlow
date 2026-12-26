@@ -19,11 +19,12 @@ from typing import Any, Callable
 
 ENGINE_REVISION = "fb45e2b0efc300e8f5a090618dc4f4a3c61016e2"
 ENGINE_VERSION = "0.1.0"
+MODEL_SHA256 = "3e305921506d8872816023e4c273e75d2419fb89b24da97b4fe7bce14170d671"
 TRANSCRIBE_SOURCE_SHA256 = "f9397b8d3487b18087ba9cb3735cec87d2237683f42df988aaf5ea11b32d1e29"
 LANGUAGE = "ru"
 MODEL = "small"
 CPU_LIMIT = 2
-MODEL_FILES = ("model.bin", "config.json")
+MODEL_FILES = ("model.bin", "config.json", "tokenizer.json", "vocabulary.txt")
 
 
 class UnavailableError(Exception):
@@ -46,6 +47,12 @@ def _environment() -> tuple[Path, Path]:
         raise UnavailableError("CLIPYYY_HOME is unavailable") from exc
     if not model_dir.is_dir() or any(not (model_dir / name).is_file() for name in MODEL_FILES):
         raise UnavailableError("local faster-whisper small snapshot is unavailable")
+    try:
+        with (model_dir / "model.bin").open("rb") as model:
+            if hashlib.file_digest(model, "sha256").hexdigest() != MODEL_SHA256:
+                raise UnavailableError("faster-whisper small snapshot checksum mismatch")
+    except OSError as exc:
+        raise UnavailableError("faster-whisper small snapshot cannot be read") from exc
     return home, model_dir
 
 
@@ -78,6 +85,8 @@ def _scrub_external_credentials() -> None:
             or upper.startswith("S3_")
         ):
             os.environ.pop(name, None)
+    sys.dont_write_bytecode = True
+    os.environ["CUDA_VISIBLE_DEVICES"] = ""
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"

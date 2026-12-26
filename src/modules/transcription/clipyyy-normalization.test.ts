@@ -71,6 +71,8 @@ test('rejects zero-duration sentences and words at the exclusive coverage end', 
 test('rejects malformed, non-finite, unordered and out-of-coverage responses', () => {
   const cases: Array<[unknown, string]> = [
     [{ words: [], sentences: null }, 'sentences'],
+    [{ language: 'en', words: [], sentences: [] }, 'language'],
+    [{ model: 'large', words: [], sentences: [] }, 'model'],
     [
       { words: [{ word: 'x', start: Number.NaN, end: 1 }], sentences: [] },
       'words.0.start',
@@ -100,7 +102,11 @@ test('rejects malformed, non-finite, unordered and out-of-coverage responses', (
   ];
   for (const [value, field] of cases) {
     assert.throws(
-      () => normalizeClipyyyChunk(value, coverage),
+      () =>
+        normalizeClipyyyChunk(
+          { language: 'ru', model: 'small', ...(value as object) },
+          coverage,
+        ),
       (error: unknown) =>
         error instanceof ClipyyyNormalizationError && error.field === field,
       field,

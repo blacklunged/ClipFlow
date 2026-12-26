@@ -1,4 +1,4 @@
-import type { Sql } from 'postgres';
+import type { Sql, TransactionSql } from 'postgres';
 import {
   parseArtifact,
   parseEditSpec,
@@ -173,6 +173,35 @@ export class WorkRepository {
     expectedRevision: number,
     result: ManualResult,
   ): Promise<number> {
+    return this.db.begin((tx) =>
+      this.appendResult(
+        tx,
+        workId,
+        actorId,
+        result,
+        'manual',
+        expectedRevision,
+      ),
+    );
+  }
+
+  async appendAutomaticResult(
+    tx: TransactionSql,
+    workId: string,
+    actorId: string,
+    result: ManualResult,
+  ): Promise<number> {
+    return this.appendResult(tx, workId, actorId, result, 'automatic');
+  }
+
+  private async appendResult(
+    tx: TransactionSql,
+    workId: string,
+    actorId: string,
+    result: ManualResult,
+    origin: 'manual' | 'automatic',
+    expectedRevision?: number,
+  ): Promise<number> {
     requireText(result.id, 'result_id');
     requireText(result.actorId, 'actor');
     if (result.actorId !== actorId) throw new Error('ACTOR_MISMATCH');
@@ -181,26 +210,25 @@ export class WorkRepository {
     if (!Number.isSafeInteger(result.schemaVersion) || result.schemaVersion < 1)
       throw new Error('INVALID_SCHEMA_VERSION');
     validateResult(result);
-    return this.db.begin(async (tx) => {
-      const current = await tx`
+    const current = await tx`
         SELECT title, current_revision FROM works
         WHERE id = ${workId} AND owner_id = ${actorId} FOR UPDATE`;
-      if (!current[0]) throw new Error('WORK_NOT_FOUND');
-      const actual = current[0].current_revision as number;
-      if (actual !== expectedRevision) throw new RevisionConflict(actual);
-      const next = actual + 1;
-      await tx`INSERT INTO work_revisions (work_id, revision, title, actor_id)
+    if (!current[0]) throw new Error('WORK_NOT_FOUND');
+    const actual = current[0].current_revision as number;
+    if (expectedRevision !== undefined && actual !== expectedRevision)
+      throw new RevisionConflict(actual);
+    const next = actual + 1;
+    await tx`INSERT INTO work_revisions (work_id, revision, title, actor_id)
         VALUES (${workId}, ${next}, ${current[0].title}, ${result.actorId})`;
-      await tx`INSERT INTO manual_results
+    await tx`INSERT INTO manual_results
         (result_id, revision, work_id, work_revision, kind, schema_version,
          actor_id, origin, input_refs, validation_status, payload)
         VALUES (${result.id}, ${result.revision}, ${workId}, ${next},
                 ${result.kind}, ${result.schemaVersion}, ${result.actorId},
-                'manual', ${this.db.json(result.inputRefs)},
-                ${result.validationStatus}, ${this.db.json(result.payload)})`;
-      await tx`UPDATE works SET current_revision = ${next}, updated_at = now()
+                ${origin}, ${tx.json(result.inputRefs)},
+                ${result.validationStatus}, ${tx.json(result.payload)})`;
+    await tx`UPDATE works SET current_revision = ${next}, updated_at = now()
         WHERE id = ${workId}`;
-      return next;
-    });
+    return next;
   }
 }

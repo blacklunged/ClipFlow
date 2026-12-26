@@ -1,5 +1,6 @@
-import type { TranscriptSegment } from './importers.js';
 import type { TranscriptTimeRange } from './cache-coverage.js';
+import { CLIPYYY_ASR_LANGUAGE, CLIPYYY_ASR_MODEL } from './clipyyy-profile.js';
+import type { TranscriptSegment } from './importers.js';
 
 export const CLIPYYY_NORMALIZATION_VERSION = 'clipyyy-normalization-v1';
 
@@ -90,7 +91,10 @@ function normalizeItem(
   return {
     startMs,
     endMs,
-    text: normalizeText(value.word ?? value.text, `${field}.text`),
+    text: normalizeText(
+      allowZeroDuration ? value.word : value.text,
+      `${field}.text`,
+    ),
   };
 }
 
@@ -116,6 +120,8 @@ export function normalizeClipyyyChunk(
 ): NormalizedClipyyyChunk {
   const coverage = validateCoverage(coverageValue);
   if (!isRecord(value)) invalid('response');
+  if (value.language !== CLIPYYY_ASR_LANGUAGE) invalid('language');
+  if (value.model !== CLIPYYY_ASR_MODEL) invalid('model');
   if (!Array.isArray(value.words)) invalid('words');
   if (!Array.isArray(value.sentences)) invalid('sentences');
 

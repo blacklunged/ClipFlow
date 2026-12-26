@@ -2,23 +2,17 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { AcceptedObject } from '../sources/accepted-object.js';
 import type { ArtifactWithLink } from '../sources/work-artifacts.js';
-import { DEEPGRAM_PRICING } from './deepgram-contract.js';
 import {
-  estimateRecognitionPrice,
+  LOCAL_ASR_COST,
   parseRecognitionExecuteBody,
   parseRecognitionScopeQuery,
+  type RecognitionOperationPayload,
   type RecognitionOperationsPort,
   RecognitionScopeError,
   type RecognitionScopeRequest,
   RecognitionScopeService,
+  type RecognitionScopeSnapshot,
 } from './recognition-scope.js';
-import type {
-  ExecuteRecognitionCommand,
-  RecognitionExecutionResult,
-  RecognitionOperationView,
-  RecognitionPlan,
-  RecognitionPlanInput,
-} from './recognition-types.js';
 
 const artifact: AcceptedObject = {
   id: 'source-1',
@@ -79,77 +73,50 @@ function multiTrackSource(): ArtifactWithLink {
 }
 
 class RecordingRecognition implements RecognitionOperationsPort {
-  readonly planInputs: RecognitionPlanInput[] = [];
+  readonly planInputs: RecognitionScopeSnapshot[] = [];
   providerAvailable = false;
 
-  async plan(input: RecognitionPlanInput): Promise<RecognitionPlan> {
-    this.planInputs.push(input);
+  async coverage(_workId: string, snapshot: RecognitionScopeSnapshot) {
+    this.planInputs.push(snapshot);
     return {
       cacheKey: 'cache-key-1',
       cacheHit: false,
-      requestedIntervals: input.intervals,
+      requestedIntervals: [snapshot.interval],
       coveredIntervals: [],
-      missingIntervals: input.intervals,
+      missingIntervals: [snapshot.interval],
       matchingRecordIds: [],
-      estimate: input.estimate,
-      providerConfigured: this.providerAvailable,
-      manualImportAvailable: input.workId !== undefined,
     };
   }
 
-  async execute(
-    command: ExecuteRecognitionCommand,
-  ): Promise<RecognitionExecutionResult> {
-    return {
-      kind: 'operation',
-      created: true,
-      dispatch: 'attempted',
-      operation: operationView(command),
-    };
+  async enqueue(_workId: string, _actorId: string, key: string) {
+    return { created: true, operation: operationView(key) };
   }
 
-  async get(operationId: string): Promise<RecognitionOperationView> {
-    return operationView({ id: operationId });
+  async get(_workId: string, _actorId: string, operationId: string) {
+    return operationView(operationId);
   }
 
-  async reconcile(operationId: string): Promise<RecognitionOperationView> {
-    return operationView({ id: operationId });
+  async cancel(_workId: string, _actorId: string, operationId: string) {
+    return { ...operationView(operationId), status: 'cancelled' as const };
   }
 
-  isProviderAvailable(): boolean {
-    return this.providerAvailable;
+  async unavailableReason() {
+    return this.providerAvailable ? null : 'ASR_MODEL_UNAVAILABLE';
   }
 }
 
-function operationView(
-  input: Partial<ExecuteRecognitionCommand> & { id?: string },
-): RecognitionOperationView {
+function operationView(id: string): RecognitionOperationPayload {
   return {
-    id: input.id ?? 'operation-1',
-    actorId: input.actorId ?? 'operator-1',
-    workId: input.workId ?? 'work-1',
-    pipelineStepId: null,
-    pipelineAttemptId: null,
-    requestKey: input.idempotencyKey ?? 'execution-1',
-    provider: 'deepgram',
-    model: 'nova-3',
-    providerRequestId: 'provider-1',
-    state: 'succeeded',
-    reconciliationStatus: 'pending',
-    expense: {
-      state: 'reserved',
-      currency: input.estimate?.currency ?? 'USD',
-      estimateMicros: input.estimate?.amountMicros ?? 108n,
-      reserveMicros: input.estimate?.amountMicros ?? 108n,
-      actualMicros: null,
-    },
+    id,
+    status: 'queued',
     error: null,
-    resultRef: { transcriptId: 'transcript-1', revision: 1 },
+    resultRef: null,
+    resultState: null,
+    conflictCount: 0,
+    resources: null,
+    directCost: LOCAL_ASR_COST,
+    amortizedCost: 'unknown',
     manualImportAvailable: true,
-    createdAt: '2026-12-26T00:00:00.000Z',
-    updatedAt: '2026-12-26T00:00:00.000Z',
-    dispatchedAt: '2026-12-26T00:00:01.000Z',
-    reconciledAt: null,
   };
 }
 
@@ -173,77 +140,59 @@ function setup(source: ArtifactWithLink, providerAvailable = false) {
   return { recognition, service, request };
 }
 
-test('plans the full release with explicit track selection and a micro-precise estimate', async () => {
+test('plans a full release with the chosen track and offline Whisper settings', async () => {
   const { recognition, service, request } = setup(multiTrackSource());
   const plan = await service.plan(request({ trackIndex: 1 }));
-
   assert.equal(plan.source.filename, 'episode.mp4');
-  assert.equal(plan.tracks.length, 2);
-  assert.deepEqual(plan.selectedTrack, {
-    trackIndex: 1,
-    streamIndex: 3,
-    codec: 'opus',
-    language: 'rus',
-    channels: 1,
-    sampleRate: 16_000,
-    label: 'дорожка 1 · поток 3 · OPUS · rus · 1 канал · 16 кГц',
+  assert.equal(plan.selectedTrack.streamIndex, 3);
+  assert.equal(plan.scope.durationMs, 120_000);
+  assert.deepEqual(plan.directCost, { currency: 'USD', amountMicros: '0' });
+  assert.equal(plan.amortizedCost, 'unknown');
+  assert.deepEqual(plan.provider, {
+    name: 'clipyyy',
+    model: 'small',
+    language: 'ru',
+    available: false,
+    reason: 'ASR_MODEL_UNAVAILABLE',
   });
-  assert.deepEqual(plan.scope, {
-    mode: 'full',
-    startMs: 0,
-    endMs: 120_000,
-    durationMs: 120_000,
-  });
-  assert.equal(plan.estimate.status, 'estimated');
-  assert.equal(plan.estimate.currency, 'USD');
-  assert.equal(plan.estimate.amount, '0.008600');
-  assert.equal(plan.estimate.amountMicros, '8600');
-  assert.equal(plan.provider.available, false);
   assert.equal(plan.manualImportAvailable, true);
-  assert.equal(recognition.planInputs[0]?.identity.trackIndex, 1);
-  assert.equal(recognition.planInputs[0]?.identity.streamIndex, 3);
+  assert.equal(
+    recognition.planInputs[0].identity.asr.endpoint,
+    'clipyyy.transcribe',
+  );
+  assert.equal(
+    recognition.planInputs[0].identity.asr.options.sampleRateHz,
+    16_000,
+  );
 });
 
-test('plans a bounded selection and keeps the price at micro-unit precision', async () => {
-  const { recognition, service, request } = setup(multiTrackSource());
+test('plans only the selected source range', async () => {
+  const { service, request } = setup(multiTrackSource(), true);
   const plan = await service.plan(
-    request({ mode: 'selection', startMs: 1_000, endMs: 2_500 }),
+    request({
+      mode: 'selection',
+      streamIndex: 1,
+      startMs: 120,
+      endMs: 900,
+    }),
   );
-
-  assert.deepEqual(plan.scope, {
-    mode: 'selection',
-    startMs: 1_000,
-    endMs: 2_500,
-    durationMs: 1_500,
-  });
-  assert.equal(plan.estimate.status, 'estimated');
-  assert.equal(plan.estimate.amount, '0.000108');
-  assert.equal(plan.estimate.amountMicros, '108');
-  assert.equal(plan.estimate.rounding, 'up-to-micro-unit');
-  assert.deepEqual(recognition.planInputs[0]?.intervals, [
-    { startMs: 1_000, endMs: 2_500 },
+  assert.equal(plan.provider.available, true);
+  assert.equal(plan.selectedTrack.trackIndex, 0);
+  assert.equal(plan.scope.durationMs, 780);
+  assert.deepEqual(plan.coverage?.missingIntervals, [
+    { startMs: 120, endMs: 900 },
   ]);
 });
 
-test('reports unknown duration and price without substituting zero', async () => {
+test('reports unknown duration while keeping direct provider cost zero', async () => {
   const source = multiTrackSource();
-  source.link.metadata = {
-    probe: {
-      durationMs: null,
-      streams: [{ index: 1, kind: 'audio', codec: 'aac' }],
-    },
-  };
+  const probe = source.link.metadata.probe as Record<string, unknown>;
+  delete probe.durationMs;
   const { recognition, service, request } = setup(source);
   const plan = await service.plan(request());
-
   assert.equal(plan.scope.durationMs, null);
-  assert.equal(plan.estimate.status, 'unknown');
-  assert.equal(plan.estimate.currency, null);
-  assert.equal(plan.estimate.amount, null);
-  assert.equal(plan.estimate.amountMicros, null);
-  assert.equal(plan.estimate.reason, 'DURATION_UNAVAILABLE');
-  assert.equal(plan.provider.available, false);
   assert.equal(plan.coverage, null);
+  assert.equal(plan.directCost.amountMicros, '0');
   assert.equal(recognition.planInputs.length, 0);
 });
 
@@ -378,11 +327,9 @@ test('validates HTTP query and execute body strictly', () => {
     parseRecognitionExecuteBody({
       sourceArtifactId: 'source-1',
       mode: 'full',
-      budgetId: 'budget-1',
     }),
     {
       selection: { sourceArtifactId: 'source-1', mode: 'full' },
-      budgetId: 'budget-1',
     },
   );
   assert.throws(
@@ -390,7 +337,6 @@ test('validates HTTP query and execute body strictly', () => {
       parseRecognitionExecuteBody({
         sourceArtifactId: 'source-1',
         mode: 'full',
-        budgetId: 'budget-1',
         provider: 'fake',
       }),
     (error: unknown) =>
@@ -399,37 +345,13 @@ test('validates HTTP query and execute body strictly', () => {
   );
 });
 
-test('computes price with the fixed contract rate and serializes operation money', async () => {
-  const price = estimateRecognitionPrice({
-    provider: 'deepgram',
-    model: 'nova-3',
-    language: 'ru',
-    durationMs: 1_000,
-  });
-  assert.equal(price.money?.amountMicros, 72n);
-  assert.equal(price.estimate.status, 'estimated');
-  assert.equal(price.estimate.amount, '0.000072');
-  assert.equal(price.estimate.rateUsdPerMinute, '0.0043');
-  assert.equal(price.estimate.checkedAt, DEEPGRAM_PRICING.checkedAt);
-
-  const unsupported = estimateRecognitionPrice({
-    provider: 'deepgram',
-    model: 'nova-3',
-    language: 'en',
-    durationMs: 1_000,
-  });
-  assert.equal(unsupported.estimate.status, 'unknown');
-  assert.equal(unsupported.money, null);
-
+test('enqueues a snapshot without a budget and exposes the operation ID', async () => {
   const { service, request } = setup(multiTrackSource(), true);
-  const executed = await service.execute({
-    ...request({ mode: 'selection', startMs: 1_000, endMs: 2_500 }),
-    budgetId: 'budget-1',
-    idempotencyKey: 'execution-1',
+  const result = await service.execute({
+    ...request(),
+    idempotencyKey: 'run-1',
   });
-  assert.equal(executed.kind, 'operation');
-  if (executed.kind === 'operation') {
-    assert.equal(executed.operation.expense.estimateMicros, '108');
-    assert.equal(executed.operation.expense.reserveMicros, '108');
-  }
+  assert.equal(result.operation.id, 'run-1');
+  assert.equal(result.operation.status, 'queued');
+  assert.equal(result.operation.directCost.amountMicros, '0');
 });

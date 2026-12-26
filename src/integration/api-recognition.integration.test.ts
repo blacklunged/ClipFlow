@@ -385,7 +385,7 @@ test('plans clipyyy recognition scope and keeps manual SRT import available', {
 });
 
 test('executes local ASR durably, reuses cached coverage, reports failure and cancels', {
-  skip: !base || !token,
+  skip: !base || !token || asrMode === 'real',
 }, async () => {
   if (!base || !token)
     throw new Error('API recognition execution settings required');
@@ -485,13 +485,19 @@ test('executes local ASR durably, reuses cached coverage, reports failure and ca
     defaultSelection,
     `recognition-cache-${randomUUID()}`,
   );
-  assert.equal(cacheHit.operation.status, 'succeeded');
+  const reused = await waitForOperation(
+    session,
+    workId,
+    cacheHit.operation.id,
+    ['succeeded', 'failed'],
+  );
+  assert.equal(reused.status, 'succeeded', JSON.stringify(reused));
   assert.equal(
-    cacheHit.operation.resultRef?.transcriptId,
+    reused.resultRef?.transcriptId,
     succeeded.resultRef?.transcriptId,
   );
-  assertZeroResources(cacheHit.operation.resources);
-  assertNoDirectCost(cacheHit.operation);
+  assertZeroResources(reused.resources);
+  assertNoDirectCost(reused);
 
   const emptySelection = await selectionFor(850, 'recognition-empty');
   const emptyAccepted = await executeRecognition(
@@ -524,8 +530,8 @@ test('executes local ASR durably, reuses cached coverage, reports failure and ca
     ['succeeded', 'failed', 'cancelled'],
   );
   assert.equal(failed.status, 'failed', JSON.stringify(failed));
-  assert.ok(failed.error?.code);
-  assert.ok(failed.resources && failed.resources.errorCount > 0);
+  assert.equal(failed.error?.code, 'ASR_PROCESS_FAILED');
+  assert.equal(failed.resultRef, null);
   assertNoDirectCost(failed);
 
   const cancelSelection = await selectionFor(750, 'recognition-cancel');
@@ -582,7 +588,7 @@ test('real Russian ASR returns timed Cyrillic SRT and reuses the result without 
     session,
     workId,
     sourceArtifactId,
-    new URLSearchParams({ mode: 'full', language: 'ru' }),
+    new URLSearchParams({ mode: 'full' }),
   );
   assert.equal(plan.provider.name, 'clipyyy');
   assert.equal(plan.provider.model, 'small');
@@ -593,13 +599,13 @@ test('real Russian ASR returns timed Cyrillic SRT and reuses the result without 
   const accepted = await executeRecognition(
     session,
     workId,
-    { sourceArtifactId, mode: 'full', trackIndex: 0, language: 'ru' },
+    { sourceArtifactId, mode: 'full', trackIndex: 0 },
     realIdempotencyKey,
   );
   const sameKey = await executeRecognition(
     session,
     workId,
-    { sourceArtifactId, mode: 'full', trackIndex: 0, language: 'ru' },
+    { sourceArtifactId, mode: 'full', trackIndex: 0 },
     realIdempotencyKey,
   );
   assert.equal(sameKey.created, false);
@@ -656,16 +662,20 @@ test('real Russian ASR returns timed Cyrillic SRT and reuses the result without 
   const cached = await executeRecognition(
     session,
     workId,
-    { sourceArtifactId, mode: 'full', trackIndex: 0, language: 'ru' },
+    { sourceArtifactId, mode: 'full', trackIndex: 0 },
     `real-asr-cache-${randomUUID()}`,
   );
-  assert.equal(cached.operation.status, 'succeeded');
+  const reused = await waitForOperation(session, workId, cached.operation.id, [
+    'succeeded',
+    'failed',
+  ]);
+  assert.equal(reused.status, 'succeeded', JSON.stringify(reused));
   assert.equal(
-    cached.operation.resultRef?.transcriptId,
+    reused.resultRef?.transcriptId,
     completed.resultRef.transcriptId,
   );
-  assertZeroResources(cached.operation.resources);
-  assertNoDirectCost(cached.operation);
+  assertZeroResources(reused.resources);
+  assertNoDirectCost(reused);
 
   process.stdout.write(
     `${JSON.stringify({
@@ -677,7 +687,7 @@ test('real Russian ASR returns timed Cyrillic SRT and reuses the result without 
       errorCount: completed.resources.errorCount,
       segmentCount: transcript.segments.length,
       srtBytes: Buffer.byteLength(srt, 'utf8'),
-      cacheWallMs: cached.operation.resources?.wallMs ?? null,
+      cacheWallMs: reused.resources?.wallMs ?? null,
     })}\n`,
   );
 });

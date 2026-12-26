@@ -23,6 +23,8 @@ export function recognitionTrackLabel(track: RecognitionTrackView): string {
 export function recognitionProviderExplanation(
   plan: RecognitionScopePlanView,
 ): string {
+  if (!plan.provider.available && plan.coverage?.cacheHit)
+    return 'Whisper small · русский язык. Доступна сохранённая расшифровка.';
   return plan.provider.available
     ? 'clipyyy · Whisper small · русский язык. Результат будет подготовлен в фоновой операции.'
     : `Автоматическое распознавание недоступно${plan.provider.reason ? ` (${plan.provider.reason})` : ''}. Ручной импорт SRT, VTT или JSON доступен.`;
@@ -31,7 +33,10 @@ export function recognitionProviderExplanation(
 export function recognitionAutomaticStartAvailable(
   plan: RecognitionScopePlanView | null,
 ): boolean {
-  return plan?.provider.available === true;
+  return (
+    plan?.coverage !== null &&
+    (plan?.provider.available === true || plan?.coverage?.cacheHit === true)
+  );
 }
 
 export function recognitionOperationStateLabel(

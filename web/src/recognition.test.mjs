@@ -39,11 +39,24 @@ const plan = {
   directCost: { currency: 'USD', amountMicros: '0' },
   amortizedCost: 'unknown',
   manualImportAvailable: true,
-  coverage: null,
+  coverage: { cacheHit: false },
 };
 
 test('describes clipyyy Whisper availability and operation states', () => {
   assert.equal(recognitionAutomaticStartAvailable(plan), true);
+  assert.equal(
+    recognitionAutomaticStartAvailable({ ...plan, coverage: null }),
+    false,
+  );
+  const offline = { ...plan, provider: { ...plan.provider, available: false } };
+  assert.equal(recognitionAutomaticStartAvailable(offline), false);
+  assert.equal(
+    recognitionAutomaticStartAvailable({
+      ...offline,
+      coverage: { cacheHit: true },
+    }),
+    true,
+  );
   assert.match(recognitionProviderExplanation(plan), /Whisper small/);
   assert.equal(recognitionOperationStateLabel('queued'), 'в очереди');
   assert.equal(recognitionOperationStateLabel('failed'), 'ошибка');

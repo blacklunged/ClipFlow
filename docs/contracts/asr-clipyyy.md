@@ -8,13 +8,14 @@
 - Ревизия: `fb45e2b0efc300e8f5a090618dc4f4a3c61016e2`.
 - Версия пакета: `0.1.0`.
 - Upstream: `src/clipyyy/transcribe.py`, SHA-256 `f9397b8d3487b18087ba9cb3735cec87d2237683f42df988aaf5ea11b32d1e29`.
+- Модель: `Systran/faster-whisper-small` ревизии `536b0662742c02347bc0e980a01041f333bce120`. Обёртка проверяет SHA-256 `model.bin`.
 - Профиль: `faster-whisper small`, язык `ru`, CPU-процесс ограничивается двумя доступными CPU и распространённые native thread pools получают лимит 2.
 
 Скрипт `deploy/clipyyy/transcribe.py` должен запускаться Python из окружения, установленного из точной ревизии выше. Он дополнительно проверяет версию пакета и SHA-256 upstream-файла `clipyyy/transcribe.py`; другой исходник не принимается. Python запускается в isolated mode (`-I`), поэтому текущий каталог и `PYTHONPATH` не подмешивают модули.
 
 ## Запуск
 
-Родительский процесс передаёт минимальное окружение: `PATH`, `CLIPYYY_HOME` и `CLIPFLOW_WHISPER_MODEL_DIR`. Первое значение — абсолютный изолированный каталог одного запуска. Второе — абсолютный локальный каталог snapshot `faster-whisper small`, содержащий `model.bin` и `config.json` (и остальные файлы tokenizer, необходимые модели). Модель передаётся upstream как локальный абсолютный путь, а ответ нормализуется к имени `small`.
+Родительский процесс передаёт минимальное окружение: `PATH`, `CLIPYYY_HOME` и `CLIPFLOW_WHISPER_MODEL_DIR`. `CLIPYYY_HOME` задаёт абсолютный изолированный каталог запуска. `CLIPFLOW_WHISPER_MODEL_DIR` задаёт абсолютный локальный каталог с `model.bin`, `config.json`, `tokenizer.json` и `vocabulary.txt`. Модель передаётся upstream как локальный абсолютный путь, а ответ нормализуется к имени `small`.
 
 ```bash
 env -i PATH="$PATH" \

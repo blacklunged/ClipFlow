@@ -49,6 +49,7 @@ filters="$("${compose[@]}" exec -T api ffmpeg -hide_banner -filters)"
 grep -Eq ' (ass|subtitles) ' <<< "$filters"
 "${compose[@]}" exec -T api test -x /usr/local/bin/clipyyy
 test "$("${compose[@]}" exec -T api clipyyy --version | tr -d '\r')" = "clipyyy 0.1.0"
+"${compose[@]}" exec -T worker /opt/clipyyy/.venv/bin/python -I /app/deploy/clipyyy/transcribe.py --help >/dev/null
 "${compose[@]}" exec -T api sh -eu -c '
   tmp=$(mktemp -d)
   trap "rm -rf \"$tmp\"" EXIT

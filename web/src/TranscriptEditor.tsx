@@ -244,6 +244,11 @@ export function TranscriptEditor({
     setRecognitionMessage('');
     setRecognitionError('');
     setExecutionKey(newExecutionKey());
+  }, [workId, effectiveSource, scopeMode, scopeTrack, scopeStart, scopeEnd]);
+
+  const completedRecognitionId =
+    operation?.status === 'succeeded' ? operation.id : null;
+  useEffect(() => {
     setRecognitionPlan(null);
     setPlanError('');
     if (!effectiveSource) {
@@ -295,7 +300,15 @@ export function TranscriptEditor({
       active = false;
       controller.abort();
     };
-  }, [workId, effectiveSource, scopeMode, scopeTrack, scopeStart, scopeEnd]);
+  }, [
+    workId,
+    effectiveSource,
+    scopeMode,
+    scopeTrack,
+    scopeStart,
+    scopeEnd,
+    completedRecognitionId,
+  ]);
 
   useEffect(() => {
     if (
@@ -322,12 +335,12 @@ export function TranscriptEditor({
 
   useEffect(() => {
     if (
-      !operation ||
-      operation.status !== 'succeeded' ||
+      operation?.status !== 'succeeded' ||
       !operation.resultRef ||
       openedResultOperation.current === operation.id
     )
       return;
+    const { transcriptId } = operation.resultRef;
     openedResultOperation.current = operation.id;
     let active = true;
     void client
@@ -335,7 +348,7 @@ export function TranscriptEditor({
       .then((list) => {
         if (!active) return;
         setTranscripts(list);
-        setSelectedId(operation.resultRef!.transcriptId);
+        setSelectedId(transcriptId);
         onChanged?.();
       })
       .catch(() => {
@@ -367,7 +380,7 @@ export function TranscriptEditor({
     }
     if (!recognitionAutomaticStartAvailable(recognitionPlan)) {
       setRecognitionError(
-        'Автоматический запуск недоступен: провайдер не настроен. Используйте ручной импорт.',
+        'Распознавание недоступно для выбранного диапазона. Используйте ручной импорт.',
       );
       return;
     }
@@ -385,13 +398,20 @@ export function TranscriptEditor({
       return;
     }
 
+    const retry =
+      operation?.status === 'failed' || operation?.status === 'cancelled';
+    const requestKey = retry ? newExecutionKey() : executionKey;
+    if (retry) {
+      setExecutionKey(requestKey);
+      setOperation(null);
+    }
     setRecognitionBusy(true);
     try {
       const result: RecognitionExecutionView = await client.executeRecognition(
         workId,
         selection,
         csrfToken,
-        executionKey,
+        requestKey,
       );
       setOperation(result.operation);
       setRecognitionMessage(

@@ -50,6 +50,7 @@ import {
 import { sendPreviewBytes } from './infrastructure/http/range-stream.js';
 import { HttpsSourceUrlNormalizer } from './infrastructure/http/source-url.js';
 import { ClipyyyAdapter } from './infrastructure/media/clipyyy-adapter.js';
+import { ClipyyyAsrAdapter } from './infrastructure/media/clipyyy-asr-adapter.js';
 import { FfmpegClipRenderer } from './infrastructure/media/ffmpeg-clip-renderer.js';
 import { FfmpegDecoder } from './infrastructure/media/ffmpeg-decoder.js';
 import {
@@ -68,7 +69,6 @@ import {
 } from './infrastructure/process/temporary-artifacts.js';
 import { S3ObjectClient } from './infrastructure/storage/s3-object-client.js';
 import { SqlArtifactRegistry } from './infrastructure/storage/sql-artifact-registry.js';
-import { SqlCostRepository } from './infrastructure/storage/sql-cost-repository.js';
 import { SqlHighlightRepository } from './infrastructure/storage/sql-highlight-repository.js';
 import { SqlHighlightSourceCatalog } from './infrastructure/storage/sql-highlight-source-catalog.js';
 import {
@@ -76,11 +76,11 @@ import {
   SqlPreviewCache,
   SqlPreviewSourceCatalog,
 } from './infrastructure/storage/sql-preview-cache.js';
-import { SqlRecognitionOperationRepository } from './infrastructure/storage/sql-recognition-operation-repository.js';
 import {
   AesGcmSourceCredentialCodec,
   SqlSourceRepository,
 } from './infrastructure/storage/sql-source-repository.js';
+import { SqlTranscriptCache } from './infrastructure/storage/sql-transcript-cache.js';
 import { SqlUploadSessionRepository } from './infrastructure/storage/sql-upload-session-repository.js';
 import { SqlWorkArtifactRepository } from './infrastructure/storage/sql-work-artifact-repository.js';
 import { OperatorSession } from './modules/access/session.js';
@@ -90,7 +90,6 @@ import {
   WorkRenderError,
   WorkRenderService,
 } from './modules/clips/render/work-render.js';
-import { CostService } from './modules/costs/service.js';
 import {
   type HighlightFrameContext,
   type HighlightFrameDirection,
@@ -113,6 +112,7 @@ import {
   PipelineRunConflict,
   PipelineRunService,
 } from './modules/pipeline/run.js';
+import { PipelineStepStateService } from './modules/pipeline/step-state.js';
 import {
   type ManualResult,
   RevisionConflict,
@@ -168,6 +168,7 @@ import type {
   MediaRole,
   WorkArtifact,
 } from './modules/sources/work-artifacts.js';
+import { BackgroundRecognitionService } from './modules/transcription/background-recognition.js';
 import { TranscriptionError } from './modules/transcription/errors.js';
 import {
   parseRecognitionExecuteBody,
@@ -175,7 +176,6 @@ import {
   RecognitionScopeError,
   RecognitionScopeService,
 } from './modules/transcription/recognition-scope.js';
-import { RecognitionService } from './modules/transcription/recognition-service.js';
 import { RecognitionError } from './modules/transcription/recognition-types.js';
 import { TranscriptionService } from './modules/transcription/service.js';
 
@@ -319,8 +319,7 @@ function mapDomainError(error: unknown): never {
     if (
       error.code === 'INVALID_RANGE' ||
       error.code === 'SOURCE_DURATION_UNAVAILABLE' ||
-      error.code === 'AUDIO_TRACK_NOT_FOUND' ||
-      error.code === 'PRICE_UNAVAILABLE'
+      error.code === 'AUDIO_TRACK_NOT_FOUND'
     )
       throw new UnprocessableEntityException(payload);
     throw new BadRequestException(payload);
@@ -998,6 +997,7 @@ class WorksController {
   }
 
   @Post(':id/recognition/execute')
+  @HttpCode(202)
   async executeRecognition(
     @Req() request: IncomingMessage,
     @Param('id') id: string,
@@ -1016,7 +1016,6 @@ class WorksController {
         ...parsed.selection,
         workId: id,
         actorId,
-        budgetId: parsed.budgetId,
         idempotencyKey,
       });
     } catch (error) {
@@ -1038,15 +1037,16 @@ class WorksController {
     }
   }
 
-  @Post(':id/recognition/operations/:operationId/reconcile')
-  async reconcileRecognitionOperation(
+  @Post(':id/recognition/operations/:operationId/cancel')
+  @HttpCode(200)
+  async cancelRecognitionOperation(
     @Req() request: IncomingMessage,
     @Param('id') id: string,
     @Param('operationId') operationId: string,
   ) {
     const { actorId } = this.session.require(request, true);
     try {
-      return await this.recognitionScope.reconcile(id, actorId, operationId);
+      return await this.recognitionScope.cancel(id, actorId, operationId);
     } catch (error) {
       mapDomainError(error);
     }
@@ -1979,12 +1979,13 @@ async function bootstrap(): Promise<void> {
     highlightSources,
   );
   const transcripts = new TranscriptionService(works, links);
-  const recognition = new RecognitionService({
-    operations: new SqlRecognitionOperationRepository(db),
-    cache: { listRecords: async () => [] as const },
-    costs: new CostService(new SqlCostRepository(db)),
-    transcription: transcripts,
-  });
+  const runs = new PipelineRunService(db);
+  const recognition = new BackgroundRecognitionService(
+    runs,
+    new PipelineStepStateService(db),
+    new SqlTranscriptCache(db),
+    new ClipyyyAsrAdapter(env, jobsDir),
+  );
   const recognitionScope = new RecognitionScopeService({
     works,
     links,
@@ -2060,7 +2061,6 @@ async function bootstrap(): Promise<void> {
     jobsDir,
     modelCacheDir,
   );
-  const runs = new PipelineRunService(db);
   const copy = new BackgroundCopyService(uploads, runs);
   const backgroundRenders = new BackgroundRenderService(renders, runs);
   const sourceCredentials = new AesGcmSourceCredentialCodec({

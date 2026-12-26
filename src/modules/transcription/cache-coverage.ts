@@ -219,9 +219,10 @@ function credentialSafeString(
   return result;
 }
 
-function endpoint(value: unknown, prefix: string): string {
+function endpoint(value: unknown, provider: string, prefix: string): string {
   const field = identityField('asr.endpoint', prefix);
   const result = credentialSafeString(value, 'asr.endpoint', prefix);
+  if (provider === 'clipyyy' && result === 'clipyyy.transcribe') return result;
   try {
     const url = new URL(result);
     if (url.protocol !== 'https:' && url.protocol !== 'http:')
@@ -338,6 +339,11 @@ function validateIdentity(value: unknown, prefix: string): ValidatedIdentity {
   const options = canonicalOptions(asrValue.options, prefix);
   rejectSensitiveOptions(options, identityField('asr.options', prefix));
 
+  const provider = credentialSafeString(
+    asrValue.provider,
+    'asr.provider',
+    prefix,
+  );
   return {
     sourceArtifactId: credentialSafeString(
       value.sourceArtifactId,
@@ -360,8 +366,8 @@ function validateIdentity(value: unknown, prefix: string): ValidatedIdentity {
       prefix,
     ),
     asr: {
-      provider: credentialSafeString(asrValue.provider, 'asr.provider', prefix),
-      endpoint: endpoint(asrValue.endpoint, prefix),
+      provider,
+      endpoint: endpoint(asrValue.endpoint, provider, prefix),
       model: credentialSafeString(asrValue.model, 'asr.model', prefix),
       options,
     },

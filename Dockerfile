@@ -57,6 +57,7 @@ ENV NODE_ENV=production \
     CLIPFLOW_UPLOAD_DIR=/data/uploads \
     CLIPFLOW_JOB_DIR=/data/jobs \
     CLIPFLOW_MODEL_CACHE_DIR=/data/models \
+    CLIPFLOW_WHISPER_MODEL_DIR=/data/models/whisper-small \
     CLIPFLOW_PREVIEW_DIR=/data/previews \
     CLIPFLOW_WORKER_READY_FILE=/run/clipflow/worker.ready
 RUN apt-get update \
@@ -75,6 +76,7 @@ COPY --from=clipyyy /opt/clipyyy /opt/clipyyy
 COPY --from=production-dependencies /app/node_modules /app/node_modules
 COPY --from=build /app/dist /app/dist
 COPY --from=build /app/dist-web /app/dist-web
+COPY deploy/clipyyy/transcribe.py /app/deploy/clipyyy/transcribe.py
 RUN ln -s /opt/clipyyy/.venv/bin/clipyyy /usr/local/bin/clipyyy \
     && chmod -R a+rX /opt/clipyyy \
     && mkdir -p /data /run/clipflow \
