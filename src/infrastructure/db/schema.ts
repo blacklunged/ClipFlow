@@ -1,5 +1,6 @@
 import { sql } from 'drizzle-orm';
 import {
+  type AnyPgColumn,
   bigint,
   char,
   check,
@@ -437,6 +438,133 @@ export const pipelineAttempts = pgTable(
     check(
       'pipeline_attempts_running_lease',
       sql`${table.status} <> 'running' or (${table.workerId} is not null and ${table.leaseUntil} is not null)`,
+    ),
+  ],
+);
+
+export const costEntries = pgTable(
+  'cost_entries',
+  {
+    id: text('id').primaryKey(),
+    operationId: text('operation_id').notNull(),
+    kind: text('kind').notNull(),
+    status: text('status').notNull(),
+    actorId: text('actor_id').notNull(),
+    workId: text('work_id').references(() => works.id, {
+      onDelete: 'restrict',
+    }),
+    pipelineAttemptId: text('pipeline_attempt_id').references(
+      () => pipelineAttempts.id,
+      { onDelete: 'restrict' },
+    ),
+    currency: char('currency', { length: 3 }).notNull(),
+    amountMicros: bigint('amount_micros', { mode: 'bigint' }).notNull(),
+    requestFingerprint: char('request_fingerprint', { length: 64 }).notNull(),
+    evidence: jsonb('evidence').notNull().default({}),
+    metadata: jsonb('metadata').notNull().default({}),
+    reserveId: text('reserve_id').references(
+      (): AnyPgColumn => costEntries.id,
+      {
+        onDelete: 'restrict',
+      },
+    ),
+    releaseActorId: text('release_actor_id'),
+    releaseReason: text('release_reason'),
+    releaseFingerprint: char('release_fingerprint', { length: 64 }),
+    releaseEvidence: jsonb('release_evidence'),
+    releaseMetadata: jsonb('release_metadata'),
+    closedAt: timestamp('closed_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    unique('cost_entries_operation_kind_unique').on(
+      table.operationId,
+      table.kind,
+    ),
+    uniqueIndex('cost_entries_one_settlement_per_reserve_idx')
+      .on(table.reserveId)
+      .where(sql`${table.reserveId} is not null`),
+    index('cost_entries_work_created_idx')
+      .on(table.workId, table.createdAt, table.id)
+      .where(sql`${table.workId} is not null`),
+    index('cost_entries_attempt_created_idx')
+      .on(table.pipelineAttemptId, table.createdAt, table.id)
+      .where(sql`${table.pipelineAttemptId} is not null`),
+    index('cost_entries_currency_usage_idx').on(
+      table.currency,
+      table.kind,
+      table.status,
+    ),
+    check('cost_entries_id_length', sql`length(${table.id}) between 1 and 128`),
+    check(
+      'cost_entries_operation_id_valid',
+      sql`length(${table.operationId}) between 1 and 128 and ${table.operationId} !~ '[[:cntrl:]]'`,
+    ),
+    check(
+      'cost_entries_kind_valid',
+      sql`${table.kind} in ('estimate', 'reserve', 'actual')`,
+    ),
+    check(
+      'cost_entries_actor_id_valid',
+      sql`length(${table.actorId}) between 1 and 128 and ${table.actorId} !~ '[[:cntrl:]]'`,
+    ),
+    check('cost_entries_currency_valid', sql`${table.currency} ~ '^[A-Z]{3}$'`),
+    check(
+      'cost_entries_amount_micros_range',
+      sql`${table.amountMicros} between 0 and 9223372036854775807`,
+    ),
+    check(
+      'cost_entries_request_fingerprint_valid',
+      sql`${table.requestFingerprint} ~ '^[a-f0-9]{64}$'`,
+    ),
+    check(
+      'cost_entries_evidence_object',
+      sql`jsonb_typeof(${table.evidence}) = 'object'`,
+    ),
+    check(
+      'cost_entries_metadata_object',
+      sql`jsonb_typeof(${table.metadata}) = 'object'`,
+    ),
+    check(
+      'cost_entries_kind_status_valid',
+      sql`(${table.kind} in ('estimate', 'actual') and ${table.status} = 'recorded') or (${table.kind} = 'reserve' and ${table.status} in ('active', 'settled', 'released'))`,
+    ),
+    check(
+      'cost_entries_reserve_link_valid',
+      sql`${table.reserveId} is null or (${table.kind} = 'actual' and ${table.reserveId} <> ${table.id})`,
+    ),
+    check(
+      'cost_entries_release_actor_valid',
+      sql`${table.releaseActorId} is null or (length(${table.releaseActorId}) between 1 and 128 and ${table.releaseActorId} !~ '[[:cntrl:]]')`,
+    ),
+    check(
+      'cost_entries_release_reason_valid',
+      sql`${table.releaseReason} is null or (length(${table.releaseReason}) between 1 and 512 and length(btrim(${table.releaseReason})) > 0)`,
+    ),
+    check(
+      'cost_entries_release_fingerprint_valid',
+      sql`${table.releaseFingerprint} is null or ${table.releaseFingerprint} ~ '^[a-f0-9]{64}$'`,
+    ),
+    check(
+      'cost_entries_release_evidence_object',
+      sql`${table.releaseEvidence} is null or jsonb_typeof(${table.releaseEvidence}) = 'object'`,
+    ),
+    check(
+      'cost_entries_release_metadata_object',
+      sql`${table.releaseMetadata} is null or jsonb_typeof(${table.releaseMetadata}) = 'object'`,
+    ),
+    check(
+      'cost_entries_release_fields_valid',
+      sql`(${table.status} = 'released' and ${table.releaseActorId} is not null and ${table.releaseReason} is not null and ${table.releaseFingerprint} is not null and ${table.releaseEvidence} is not null and ${table.releaseMetadata} is not null) or (${table.status} <> 'released' and ${table.releaseActorId} is null and ${table.releaseReason} is null and ${table.releaseFingerprint} is null and ${table.releaseEvidence} is null and ${table.releaseMetadata} is null)`,
+    ),
+    check(
+      'cost_entries_closed_at_valid',
+      sql`(${table.kind} = 'reserve' and ${table.status} in ('settled', 'released') and ${table.closedAt} is not null) or ((${table.kind} <> 'reserve' or ${table.status} = 'active') and ${table.closedAt} is null)`,
     ),
   ],
 );
