@@ -1,3 +1,7 @@
+import { ClipyyyAsrAdapter } from './infrastructure/media/clipyyy-asr-adapter.js';
+import { FfmpegAudioExtractor } from './infrastructure/media/ffmpeg-audio-extractor.js';
+import { SqlTranscriptCache } from './infrastructure/storage/sql-transcript-cache.js';
+import { BackgroundRecognitionHandler } from './modules/transcription/background-recognition.js';
 import 'reflect-metadata';
 import { randomUUID } from 'node:crypto';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
@@ -193,11 +197,28 @@ const remoteImport = new BackgroundRemoteImportHandler(
   remoteImporter,
   remoteMaxAttempts,
 );
+const recognition = new BackgroundRecognitionHandler(
+  db,
+  links,
+  works,
+  new FfmpegAudioExtractor({
+    probe,
+    executor,
+    resources: mediaResources,
+    ffmpegTimeoutMs,
+  }),
+  new ClipyyyAsrAdapter(
+    process.env,
+    process.env.CLIPFLOW_JOB_DIR ?? '.clipflow/jobs',
+  ),
+  new SqlTranscriptCache(db),
+);
 const runner = new PipelineWorkerRunner(db, {
   workerId,
   handlers: {
     copy: (context) => copy.execute(context),
     render: (context) => render.execute(context),
+    transcribe: (context) => recognition.execute(context),
     remoteFetch: (context) => remoteImport.execute(context),
   },
   leaseDurationMs,

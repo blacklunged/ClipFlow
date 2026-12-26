@@ -6,7 +6,14 @@ import {
   useState,
 } from 'react';
 import {
+  ApiError,
   ClipFlowApi,
+  type RecognitionExecutionView,
+  type RecognitionOperationView,
+  type RecognitionScopeMode,
+  type RecognitionScopePlanView,
+  type RecognitionScopeSelectionInput,
+  type RecognitionTrackView,
   TranscriptConflictError,
   type TranscriptSegmentView,
   type TranscriptView,
@@ -22,6 +29,15 @@ import {
   splitTranscriptSegment,
 } from './captions.js';
 import { formatTimecodeMs, parseTimecodeMs } from './highlights.js';
+import {
+  recognitionAutomaticStartAvailable,
+  recognitionCanCancel,
+  recognitionDurationLabel,
+  recognitionOperationStateLabel,
+  recognitionProviderExplanation,
+  recognitionResultStateLabel,
+  recognitionScopeLabel,
+} from './recognition.js';
 
 const client = new ClipFlowApi();
 
@@ -29,6 +45,74 @@ function errorText(error: unknown): string {
   return error instanceof Error
     ? error.message
     : 'Не удалось выполнить действие с титрами.';
+}
+
+function recognitionErrorText(error: unknown): string {
+  if (error instanceof ApiError && error.code) {
+    const messages: Record<string, string> = {
+      WORK_NOT_FOUND: 'Работа не найдена или недоступна.',
+      SOURCE_NOT_FOUND: 'Выбранный источник не найден.',
+      INVALID_RECOGNITION_SCOPE: 'Проверьте параметры выбора объёма.',
+      INVALID_TRACK_SELECTION: 'Выберите одну корректную аудиодорожку.',
+      AUDIO_TRACK_NOT_FOUND: 'Выбранная аудиодорожка отсутствует в источнике.',
+      INVALID_RANGE:
+        'Границы выделения должны быть целыми миллисекундами внутри длительности источника.',
+      SOURCE_DURATION_UNAVAILABLE:
+        'Длительность источника неизвестна, поэтому выделение проверить нельзя.',
+      RECOGNITION_PROVIDER_NOT_CONFIGURED:
+        'Провайдер распознавания не настроен; используйте ручной импорт.',
+      RECOGNITION_OPERATION_NOT_FOUND: 'Операция распознавания не найдена.',
+      RECOGNITION_IDEMPOTENCY_CONFLICT:
+        'Этот ключ уже относится к другому запросу распознавания.',
+      RECOGNITION_OPERATION_NOT_CANCELLABLE: 'Операцию уже нельзя отменить.',
+      INVALID_RECOGNITION_REQUEST:
+        'Проверьте обязательные параметры запроса распознавания.',
+    };
+    return messages[error.code] ?? error.message;
+  }
+  return errorText(error);
+}
+
+function scopeInteger(value: string): number | null {
+  const text = value.trim();
+  if (!/^[0-9]+$/.test(text)) return null;
+  const parsed = Number(text);
+  return Number.isSafeInteger(parsed) ? parsed : null;
+}
+
+function buildRecognitionSelection(input: {
+  readonly sourceArtifactId: string;
+  readonly mode: RecognitionScopeMode;
+  readonly track: string;
+  readonly start: string;
+  readonly end: string;
+}): RecognitionScopeSelectionInput {
+  if (!input.sourceArtifactId)
+    throw new Error('Сначала загрузите видео или аудио.');
+  const selection: RecognitionScopeSelectionInput = {
+    sourceArtifactId: input.sourceArtifactId,
+    mode: input.mode,
+  };
+  if (input.track.trim()) {
+    const trackIndex = scopeInteger(input.track);
+    if (trackIndex === null)
+      throw new Error('Выберите корректную аудиодорожку.');
+    selection.trackIndex = trackIndex;
+  }
+  if (input.mode !== 'selection') return selection;
+  if (!input.start.trim() || !input.end.trim())
+    throw new Error('Укажите начало и конец выделения в целых миллисекундах.');
+  const startMs = scopeInteger(input.start);
+  const endMs = scopeInteger(input.end);
+  if (startMs === null || endMs === null)
+    throw new Error('Границы выделения должны быть целыми миллисекундами.');
+  selection.startMs = startMs;
+  selection.endMs = endMs;
+  return selection;
+}
+
+function newExecutionKey(): string {
+  return crypto.randomUUID();
 }
 
 function toEditable(segment: TranscriptSegmentView): EditableTranscriptSegment {
@@ -79,6 +163,25 @@ export function TranscriptEditor({
   const [exportStart, setExportStart] = useState('');
   const [exportEnd, setExportEnd] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
+  const [scopeMode, setScopeMode] = useState<RecognitionScopeMode>('full');
+  const [scopeTrack, setScopeTrack] = useState('');
+  const [scopeStart, setScopeStart] = useState('');
+  const [scopeEnd, setScopeEnd] = useState('');
+  const [recognitionPlan, setRecognitionPlan] =
+    useState<RecognitionScopePlanView | null>(null);
+  const [recognitionTracks, setRecognitionTracks] = useState<
+    RecognitionTrackView[]
+  >([]);
+  const [planLoading, setPlanLoading] = useState(false);
+  const [planError, setPlanError] = useState('');
+  const [recognitionError, setRecognitionError] = useState('');
+  const [recognitionBusy, setRecognitionBusy] = useState(false);
+  const [operation, setOperation] = useState<RecognitionOperationView | null>(
+    null,
+  );
+  const [recognitionMessage, setRecognitionMessage] = useState('');
+  const [executionKey, setExecutionKey] = useState(newExecutionKey);
+  const openedResultOperation = useRef('');
   const fileInput = useRef<HTMLInputElement | null>(null);
 
   const sources = artifacts.filter(({ link }) =>
@@ -130,6 +233,218 @@ export function TranscriptEditor({
       setDraft(editableTranscript(chosen));
     }
   }, [transcripts, selectedId, selected?.id, selected?.revision]);
+
+  useEffect(() => {
+    setScopeTrack('');
+    setRecognitionTracks([]);
+  }, [effectiveSource]);
+
+  useEffect(() => {
+    setOperation(null);
+    setRecognitionMessage('');
+    setRecognitionError('');
+    setExecutionKey(newExecutionKey());
+  }, [workId, effectiveSource, scopeMode, scopeTrack, scopeStart, scopeEnd]);
+
+  const completedRecognitionId =
+    operation?.status === 'succeeded' ? operation.id : null;
+  useEffect(() => {
+    setRecognitionPlan(null);
+    setPlanError('');
+    if (!effectiveSource) {
+      setPlanLoading(false);
+      return;
+    }
+
+    let selection: RecognitionScopeSelectionInput;
+    try {
+      selection = buildRecognitionSelection({
+        sourceArtifactId: effectiveSource,
+        mode: scopeMode,
+        track: scopeTrack,
+        start: scopeStart,
+        end: scopeEnd,
+      });
+    } catch (selectionError) {
+      setPlanError(errorText(selectionError));
+      setPlanLoading(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    let active = true;
+    setPlanLoading(true);
+    client
+      .getRecognitionPlan(workId, selection, controller.signal)
+      .then((plan) => {
+        if (!active) return;
+        setRecognitionPlan(plan);
+        setRecognitionTracks([...plan.tracks]);
+        if (!scopeTrack.trim())
+          setScopeTrack(String(plan.selectedTrack.trackIndex));
+      })
+      .catch((planLoadError: unknown) => {
+        if (
+          active &&
+          !(
+            planLoadError instanceof Error &&
+            planLoadError.name === 'AbortError'
+          )
+        )
+          setPlanError(recognitionErrorText(planLoadError));
+      })
+      .finally(() => {
+        if (active) setPlanLoading(false);
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [
+    workId,
+    effectiveSource,
+    scopeMode,
+    scopeTrack,
+    scopeStart,
+    scopeEnd,
+    completedRecognitionId,
+  ]);
+
+  useEffect(() => {
+    if (
+      !operation ||
+      !['pending', 'queued', 'running'].includes(operation.status)
+    )
+      return;
+    let active = true;
+    const timer = window.setInterval(() => {
+      void client
+        .getRecognitionOperation(workId, operation.id)
+        .then((updated) => {
+          if (active) setOperation(updated);
+        })
+        .catch((pollError: unknown) => {
+          if (active) setRecognitionError(recognitionErrorText(pollError));
+        });
+    }, 1200);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [workId, operation?.id, operation?.status]);
+
+  useEffect(() => {
+    if (
+      operation?.status !== 'succeeded' ||
+      !operation.resultRef ||
+      openedResultOperation.current === operation.id
+    )
+      return;
+    const { transcriptId } = operation.resultRef;
+    openedResultOperation.current = operation.id;
+    let active = true;
+    void client
+      .listTranscripts(workId)
+      .then((list) => {
+        if (!active) return;
+        setTranscripts(list);
+        setSelectedId(transcriptId);
+        onChanged?.();
+      })
+      .catch(() => {
+        if (active)
+          setRecognitionMessage(
+            'Распознавание завершено, но список редакций не обновился. Повторите загрузку.',
+          );
+      });
+    return () => {
+      active = false;
+    };
+  }, [
+    workId,
+    operation?.id,
+    operation?.status,
+    operation?.resultRef,
+    onChanged,
+  ]);
+
+  async function executeRecognition(): Promise<void> {
+    if (recognitionBusy) return;
+    setRecognitionError('');
+    setRecognitionMessage('');
+    if (!recognitionPlan || planLoading || planError) {
+      setRecognitionError(
+        'Дождитесь расчёта объёма распознавания или исправьте параметры.',
+      );
+      return;
+    }
+    if (!recognitionAutomaticStartAvailable(recognitionPlan)) {
+      setRecognitionError(
+        'Распознавание недоступно для выбранного диапазона. Используйте ручной импорт.',
+      );
+      return;
+    }
+    let selection: RecognitionScopeSelectionInput;
+    try {
+      selection = buildRecognitionSelection({
+        sourceArtifactId: effectiveSource,
+        mode: scopeMode,
+        track: scopeTrack,
+        start: scopeStart,
+        end: scopeEnd,
+      });
+    } catch (selectionError) {
+      setRecognitionError(errorText(selectionError));
+      return;
+    }
+
+    const retry =
+      operation?.status === 'failed' || operation?.status === 'cancelled';
+    const requestKey = retry ? newExecutionKey() : executionKey;
+    if (retry) {
+      setExecutionKey(requestKey);
+      setOperation(null);
+    }
+    setRecognitionBusy(true);
+    try {
+      const result: RecognitionExecutionView = await client.executeRecognition(
+        workId,
+        selection,
+        csrfToken,
+        requestKey,
+      );
+      setOperation(result.operation);
+      setRecognitionMessage(
+        result.created
+          ? `Создана операция распознавания ${result.operation.id}.`
+          : `Повторно использована операция ${result.operation.id}.`,
+      );
+    } catch (executeError) {
+      setRecognitionError(recognitionErrorText(executeError));
+    } finally {
+      setRecognitionBusy(false);
+    }
+  }
+
+  async function cancelRecognition(): Promise<void> {
+    if (recognitionBusy || !operation) return;
+    setRecognitionError('');
+    setRecognitionMessage('');
+    setRecognitionBusy(true);
+    try {
+      const cancelled = await client.cancelRecognition(
+        workId,
+        operation.id,
+        csrfToken,
+      );
+      setOperation(cancelled);
+      setRecognitionMessage(`Операция ${cancelled.id} отменена.`);
+    } catch (cancelError) {
+      setRecognitionError(recognitionErrorText(cancelError));
+    } finally {
+      setRecognitionBusy(false);
+    }
+  }
 
   function selectFile(event: ChangeEvent<HTMLInputElement>): void {
     const next = event.target.files?.[0] ?? null;
@@ -313,6 +628,11 @@ export function TranscriptEditor({
 
   return (
     <>
+      <h3>Ручной импорт титров</h3>
+      <p className="meta">
+        Маршрут работает без настроенного ASR: загрузите SRT, VTT или JSON,
+        проверьте реплики и сохраните новую редакцию.
+      </p>
       <form onSubmit={(event) => void importFile(event)}>
         <div className="split">
           <div>
@@ -392,6 +712,218 @@ export function TranscriptEditor({
           Импортировать титры
         </button>
       </form>
+
+      <section className="notice" aria-labelledby="recognition-scope-title">
+        <h3 id="recognition-scope-title">Объём распознавания</h3>
+        <p>
+          <strong>Выбранный источник:</strong>{' '}
+          {recognitionPlan
+            ? `${recognitionPlan.source.filename} · ${
+                recognitionPlan.source.role === 'audio' ? 'аудио' : 'видео'
+              } · ${recognitionPlan.source.artifactId}`
+            : effectiveSource
+              ? (sources.find(({ artifact }) => artifact.id === effectiveSource)
+                  ?.link.filename ?? effectiveSource)
+              : 'источник не выбран'}
+        </p>
+        <div className="split">
+          <div>
+            <label htmlFor="recognition-mode">Режим объёма</label>
+            <select
+              id="recognition-mode"
+              value={scopeMode}
+              disabled={busy || recognitionBusy}
+              onChange={(event) =>
+                setScopeMode(event.target.value as RecognitionScopeMode)
+              }
+            >
+              <option value="full">Весь выпуск</option>
+              <option value="selection">Выделение</option>
+            </select>
+          </div>
+          <div>
+            <label htmlFor="recognition-track">Аудиодорожка</label>
+            <select
+              id="recognition-track"
+              value={scopeTrack}
+              disabled={
+                busy || recognitionBusy || recognitionTracks.length === 0
+              }
+              onChange={(event) => setScopeTrack(event.target.value)}
+            >
+              {recognitionTracks.length === 0 && (
+                <option value="">Дорожки ещё не рассчитаны</option>
+              )}
+              {recognitionTracks.map((track) => (
+                <option key={track.trackIndex} value={track.trackIndex}>
+                  {track.label}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+        {scopeMode === 'selection' && (
+          <div className="split">
+            <div>
+              <label htmlFor="recognition-start">Начало выделения, мс</label>
+              <input
+                id="recognition-start"
+                value={scopeStart}
+                inputMode="numeric"
+                placeholder="0"
+                disabled={busy || recognitionBusy}
+                onChange={(event) => setScopeStart(event.target.value)}
+              />
+            </div>
+            <div>
+              <label htmlFor="recognition-end">Конец выделения, мс</label>
+              <input
+                id="recognition-end"
+                value={scopeEnd}
+                inputMode="numeric"
+                placeholder="5000"
+                disabled={busy || recognitionBusy}
+                onChange={(event) => setScopeEnd(event.target.value)}
+              />
+            </div>
+          </div>
+        )}
+        {planLoading && (
+          <p className="status" role="status">
+            Пересчитываем объём и оценку…
+          </p>
+        )}
+        {planError && (
+          <p className="error" role="alert">
+            {planError}
+          </p>
+        )}
+        {recognitionPlan && (
+          <>
+            <p>
+              <strong>Режим и длительность:</strong>{' '}
+              {recognitionPlan.scope
+                ? `${recognitionScopeLabel(recognitionPlan.scope.mode)} · ${recognitionDurationLabel(recognitionPlan.scope.durationMs)}${recognitionPlan.scope.startMs !== null && recognitionPlan.scope.endMs !== null ? ` · [${recognitionPlan.scope.startMs}; ${recognitionPlan.scope.endMs}) мс` : ''}`
+                : 'объём не рассчитан'}
+            </p>
+            <p>
+              <strong>Выбранная дорожка:</strong>{' '}
+              {recognitionPlan.selectedTrack.label}
+            </p>
+            <p>
+              <strong>Движок:</strong>{' '}
+              {recognitionProviderExplanation(recognitionPlan)}
+            </p>
+            <p>
+              <strong>Прямая стоимость:</strong> USD 0.000000 ·
+              амортизированная: неизвестна.
+            </p>
+            <p>
+              <strong>Покрытие:</strong>{' '}
+              {recognitionPlan.coverage
+                ? `${recognitionPlan.coverage.coveredIntervals.length} покрытых интервалов, ${recognitionPlan.coverage.missingIntervals.length} отсутствующих${recognitionPlan.coverage.cacheHit ? ' · результат будет переиспользован через очередь' : ''}.`
+                : 'данные о покрытии отсутствуют.'}
+            </p>
+          </>
+        )}
+        {!recognitionPlan && !planLoading && !planError && effectiveSource && (
+          <p className="meta">
+            Выберите режим и корректные границы, чтобы рассчитать объём.
+          </p>
+        )}
+        <p>
+          <strong>Ручной маршрут:</strong>{' '}
+          {recognitionPlan?.manualImportAvailable !== false
+            ? 'импорт SRT, VTT или JSON доступен без настройки провайдера.'
+            : 'ручной импорт недоступен.'}
+        </p>
+        <div className="actions">
+          <button
+            type="button"
+            disabled={
+              busy ||
+              recognitionBusy ||
+              planLoading ||
+              Boolean(planError) ||
+              !recognitionAutomaticStartAvailable(recognitionPlan)
+            }
+            onClick={() => void executeRecognition()}
+          >
+            {recognitionBusy ? 'Выполняем…' : 'Запустить распознавание'}
+          </button>
+        </div>
+        {recognitionError && (
+          <p className="error" role="alert">
+            {recognitionError}
+          </p>
+        )}
+        {recognitionMessage && (
+          <p className="status" role="status">
+            {recognitionMessage}
+          </p>
+        )}
+        {operation && (
+          <div>
+            <h3>Операция распознавания</h3>
+            <dl>
+              <dt>ID</dt>
+              <dd>{operation.id}</dd>
+              <dt>Статус</dt>
+              <dd>{recognitionOperationStateLabel(operation.status)}</dd>
+              <dt>Движок</dt>
+              <dd>clipyyy · Whisper small · русский язык</dd>
+              <dt>Содержимое</dt>
+              <dd>{recognitionResultStateLabel(operation.resultState)}</dd>
+              <dt>Конфликты покрытия</dt>
+              <dd>{operation.conflictCount}</dd>
+              <dt>Результат</dt>
+              <dd>
+                {operation.resultRef
+                  ? `${operation.resultRef.transcriptId} · редакция ${operation.resultRef.revision}`
+                  : 'пока отсутствует'}
+              </dd>
+              <dt>Ошибка</dt>
+              <dd>
+                {operation.status === 'failed'
+                  ? (operation.error?.code ?? 'ошибка без кода')
+                  : (operation.error?.code ?? 'нет')}
+              </dd>
+              <dt>Прямая / амортизированная стоимость</dt>
+              <dd>USD 0.000000 / неизвестна</dd>
+              <dt>Ресурсы</dt>
+              <dd>
+                {operation.resources
+                  ? `${operation.resources.wallMs} мс · CPU ${operation.resources.cpuMs} мс · пик памяти ${operation.resources.peakRssBytes} Б · диск ${operation.resources.diskBytes} Б · ошибок ${operation.resources.errorCount}`
+                  : 'пока не зафиксированы'}
+              </dd>
+              <dt>Ручной импорт</dt>
+              <dd>
+                {operation.manualImportAvailable
+                  ? 'доступен: SRT, VTT или JSON'
+                  : 'недоступен'}
+              </dd>
+            </dl>
+            {recognitionCanCancel(operation.status) && (
+              <div className="actions">
+                <button
+                  type="button"
+                  disabled={busy || recognitionBusy}
+                  onClick={() => void cancelRecognition()}
+                >
+                  Отменить операцию
+                </button>
+              </div>
+            )}
+            {operation.status === 'succeeded' &&
+              operation.resultState === 'empty' && (
+                <p className="status">
+                  Речь не обнаружена. Пустой результат не добавлен как обычная
+                  расшифровка.
+                </p>
+              )}
+          </div>
+        )}
+      </section>
 
       <hr />
       {loading ? (

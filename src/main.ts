@@ -50,6 +50,7 @@ import {
 import { sendPreviewBytes } from './infrastructure/http/range-stream.js';
 import { HttpsSourceUrlNormalizer } from './infrastructure/http/source-url.js';
 import { ClipyyyAdapter } from './infrastructure/media/clipyyy-adapter.js';
+import { ClipyyyAsrAdapter } from './infrastructure/media/clipyyy-asr-adapter.js';
 import { FfmpegClipRenderer } from './infrastructure/media/ffmpeg-clip-renderer.js';
 import { FfmpegDecoder } from './infrastructure/media/ffmpeg-decoder.js';
 import {
@@ -79,6 +80,7 @@ import {
   AesGcmSourceCredentialCodec,
   SqlSourceRepository,
 } from './infrastructure/storage/sql-source-repository.js';
+import { SqlTranscriptCache } from './infrastructure/storage/sql-transcript-cache.js';
 import { SqlUploadSessionRepository } from './infrastructure/storage/sql-upload-session-repository.js';
 import { SqlWorkArtifactRepository } from './infrastructure/storage/sql-work-artifact-repository.js';
 import { OperatorSession } from './modules/access/session.js';
@@ -110,6 +112,7 @@ import {
   PipelineRunConflict,
   PipelineRunService,
 } from './modules/pipeline/run.js';
+import { PipelineStepStateService } from './modules/pipeline/step-state.js';
 import {
   type ManualResult,
   RevisionConflict,
@@ -165,7 +168,15 @@ import type {
   MediaRole,
   WorkArtifact,
 } from './modules/sources/work-artifacts.js';
+import { BackgroundRecognitionService } from './modules/transcription/background-recognition.js';
 import { TranscriptionError } from './modules/transcription/errors.js';
+import {
+  parseRecognitionExecuteBody,
+  parseRecognitionScopeQuery,
+  RecognitionScopeError,
+  RecognitionScopeService,
+} from './modules/transcription/recognition-scope.js';
+import { RecognitionError } from './modules/transcription/recognition-types.js';
 import { TranscriptionService } from './modules/transcription/service.js';
 
 function mapDomainError(error: unknown): never {
@@ -294,6 +305,45 @@ function mapDomainError(error: unknown): never {
       ].includes(error.code)
     )
       throw new UnprocessableEntityException(payload);
+    throw new BadRequestException(payload);
+  }
+  if (error instanceof RecognitionScopeError) {
+    const payload = {
+      message: error.code,
+      code: error.code,
+      ...(error.field ? { field: error.field } : {}),
+      ...(error.detail ? { detail: error.detail } : {}),
+    };
+    if (error.code === 'WORK_NOT_FOUND' || error.code === 'SOURCE_NOT_FOUND')
+      throw new NotFoundException(payload);
+    if (
+      error.code === 'INVALID_RANGE' ||
+      error.code === 'SOURCE_DURATION_UNAVAILABLE' ||
+      error.code === 'AUDIO_TRACK_NOT_FOUND'
+    )
+      throw new UnprocessableEntityException(payload);
+    throw new BadRequestException(payload);
+  }
+  if (error instanceof RecognitionError) {
+    const payload = {
+      message: error.code,
+      code: error.code,
+      ...(error.field ? { field: error.field } : {}),
+    };
+    if (error.code === 'RECOGNITION_OPERATION_NOT_FOUND')
+      throw new NotFoundException(payload);
+    if (
+      error.code === 'RECOGNITION_IDEMPOTENCY_CONFLICT' ||
+      error.code === 'RECOGNITION_OPERATION_NOT_RECONCILABLE'
+    )
+      throw new ConflictException(payload);
+    if (error.code === 'RECOGNITION_PROVIDER_NOT_CONFIGURED')
+      throw new ServiceUnavailableException(payload);
+    if (
+      error.code === 'RECOGNITION_COST_MISMATCH' ||
+      error.code === 'RECOGNITION_ADAPTER_RESPONSE_INVALID'
+    )
+      throw new BadGatewayException(payload);
     throw new BadRequestException(payload);
   }
   if (error instanceof WorkRenderError) {
@@ -728,6 +778,8 @@ class WorksController {
     private readonly highlightFrames: HighlightFrameService,
     @Inject('TRANSCRIPTS')
     private readonly transcripts: TranscriptionService,
+    @Inject('RECOGNITION_SCOPE')
+    private readonly recognitionScope: RecognitionScopeService,
     @Optional()
     @Inject('S3_IMPORTER')
     private readonly s3: S3MediaImporter | null,
@@ -920,6 +972,81 @@ class WorksController {
       return await this.highlights.importCollection(id, actorId, value, {
         ...(sourceArtifactId === undefined ? {} : { sourceArtifactId }),
       });
+    } catch (error) {
+      mapDomainError(error);
+    }
+  }
+
+  @Get(':id/recognition/plan')
+  async planRecognition(
+    @Req() request: IncomingMessage,
+    @Param('id') id: string,
+    @Query() query: Record<string, unknown>,
+  ) {
+    const { actorId } = this.session.require(request);
+    try {
+      const selection = parseRecognitionScopeQuery(query);
+      return await this.recognitionScope.plan({
+        ...selection,
+        workId: id,
+        actorId,
+      });
+    } catch (error) {
+      mapDomainError(error);
+    }
+  }
+
+  @Post(':id/recognition/execute')
+  @HttpCode(202)
+  async executeRecognition(
+    @Req() request: IncomingMessage,
+    @Param('id') id: string,
+    @Body() body: unknown,
+  ) {
+    const { actorId } = this.session.require(request, true);
+    try {
+      const idempotencyKey = singleHeader(request, 'idempotency-key')?.trim();
+      if (!idempotencyKey)
+        throw new RecognitionError(
+          'INVALID_RECOGNITION_REQUEST',
+          'idempotencyKey',
+        );
+      const parsed = parseRecognitionExecuteBody(body);
+      return await this.recognitionScope.execute({
+        ...parsed.selection,
+        workId: id,
+        actorId,
+        idempotencyKey,
+      });
+    } catch (error) {
+      mapDomainError(error);
+    }
+  }
+
+  @Get(':id/recognition/operations/:operationId')
+  async getRecognitionOperation(
+    @Req() request: IncomingMessage,
+    @Param('id') id: string,
+    @Param('operationId') operationId: string,
+  ) {
+    const { actorId } = this.session.require(request);
+    try {
+      return await this.recognitionScope.getOperation(id, actorId, operationId);
+    } catch (error) {
+      mapDomainError(error);
+    }
+  }
+
+  @Post(':id/recognition/operations/:operationId/cancel')
+  @HttpCode(200)
+  async cancelRecognitionOperation(
+    @Req() request: IncomingMessage,
+    @Param('id') id: string,
+    @Param('operationId') operationId: string,
+  ) {
+    const { actorId } = this.session.require(request, true);
+    try {
+      return await this.recognitionScope.cancel(id, actorId, operationId);
     } catch (error) {
       mapDomainError(error);
     }
@@ -1852,6 +1979,18 @@ async function bootstrap(): Promise<void> {
     highlightSources,
   );
   const transcripts = new TranscriptionService(works, links);
+  const runs = new PipelineRunService(db);
+  const recognition = new BackgroundRecognitionService(
+    runs,
+    new PipelineStepStateService(db),
+    new SqlTranscriptCache(db),
+    new ClipyyyAsrAdapter(env, jobsDir),
+  );
+  const recognitionScope = new RecognitionScopeService({
+    works,
+    links,
+    recognition,
+  });
   const renders = new WorkRenderService(
     new FfmpegClipRenderer(executor, probe),
     new Mp4QualityChecker(
@@ -1922,7 +2061,6 @@ async function bootstrap(): Promise<void> {
     jobsDir,
     modelCacheDir,
   );
-  const runs = new PipelineRunService(db);
   const copy = new BackgroundCopyService(uploads, runs);
   const backgroundRenders = new BackgroundRenderService(renders, runs);
   const sourceCredentials = new AesGcmSourceCredentialCodec({
@@ -1973,6 +2111,7 @@ async function bootstrap(): Promise<void> {
       { provide: 'PREVIEWS', useValue: previews },
       { provide: 'SOURCE_WINDOWS', useValue: sourceWindows },
       { provide: 'TRANSCRIPTS', useValue: transcripts },
+      { provide: 'RECOGNITION_SCOPE', useValue: recognitionScope },
       ...(s3Importer ? [{ provide: 'S3_IMPORTER', useValue: s3Importer }] : []),
     ],
   })

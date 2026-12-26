@@ -30,7 +30,13 @@ export interface WorkArtifactLink {
   workId: string;
   artifactId: string;
   role: MediaRole;
-  origin: 'upload' | 's3' | 'clipyyy' | 'render' | 'remoteFile';
+  origin:
+    | 'upload'
+    | 's3'
+    | 'clipyyy'
+    | 'render'
+    | 'remoteFile'
+    | 'extractedAudio';
   originRef: string | null;
   filename: string;
   actorId: string;
@@ -262,6 +268,132 @@ export interface TranscriptExportView {
   format: 'srt' | 'ass';
   content: string;
   filename: string;
+}
+
+export type RecognitionScopeMode = 'full' | 'selection';
+
+export interface RecognitionScopeSelectionInput {
+  sourceArtifactId: string;
+  mode: RecognitionScopeMode;
+  trackIndex?: number;
+  streamIndex?: number;
+  startMs?: number;
+  endMs?: number;
+}
+
+export type RecognitionExecuteInput = RecognitionScopeSelectionInput;
+
+export interface RecognitionTrackView {
+  trackIndex: number;
+  streamIndex: number;
+  codec: string | null;
+  language: string | null;
+  channels: number | null;
+  sampleRate: number | null;
+  label: string;
+}
+
+export type RecognitionPriceEstimate =
+  | {
+      status: 'estimated';
+      currency: 'USD';
+      amount: string;
+      amountMicros: string;
+      rateUsdPerMinute: string;
+      rateMicrosPerMinute: string;
+      basis: string;
+      checkedAt: string;
+      rounding: 'up-to-micro-unit';
+    }
+  | {
+      status: 'unknown';
+      currency: null;
+      amount: null;
+      amountMicros: null;
+      rateUsdPerMinute: null;
+      rateMicrosPerMinute: null;
+      basis: string;
+      checkedAt: string;
+      rounding: null;
+      reason: string;
+    };
+
+export interface RecognitionCoverageView {
+  cacheKey: string;
+  cacheHit: boolean;
+  requestedIntervals: Array<{ startMs: number; endMs: number }>;
+  coveredIntervals: Array<{ startMs: number; endMs: number }>;
+  missingIntervals: Array<{ startMs: number; endMs: number }>;
+  matchingRecordIds: string[];
+}
+
+export interface RecognitionScopePlanView {
+  workId: string;
+  source: {
+    artifactId: string;
+    filename: string;
+    role: MediaRole;
+    sha256: string;
+    durationMs: number | null;
+  };
+  tracks: RecognitionTrackView[];
+  selectedTrack: RecognitionTrackView;
+  scope: {
+    mode: RecognitionScopeMode;
+    startMs: number | null;
+    endMs: number | null;
+    durationMs: number | null;
+  } | null;
+  provider: {
+    name: 'clipyyy';
+    model: 'small';
+    language: 'ru';
+    available: boolean;
+    reason: string | null;
+  };
+  directCost: { currency: 'USD'; amountMicros: '0' };
+  amortizedCost: 'unknown';
+  manualImportAvailable: boolean;
+  coverage: RecognitionCoverageView | null;
+}
+
+export interface RecognitionPlanView extends RecognitionCoverageView {
+  estimate: { currency: string; amountMicros: string };
+  providerConfigured: boolean;
+  manualImportAvailable: boolean;
+}
+
+export interface RecognitionOperationView {
+  id: string;
+  status:
+    | 'pending'
+    | 'queued'
+    | 'running'
+    | 'waiting_manual'
+    | 'waiting_review'
+    | 'succeeded'
+    | 'failed'
+    | 'skipped'
+    | 'cancelled';
+  resultRef: { transcriptId: string; revision: number } | null;
+  error: { code: string } | null;
+  resultState: 'complete' | 'partial' | 'empty' | null;
+  conflictCount: number;
+  resources: {
+    wallMs: number;
+    cpuMs: number;
+    peakRssBytes: number;
+    diskBytes: number;
+    errorCount: number;
+  } | null;
+  directCost: { currency: 'USD'; amountMicros: '0' };
+  amortizedCost: 'unknown';
+  manualImportAvailable: boolean;
+}
+
+export interface RecognitionExecutionView {
+  created: boolean;
+  operation: RecognitionOperationView;
 }
 
 export interface HighlightCreateInput {
@@ -933,6 +1065,66 @@ export class ClipFlowApi {
       `/works/${encodeURIComponent(workId)}/transcripts/${encodeURIComponent(transcriptId)}`,
       'PATCH',
       input,
+      csrfToken,
+    );
+  }
+  getRecognitionPlan(
+    workId: string,
+    input: RecognitionScopeSelectionInput,
+    signal?: AbortSignal,
+  ): Promise<RecognitionScopePlanView> {
+    const query = new URLSearchParams({
+      sourceArtifactId: input.sourceArtifactId,
+      mode: input.mode,
+    });
+    if (input.trackIndex !== undefined)
+      query.set('trackIndex', String(input.trackIndex));
+    if (input.streamIndex !== undefined)
+      query.set('streamIndex', String(input.streamIndex));
+    if (input.startMs !== undefined)
+      query.set('startMs', String(input.startMs));
+    if (input.endMs !== undefined) query.set('endMs', String(input.endMs));
+    return this.json(
+      `/works/${encodeURIComponent(workId)}/recognition/plan?${query.toString()}`,
+      'GET',
+      undefined,
+      undefined,
+      signal,
+    );
+  }
+  executeRecognition(
+    workId: string,
+    input: RecognitionExecuteInput,
+    csrfToken: string,
+    idempotencyKey: string,
+  ): Promise<RecognitionExecutionView> {
+    return this.json(
+      `/works/${encodeURIComponent(workId)}/recognition/execute`,
+      'POST',
+      input,
+      csrfToken,
+      undefined,
+      { 'Idempotency-Key': idempotencyKey },
+    );
+  }
+  getRecognitionOperation(
+    workId: string,
+    operationId: string,
+  ): Promise<RecognitionOperationView> {
+    return this.json(
+      `/works/${encodeURIComponent(workId)}/recognition/operations/${encodeURIComponent(operationId)}`,
+      'GET',
+    );
+  }
+  cancelRecognition(
+    workId: string,
+    operationId: string,
+    csrfToken: string,
+  ): Promise<RecognitionOperationView> {
+    return this.json(
+      `/works/${encodeURIComponent(workId)}/recognition/operations/${encodeURIComponent(operationId)}/cancel`,
+      'POST',
+      {},
       csrfToken,
     );
   }
