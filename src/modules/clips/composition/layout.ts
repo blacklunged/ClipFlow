@@ -105,11 +105,12 @@ function validateWindowBounds(
 ): void {
   const halfWidth = widthByWidth / 2;
   const halfHeight = heightByHeight / 2;
+  // The multiplication for a scaled canvas can round a flush edge by one ULP.
   if (
-    centerX - halfWidth < 0 ||
-    centerX + halfWidth > 1 ||
-    centerY - halfHeight < 0 ||
-    centerY + halfHeight > 1
+    centerX - halfWidth < -Number.EPSILON ||
+    centerX + halfWidth > 1 + Number.EPSILON ||
+    centerY - halfHeight < -Number.EPSILON ||
+    centerY + halfHeight > 1 + Number.EPSILON
   )
     fail('window');
 }
@@ -254,31 +255,28 @@ export function resolveLayoutWindow(
     validated.kind === 'contain'
       ? validated.heightByHeight * outputHeight
       : validated.sizeByWidth * outputWidth;
-  const rawX = validated.centerX * outputWidth - windowWidth / 2;
-  const rawY = validated.centerY * outputHeight - windowHeight / 2;
-  if (
-    rawX < 0 ||
-    rawY < 0 ||
-    rawX + windowWidth > outputWidth ||
-    rawY + windowHeight > outputHeight
-  )
-    fail('window');
+  validateWindowBounds(
+    validated.centerX,
+    validated.centerY,
+    windowWidth / outputWidth,
+    windowHeight / outputHeight,
+  );
   const alignedWidth = evenPixel(windowWidth);
   const alignedHeight = evenPixel(windowHeight);
-  const result = {
-    x: Math.min(outputWidth - alignedWidth, Math.max(0, evenPixel(rawX))),
-    y: Math.min(outputHeight - alignedHeight, Math.max(0, evenPixel(rawY))),
+  if (alignedWidth === 0 || alignedHeight === 0) fail('window');
+  return {
+    x: Math.min(
+      outputWidth - alignedWidth,
+      Math.max(0, evenPixel(validated.centerX * outputWidth - windowWidth / 2)),
+    ),
+    y: Math.min(
+      outputHeight - alignedHeight,
+      Math.max(
+        0,
+        evenPixel(validated.centerY * outputHeight - windowHeight / 2),
+      ),
+    ),
     width: alignedWidth,
     height: alignedHeight,
   };
-  if (
-    result.x < 0 ||
-    result.y < 0 ||
-    result.width <= 0 ||
-    result.height <= 0 ||
-    result.x + result.width > outputWidth ||
-    result.y + result.height > outputHeight
-  )
-    fail('window');
-  return result;
 }

@@ -139,6 +139,22 @@ test('clamps only even-pixel rounding at a flush canvas edge', () => {
   });
 });
 
+test('accepts a fractional square flush with the canvas corner', () => {
+  const sizeByWidth = 0.01;
+  const layout = {
+    ...createDefaultLayout('square'),
+    centerX: sizeByWidth / 2,
+    centerY: (sizeByWidth * (9 / 16)) / 2,
+    sizeByWidth,
+  };
+  assert.deepEqual(resolveLayoutWindow(layout, 1080, 1920), {
+    x: 0,
+    y: 0,
+    width: 10,
+    height: 10,
+  });
+});
+
 test('validates and canonicalizes optional layout in an immutable snapshot', () => {
   const input = {
     ...spec(),
