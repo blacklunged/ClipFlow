@@ -410,11 +410,7 @@ test('background render accepts a durable request and exposes status by run ID',
     'IDEMPOTENCY_CONFLICT',
   );
 
-  const captionedLayout = {
-    ...createDefaultLayout('cover'),
-    zoom: 1.7,
-    focusX: 0.62,
-  };
+  const captionedLayout = createDefaultLayout('circle');
   const captionedLayoutInput = {
     ...captionedInput,
     idempotencyKey: 'api-background-render-captioned-layout',
@@ -495,15 +491,7 @@ test('background render accepts a durable request and exposes status by run ID',
     createDefaultLayout('square'),
     createDefaultLayout('circle'),
   ];
-  const variantArtifacts: Array<{
-    runId: string;
-    id: string;
-    sha256: string;
-    layout: unknown;
-    qualityPassed: boolean | undefined;
-    durationMs: number | undefined;
-    captions: unknown;
-  }> = [];
+  const variantArtifacts: { runId: string; id: string; sha256: string }[] = [];
   for (const [index, layout] of layouts.entries()) {
     const idempotencyKey = `api-background-render-layout-${index + 1}`;
     const layoutInput = { ...input, idempotencyKey, layout };
@@ -566,10 +554,6 @@ test('background render accepts a durable request and exposes status by run ID',
       runId: acceptedLayout.runId,
       id: ref.id,
       sha256: saved.sha256,
-      layout: saved.link.metadata.layout,
-      qualityPassed: saved.link.metadata.quality?.passed,
-      durationMs: saved.link.metadata.boundaries?.durationMs,
-      captions: saved.link.metadata.captions,
     });
   }
   assert.equal(variantArtifacts.length, 4);
@@ -602,6 +586,21 @@ test('background render accepts a durable request and exposes status by run ID',
   assert.equal(
     ((await equivalentRepeat.json()) as { runId: string }).runId,
     variantArtifacts[1]?.runId,
+  );
+  const synchronousRepeat = await fetch(renderPath, {
+    method: 'POST',
+    headers: reopenedSession.jsonHeaders,
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: 'api-background-render-layout-2',
+      layout: equivalentContain,
+    }),
+  });
+  await expectStatus(synchronousRepeat, 201, 'reuse layout synchronously');
+  assert.equal(
+    ((await synchronousRepeat.json()) as { artifact: { id: string } }).artifact
+      .id,
+    variantArtifacts[1]?.id,
   );
   const changedLayoutConflict = await fetch(renderPath, {
     method: 'POST',
