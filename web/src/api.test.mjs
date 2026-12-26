@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  ApiError,
   ClipFlowApi,
   formatBytes,
   HighlightConflictError,
   manualStep,
+  previewContentPath,
+  SourceRevisionConflictError,
   TranscriptConflictError,
   uploadPercent,
 } from './api.ts';
@@ -666,6 +669,301 @@ test('exact frame client exposes the server timestamp and image bytes', async ()
   assert.equal(frame.totalFrames, 5);
   assert.equal(frame.cached, true);
   assert.equal(frame.blob.size, 4);
+});
+
+const remoteSource = {
+  sourceId: 'src-1',
+  workId: 'work-1',
+  revision: 1,
+  inputKind: 'directFile',
+  provider: 'generic-https',
+  adapterVersion: '1',
+  status: 'queued',
+  role: 'video',
+  urlFingerprint: 'f'.repeat(64),
+  credentialExpiresAt: '2026-12-25T01:00:00.000Z',
+  run: {
+    runId: 'run-source-1',
+    stepId: 'step-source-1',
+    statusUrl: '/api/v1/runs/run-source-1',
+  },
+  progress: { bytesReceived: 10, totalBytes: 100, attemptNo: 1 },
+  media: null,
+  failure: null,
+  allowedActions: ['replace_url', 'upload_local_file'],
+};
+
+test('remote source API sends idempotency and revision headers without media fallback', async () => {
+  const calls = [];
+  const request = async (path, init) => {
+    calls.push({ path, init });
+    if (path.endsWith('/sources') && init.method === 'POST')
+      return Response.json(
+        {
+          sourceId: 'src-1',
+          revision: 1,
+          status: 'queued',
+          runId: 'run-source-1',
+          statusUrl: '/api/v1/runs/run-source-1',
+        },
+        { status: 202 },
+      );
+    if (path.endsWith('/sources/src-1/url'))
+      return Response.json(
+        {
+          sourceId: 'src-1',
+          revision: 2,
+          status: 'queued',
+          runId: 'run-source-2',
+          statusUrl: '/api/v1/runs/run-source-2',
+        },
+        { status: 202 },
+      );
+    if (path.endsWith('/sources/src-1'))
+      return Response.json({ ...remoteSource, revision: 2 });
+    if (path.endsWith('/sources')) return Response.json([remoteSource]);
+    throw new Error(`unexpected ${path}`);
+  };
+  const api = new ClipFlowApi(request);
+  const abort = new AbortController();
+  const created = await api.createSource(
+    'work-1',
+    {
+      kind: 'directFile',
+      url: 'https://cdn.example/episode.mp4?token=secret',
+      role: 'video',
+      filename: 'episode.mp4',
+      idempotencyKey: 'source-key-1',
+    },
+    'csrf-1',
+    abort.signal,
+  );
+  assert.equal(created.sourceId, 'src-1');
+  assert.equal(calls[0].init.headers['Idempotency-Key'], 'source-key-1');
+  assert.equal(calls[0].init.headers['X-CSRF-Token'], 'csrf-1');
+  assert.equal(calls[0].init.signal, abort.signal);
+  assert.deepEqual(JSON.parse(calls[0].init.body), {
+    kind: 'directFile',
+    url: 'https://cdn.example/episode.mp4?token=secret',
+    role: 'video',
+    filename: 'episode.mp4',
+    idempotencyKey: 'source-key-1',
+  });
+
+  const listed = await api.listSources('work-1', abort.signal);
+  assert.equal(listed[0].sourceId, 'src-1');
+  const replaced = await api.replaceSourceUrl(
+    'work-1',
+    'src-1',
+    1,
+    {
+      url: 'https://cdn.example/fresh.mp4?token=secret-2',
+      idempotencyKey: 'replace-key-1',
+    },
+    'csrf-1',
+    abort.signal,
+  );
+  assert.equal(replaced.sourceId, 'src-1');
+  const replaceCall = calls[2];
+  assert.equal(replaceCall.path, '/api/v1/works/work-1/sources/src-1/url');
+  assert.equal(replaceCall.init.headers['If-Match'], '"1"');
+  assert.equal(replaceCall.init.headers['Idempotency-Key'], 'replace-key-1');
+  assert.equal(replaceCall.init.headers['X-CSRF-Token'], 'csrf-1');
+  assert.equal(replaceCall.init.signal, abort.signal);
+  assert.deepEqual(JSON.parse(replaceCall.init.body), {
+    url: 'https://cdn.example/fresh.mp4?token=secret-2',
+    expectedRevision: 1,
+    idempotencyKey: 'replace-key-1',
+  });
+
+  const fetched = await api.getSource('work-1', 'src-1', abort.signal);
+  assert.equal(fetched.progress.bytesReceived, 10);
+  assert.deepEqual(fetched.allowedActions, [
+    'replace_url',
+    'upload_local_file',
+  ]);
+  assert.ok(calls.every((call) => call.path.startsWith('/api/v1/')));
+  assert.ok(calls.every((call) => !call.path.includes('/artifacts/')));
+});
+
+test('source replacement surfaces 412 with the current card and keeps sourceId', async () => {
+  const current = {
+    ...remoteSource,
+    revision: 7,
+    status: 'expired',
+    failure: {
+      code: 'SOURCE_URL_EXPIRED',
+      message: 'expired',
+      retryable: false,
+      actions: ['replace_url'],
+    },
+    allowedActions: ['replace_url'],
+  };
+  const api = new ClipFlowApi(async (path, init) => {
+    assert.equal(path, '/api/v1/works/work-1/sources/src-1/url');
+    assert.equal(init.method, 'POST');
+    return Response.json(
+      {
+        code: 'SOURCE_REVISION_CONFLICT',
+        currentRevision: 7,
+        current,
+      },
+      { status: 412 },
+    );
+  });
+  await assert.rejects(
+    () =>
+      api.replaceSourceUrl(
+        'work-1',
+        'src-1',
+        6,
+        {
+          url: 'https://cdn.example/new.mp4',
+          idempotencyKey: 'replace-conflict',
+        },
+        'csrf-1',
+      ),
+    (error) =>
+      error instanceof SourceRevisionConflictError &&
+      error instanceof ApiError &&
+      error.status === 412 &&
+      error.currentRevision === 7 &&
+      error.current?.sourceId === 'src-1',
+  );
+});
+
+test('preview API uses typed metadata, abort signals and bounded content URLs', async () => {
+  const windowPreview = {
+    previewId: 'prv-1',
+    requested: { startMs: 120000, endMs: 125000 },
+    actual: { startMs: 120000, endMs: 125000 },
+    offsetMs: 120000,
+    durationMs: 5000,
+    sizeBytes: 512000,
+    mediaType: 'video/mp4',
+    quality: {
+      profile: 'source-window-360p',
+      width: 640,
+      height: 360,
+      videoBitrateKbps: 400,
+      audioBitrateKbps: 96,
+      hasAudio: true,
+    },
+    hasAudio: true,
+    cached: true,
+    contentUrl: '/api/v1/works/work-1/previews/source-windows/prv-1/content',
+  };
+  const thumbnail = {
+    previewId: 'thumb-1',
+    positionMs: 140000,
+    actualTimestampMs: 140000,
+    sizeBytes: 12000,
+    width: 320,
+    height: 180,
+    cached: false,
+    mediaType: 'image/jpeg',
+    contentUrl: '/api/v1/works/work-1/previews/thumbnails/thumb-1/content',
+  };
+  const calls = [];
+  const request = async (path, init) => {
+    calls.push({ path, init });
+    if (path.endsWith('/previews/thumbnails'))
+      return Response.json([thumbnail], { status: 201 });
+    if (path.includes('/previews/frames?'))
+      return new Response(new Blob([new Uint8Array([1, 2, 3])]), {
+        headers: {
+          'Content-Type': 'image/jpeg',
+          'X-ClipFlow-Frame-Timestamp-Ms': '140000',
+          'X-ClipFlow-Frame-Index': '8',
+          'X-ClipFlow-Frame-Total': '20',
+          'X-ClipFlow-Frame-Cached': 'true',
+        },
+      });
+    if (path.endsWith('/previews/source-windows'))
+      return Response.json(windowPreview);
+    if (path.endsWith('/previews/source-windows/prv-1/content'))
+      return new Response(new Blob([new Uint8Array([4, 5, 6, 7])]), {
+        headers: { 'Content-Type': 'video/mp4' },
+      });
+    throw new Error(`unexpected ${path}`);
+  };
+  const api = new ClipFlowApi(request);
+  const abort = new AbortController();
+  const thumbnails = await api.createPreviewThumbnails(
+    'work-1',
+    {
+      sourceArtifactId: 'video-1',
+      positionsMs: [140000],
+      profile: 'source-thumbnail-320',
+    },
+    'csrf-1',
+    abort.signal,
+  );
+  assert.equal(thumbnails[0].actualTimestampMs, 140000);
+  const frame = await api.getPreviewFrame(
+    'work-1',
+    'video-1',
+    139000,
+    'next',
+    abort.signal,
+  );
+  assert.equal(frame.timestampMs, 140000);
+  const prepared = await api.createSourceWindow(
+    'work-1',
+    {
+      sourceArtifactId: 'video-1',
+      startMs: 120000,
+      endMs: 125000,
+      profile: 'source-window-360p',
+    },
+    'csrf-1',
+    abort.signal,
+  );
+  assert.equal(prepared.sizeBytes, 512000);
+  const content = await api.getPreviewContent(
+    'work-1',
+    prepared.contentUrl,
+    abort.signal,
+  );
+  assert.equal(content.size, 4);
+  assert.ok(calls.every((call) => call.init.signal === abort.signal));
+  assert.equal(calls[0].init.headers['X-CSRF-Token'], 'csrf-1');
+  assert.equal(calls[2].init.headers['X-CSRF-Token'], 'csrf-1');
+  assert.equal(
+    calls[1].path,
+    '/api/v1/works/work-1/previews/frames?sourceArtifactId=video-1&positionMs=139000&direction=next',
+  );
+  assert.ok(calls.every((call) => !call.path.includes('/artifacts/')));
+});
+
+test('preview content path rejects external URLs and original artifacts', () => {
+  assert.equal(
+    previewContentPath(
+      'work-1',
+      '/api/v1/works/work-1/previews/source-windows/prv-1/content',
+    ),
+    '/works/work-1/previews/source-windows/prv-1/content',
+  );
+  assert.throws(
+    () =>
+      previewContentPath(
+        'work-1',
+        'https://cdn.example/episode.mp4?token=secret',
+      ),
+    /ClipFlow API origin/,
+  );
+  assert.throws(
+    () => previewContentPath('work-1', '/api/v1/artifacts/artifact-1/content'),
+    /preview resource/,
+  );
+  assert.throws(
+    () =>
+      previewContentPath(
+        'work-1',
+        '/api/v1/works/work-1/previews/../../artifacts/artifact-1/content',
+      ),
+    /preview resource/,
+  );
 });
 
 test('transcript client imports, edits, exports and recovers conflicts', async () => {

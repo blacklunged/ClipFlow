@@ -9,7 +9,10 @@ import {
   ConflictException,
   Controller,
   Get,
+  Head,
+  HttpCode,
   Inject,
+  InternalServerErrorException,
   Module,
   NotFoundException,
   Optional,
@@ -17,6 +20,7 @@ import {
   Patch,
   PayloadTooLargeException,
   Post,
+  PreconditionFailedException,
   Put,
   Query,
   Req,
@@ -25,8 +29,26 @@ import {
   UnprocessableEntityException,
 } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
-import postgres from 'postgres';
-import { apiPort, positiveInteger } from './config.js';
+import postgres, { type Sql } from 'postgres';
+import {
+  apiHost,
+  apiPort,
+  positiveInteger,
+  remoteSourceConfig,
+  sourceUrlKey,
+  sourceUrlKeyId,
+} from './config.js';
+import {
+  type PreviewDirection,
+  SOURCE_WINDOW_PROFILE,
+} from './contracts/preview.js';
+import {
+  parseCreateRemoteSourceRequest,
+  parseReplaceRemoteSourceRequest,
+  SourceRequestError,
+} from './contracts/source.js';
+import { sendPreviewBytes } from './infrastructure/http/range-stream.js';
+import { HttpsSourceUrlNormalizer } from './infrastructure/http/source-url.js';
 import { ClipyyyAdapter } from './infrastructure/media/clipyyy-adapter.js';
 import { FfmpegClipRenderer } from './infrastructure/media/ffmpeg-clip-renderer.js';
 import { FfmpegDecoder } from './infrastructure/media/ffmpeg-decoder.js';
@@ -36,6 +58,8 @@ import {
 } from './infrastructure/media/ffmpeg-executor.js';
 import { FfmpegExactFrameExtractor } from './infrastructure/media/ffmpeg-frame-extractor.js';
 import { FfmpegSilenceDetector } from './infrastructure/media/ffmpeg-silence-detector.js';
+import { FfmpegSourcePreview } from './infrastructure/media/ffmpeg-source-preview.js';
+import { FfmpegSourceWindow } from './infrastructure/media/ffmpeg-source-window.js';
 import { FfprobeMediaProbe } from './infrastructure/media/ffprobe-media-probe.js';
 import { getDefaultMediaResourceManager } from './infrastructure/process/media-resources.js';
 import {
@@ -46,6 +70,15 @@ import { S3ObjectClient } from './infrastructure/storage/s3-object-client.js';
 import { SqlArtifactRegistry } from './infrastructure/storage/sql-artifact-registry.js';
 import { SqlHighlightRepository } from './infrastructure/storage/sql-highlight-repository.js';
 import { SqlHighlightSourceCatalog } from './infrastructure/storage/sql-highlight-source-catalog.js';
+import {
+  FilePreviewBlobStore,
+  SqlPreviewCache,
+  SqlPreviewSourceCatalog,
+} from './infrastructure/storage/sql-preview-cache.js';
+import {
+  AesGcmSourceCredentialCodec,
+  SqlSourceRepository,
+} from './infrastructure/storage/sql-source-repository.js';
 import { SqlUploadSessionRepository } from './infrastructure/storage/sql-upload-session-repository.js';
 import { SqlWorkArtifactRepository } from './infrastructure/storage/sql-work-artifact-repository.js';
 import { OperatorSession } from './modules/access/session.js';
@@ -56,10 +89,13 @@ import {
   WorkRenderService,
 } from './modules/clips/render/work-render.js';
 import {
+  type HighlightFrameContext,
   type HighlightFrameDirection,
   HighlightFrameError,
+  type HighlightFrameExtractor,
   HighlightFrameService,
 } from './modules/highlights/frames.js';
+import type { HighlightSourceInfo } from './modules/highlights/repository.js';
 import {
   type CreateHighlightInput,
   HighlightRevisionConflict,
@@ -84,6 +120,11 @@ import {
   LocalAcceptedObjects,
   ObjectError,
 } from './modules/sources/accepted-object.js';
+import { GenericHttpsDirectAdapter } from './modules/sources/adapters/generic-https-direct.js';
+import {
+  UnknownServiceAdapter,
+  UnsupportedPageAdapter,
+} from './modules/sources/adapters/unsupported-page.js';
 import {
   ChunkedUploadService,
   UploadError,
@@ -104,6 +145,15 @@ import {
   MediaValidationError,
   RoleMediaValidator,
 } from './modules/sources/media-validator.js';
+import { PreviewError } from './modules/sources/previews/preview-error.js';
+import { SourcePreviewService } from './modules/sources/previews/source-preview-service.js';
+import { SourceWindowService } from './modules/sources/previews/source-window-service.js';
+import {
+  RemoteSourceError,
+  RemoteSourceService,
+  SourceAdapterRegistry,
+  SourceRevisionConflict,
+} from './modules/sources/remote-source.js';
 import {
   S3ImportError,
   type S3ImportResult,
@@ -119,6 +169,65 @@ import { TranscriptionError } from './modules/transcription/errors.js';
 import { TranscriptionService } from './modules/transcription/service.js';
 
 function mapDomainError(error: unknown): never {
+  if (error instanceof PreviewError) {
+    const payload: Record<string, unknown> = {
+      message: error.code,
+      code: error.code,
+      ...(error.field ? { field: error.field } : {}),
+    };
+    for (const name of [
+      'limitMs',
+      'minimumMs',
+      'durationMs',
+      'kind',
+    ] as const) {
+      const value = error.details[name];
+      if (value !== undefined) payload[name] = value;
+    }
+    if (
+      error.code === 'WORK_NOT_FOUND' ||
+      error.code === 'SOURCE_NOT_FOUND' ||
+      error.code === 'PREVIEW_NOT_FOUND'
+    )
+      throw new NotFoundException(payload);
+    if (error.code === 'FRAME_INDEX_LIMIT_EXCEEDED')
+      throw new PayloadTooLargeException(payload);
+    if (
+      error.code === 'FRAME_NOT_FOUND' ||
+      error.code === 'WINDOW_OUT_OF_RANGE' ||
+      error.code === 'WINDOW_TOO_SHORT' ||
+      error.code === 'WINDOW_LIMIT_EXCEEDED' ||
+      error.code === 'SOURCE_DURATION_UNAVAILABLE'
+    )
+      throw new UnprocessableEntityException(payload);
+    if (error.code === 'INVALID_PREVIEW_REQUEST' || error.code === 'ABORTED')
+      throw new BadRequestException(payload);
+    throw new InternalServerErrorException(payload);
+  }
+  if (error instanceof SourceRequestError)
+    throw new BadRequestException({
+      message: error.code,
+      code: error.code,
+      field: error.field,
+    });
+  if (error instanceof RemoteSourceError) {
+    const payload = { message: error.code, code: error.code };
+    if (error.code === 'SOURCE_NOT_FOUND') throw new NotFoundException(payload);
+    if (error.code === 'SOURCE_IDEMPOTENCY_CONFLICT')
+      throw new ConflictException(payload);
+    if (error.code === 'SOURCE_NOT_CONFIGURED')
+      throw new ServiceUnavailableException(payload);
+    if (error.code === 'SOURCE_LIMIT_EXCEEDED')
+      throw new PayloadTooLargeException(payload);
+    throw new BadRequestException(payload);
+  }
+  if (error instanceof SourceRevisionConflict)
+    throw new PreconditionFailedException({
+      message: error.code,
+      code: error.code,
+      currentRevision: error.currentRevision,
+      current: error.current,
+    });
   if (error instanceof PipelineRunConflict)
     throw new ConflictException(error.message);
   if (error instanceof HighlightRevisionConflict)
@@ -270,6 +379,17 @@ function mapDomainError(error: unknown): never {
   throw error;
 }
 
+function singleHeader(
+  request: IncomingMessage,
+  name: 'if-match' | 'idempotency-key',
+): string | undefined {
+  const value = request.headers[name];
+  if (!Array.isArray(value)) return value;
+  if (value.length !== 1)
+    throw new SourceRequestError('INVALID_SOURCE_REQUEST', name);
+  return value[0];
+}
+
 function prefersRespondAsync(request: IncomingMessage): boolean {
   const prefer = request.headers.prefer;
   const values = Array.isArray(prefer) ? prefer : [prefer ?? ''];
@@ -352,10 +472,222 @@ function parseBooleanEnv(
   throw new Error(`${label} must be true or false`);
 }
 
+class PreviewBackedHighlightFrameExtractor implements HighlightFrameExtractor {
+  constructor(
+    private readonly previews: SourcePreviewService,
+    private readonly fallback: HighlightFrameExtractor,
+  ) {}
+
+  async extract(
+    source: HighlightSourceInfo,
+    positionMs: number,
+    direction: HighlightFrameDirection,
+    signal?: AbortSignal,
+    context?: HighlightFrameContext,
+  ) {
+    if (!context)
+      return this.fallback.extract(source, positionMs, direction, signal);
+    try {
+      const frame = await this.previews.frame({
+        workId: context.workId,
+        actorId: context.actorId,
+        sourceArtifactId: source.id,
+        positionMs,
+        direction,
+        signal,
+      });
+      return {
+        sourceArtifactId: frame.sourceArtifactId,
+        timestampMs: frame.timestampMs,
+        frameIndex: frame.frameIndex,
+        totalFrames: frame.totalFrames,
+        mediaType: 'image/jpeg' as const,
+        bytes: frame.bytes,
+        cached: frame.cached,
+      };
+    } catch (error) {
+      if (error instanceof PreviewError) {
+        if (error.code === 'SOURCE_NOT_FOUND')
+          return this.fallback.extract(source, positionMs, direction, signal);
+        if (error.code === 'WORK_NOT_FOUND')
+          throw new HighlightFrameError('WORK_NOT_FOUND');
+        if (error.code === 'INVALID_PREVIEW_REQUEST')
+          throw new HighlightFrameError('INVALID_FRAME_REQUEST', error.field);
+        if (error.code === 'FRAME_NOT_FOUND')
+          throw new HighlightFrameError('FRAME_NOT_FOUND', error.field);
+      }
+      throw new HighlightFrameError('FRAME_EXTRACTION_FAILED');
+    }
+  }
+}
+
+function previewQueryString(
+  query: Record<string, unknown>,
+  field: string,
+): string {
+  const value = query[field];
+  if (typeof value !== 'string' || value.length === 0)
+    throw new PreviewError('INVALID_PREVIEW_REQUEST', field);
+  return value;
+}
+
+function parsePreviewFrameQuery(query: Record<string, unknown>): {
+  sourceArtifactId: string;
+  positionMs: number;
+  direction: PreviewDirection;
+} {
+  const sourceArtifactId = previewQueryString(query, 'sourceArtifactId');
+  if (!sourceArtifactId.trim())
+    throw new PreviewError('INVALID_PREVIEW_REQUEST', 'sourceArtifactId');
+  const positionText = previewQueryString(query, 'positionMs');
+  if (!/^\d+$/.test(positionText))
+    throw new PreviewError('INVALID_PREVIEW_REQUEST', 'positionMs');
+  const positionMs = Number(positionText);
+  if (!Number.isSafeInteger(positionMs))
+    throw new PreviewError('INVALID_PREVIEW_REQUEST', 'positionMs');
+  const direction = previewQueryString(query, 'direction');
+  if (direction !== 'previous' && direction !== 'next')
+    throw new PreviewError('INVALID_PREVIEW_REQUEST', 'direction');
+  return { sourceArtifactId, positionMs, direction };
+}
+
+function objectBody(value: unknown): Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value))
+    throw new PreviewError('INVALID_PREVIEW_REQUEST');
+  return value as Record<string, unknown>;
+}
+
+function bodySourceArtifactId(body: Record<string, unknown>): string {
+  const value = body.sourceArtifactId;
+  if (typeof value !== 'string' || !value.trim())
+    throw new PreviewError('INVALID_PREVIEW_REQUEST', 'sourceArtifactId');
+  return value;
+}
+
+function thumbnailProfileDimensions(profile: string): {
+  width: number;
+  height: number;
+} | null {
+  if (profile === 'source-thumbnail-320') return { width: 320, height: 180 };
+  const match = /^source-thumbnail-(\d+)(?:x(\d+))?$/.exec(profile);
+  if (!match) return null;
+  const width = Number(match[1]);
+  const height = match[2] ? Number(match[2]) : Math.round((width * 9) / 16);
+  if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height))
+    return null;
+  return { width, height };
+}
+
+function parsePreviewThumbnailsBody(body: Record<string, unknown>): {
+  sourceArtifactId: string;
+  positionsMs: number[];
+  width: number;
+  height: number;
+} {
+  const sourceArtifactId = bodySourceArtifactId(body);
+  if (!Array.isArray(body.positionsMs))
+    throw new PreviewError('INVALID_PREVIEW_REQUEST', 'positionsMs');
+  const positionsMs = body.positionsMs;
+  if (
+    positionsMs.some(
+      (position) => !Number.isSafeInteger(position) || position < 0,
+    )
+  )
+    throw new PreviewError('INVALID_PREVIEW_REQUEST', 'positionsMs');
+  let width = body.width;
+  let height = body.height;
+  const profile = body.profile;
+  if (profile !== undefined) {
+    if (typeof profile !== 'string' || !profile.trim())
+      throw new PreviewError('INVALID_PREVIEW_REQUEST', 'profile');
+    if (width === undefined && height === undefined) {
+      const dimensions = thumbnailProfileDimensions(profile);
+      if (!dimensions)
+        throw new PreviewError('INVALID_PREVIEW_REQUEST', 'profile');
+      width = dimensions.width;
+      height = dimensions.height;
+    }
+  }
+  if (!Number.isSafeInteger(width))
+    throw new PreviewError('INVALID_PREVIEW_REQUEST', 'width');
+  if (!Number.isSafeInteger(height))
+    throw new PreviewError('INVALID_PREVIEW_REQUEST', 'height');
+  return {
+    sourceArtifactId,
+    positionsMs: positionsMs as number[],
+    width: width as number,
+    height: height as number,
+  };
+}
+
+function parseSourceWindowBody(body: Record<string, unknown>): {
+  sourceArtifactId: string;
+  startMs: number;
+  endMs: number;
+  profile?: typeof SOURCE_WINDOW_PROFILE;
+} {
+  const sourceArtifactId = bodySourceArtifactId(body);
+  if (!Number.isSafeInteger(body.startMs))
+    throw new PreviewError('INVALID_PREVIEW_REQUEST', 'startMs');
+  if (!Number.isSafeInteger(body.endMs))
+    throw new PreviewError('INVALID_PREVIEW_REQUEST', 'endMs');
+  if (body.profile !== undefined && body.profile !== SOURCE_WINDOW_PROFILE)
+    throw new PreviewError('INVALID_PREVIEW_REQUEST', 'profile');
+  return {
+    sourceArtifactId,
+    startMs: body.startMs as number,
+    endMs: body.endMs as number,
+    ...(body.profile === undefined ? {} : { profile: SOURCE_WINDOW_PROFILE }),
+  };
+}
+
+function sendFrame(
+  response: ServerResponse,
+  frame: {
+    readonly bytes: Buffer;
+    readonly mediaType: string;
+    readonly timestampMs: number;
+    readonly frameIndex: number;
+    readonly totalFrames: number;
+    readonly cached: boolean;
+  },
+  cacheControl: string,
+): void {
+  response.setHeader('Content-Type', frame.mediaType);
+  response.setHeader('Content-Length', frame.bytes.byteLength);
+  response.setHeader('Cache-Control', cacheControl);
+  response.setHeader('X-Content-Type-Options', 'nosniff');
+  response.setHeader(
+    'X-ClipFlow-Frame-Timestamp-Ms',
+    String(frame.timestampMs),
+  );
+  response.setHeader('X-ClipFlow-Frame-Index', String(frame.frameIndex));
+  response.setHeader('X-ClipFlow-Frame-Total', String(frame.totalFrames));
+  response.setHeader(
+    'X-ClipFlow-Frame-Cached',
+    frame.cached ? 'true' : 'false',
+  );
+  response.end(frame.bytes);
+}
+
 @Controller('health')
 class HealthController {
-  @Get() health(): { status: string } {
-    return { status: 'ok' };
+  constructor(@Inject('DATABASE') private readonly database: Sql) {}
+
+  @Get('live') live(): { status: string; role: string } {
+    return { status: 'ok', role: 'api' };
+  }
+
+  @Get() async health(): Promise<{ status: string; role: string }> {
+    try {
+      await this.database`SELECT 1 FROM works LIMIT 1`;
+      return { status: 'ok', role: 'api' };
+    } catch {
+      throw new ServiceUnavailableException({
+        status: 'unavailable',
+        role: 'api',
+      });
+    }
   }
 }
 
@@ -389,6 +721,8 @@ class WorksController {
     @Inject('COPY') private readonly copy: BackgroundCopyService,
     @Inject('BACKGROUND_RENDERS')
     private readonly backgroundRenders: BackgroundRenderService,
+    @Inject('REMOTE_SOURCES')
+    private readonly remoteSources: RemoteSourceService,
     @Inject('HIGHLIGHTS') private readonly highlights: HighlightService,
     @Inject('HIGHLIGHT_FRAMES')
     private readonly highlightFrames: HighlightFrameService,
@@ -419,6 +753,84 @@ class WorksController {
     const work = await this.works.get(id, actorId);
     if (!work) throw new NotFoundException();
     return work;
+  }
+
+  @Post(':id/sources')
+  async createSource(
+    @Req() request: IncomingMessage,
+    @Res({ passthrough: true }) response: ServerResponse,
+    @Param('id') id: string,
+    @Body() body: unknown,
+  ) {
+    const { actorId } = this.session.require(request, true);
+    const rawIdempotencyKey = request.headers['idempotency-key'];
+    const idempotencyHeader = Array.isArray(rawIdempotencyKey)
+      ? rawIdempotencyKey[0]
+      : rawIdempotencyKey;
+    try {
+      const parsed = parseCreateRemoteSourceRequest(body, idempotencyHeader);
+      const result = await this.remoteSources.create(id, actorId, parsed);
+      response.statusCode = result.statusCode;
+      if (result.source.statusUrl)
+        response.setHeader('Location', result.source.statusUrl);
+      return result.source;
+    } catch (error) {
+      mapDomainError(error);
+    }
+  }
+
+  @Post(':id/sources/:sourceId/url')
+  async replaceSourceUrl(
+    @Req() request: IncomingMessage,
+    @Res({ passthrough: true }) response: ServerResponse,
+    @Param('id') id: string,
+    @Param('sourceId') sourceId: string,
+    @Body() body: unknown,
+  ) {
+    const { actorId } = this.session.require(request, true);
+    try {
+      const parsed = parseReplaceRemoteSourceRequest(
+        body,
+        singleHeader(request, 'idempotency-key'),
+        singleHeader(request, 'if-match'),
+      );
+      const result = await this.remoteSources.replace(
+        id,
+        sourceId,
+        actorId,
+        parsed,
+      );
+      response.statusCode = result.statusCode;
+      if (result.source.statusUrl)
+        response.setHeader('Location', result.source.statusUrl);
+      return result.source;
+    } catch (error) {
+      mapDomainError(error);
+    }
+  }
+
+  @Get(':id/sources')
+  async listSources(@Req() request: IncomingMessage, @Param('id') id: string) {
+    const { actorId } = this.session.require(request);
+    try {
+      return await this.remoteSources.list(id, actorId);
+    } catch (error) {
+      mapDomainError(error);
+    }
+  }
+
+  @Get(':id/sources/:sourceId')
+  async getSource(
+    @Req() request: IncomingMessage,
+    @Param('id') id: string,
+    @Param('sourceId') sourceId: string,
+  ) {
+    const { actorId } = this.session.require(request);
+    try {
+      return await this.remoteSources.get(id, sourceId, actorId);
+    } catch (error) {
+      mapDomainError(error);
+    }
   }
 
   @Get(':id/highlights')
@@ -645,21 +1057,7 @@ class WorksController {
         query.direction as HighlightFrameDirection,
         abort.signal,
       );
-      response.setHeader('Content-Type', frame.mediaType);
-      response.setHeader('Content-Length', frame.bytes.byteLength);
-      response.setHeader('Cache-Control', 'private, no-store');
-      response.setHeader('X-Content-Type-Options', 'nosniff');
-      response.setHeader(
-        'X-ClipFlow-Frame-Timestamp-Ms',
-        String(frame.timestampMs),
-      );
-      response.setHeader('X-ClipFlow-Frame-Index', String(frame.frameIndex));
-      response.setHeader('X-ClipFlow-Frame-Total', String(frame.totalFrames));
-      response.setHeader(
-        'X-ClipFlow-Frame-Cached',
-        frame.cached ? 'true' : 'false',
-      );
-      response.end(frame.bytes);
+      sendFrame(response, frame, 'private, no-store');
     } catch (error) {
       mapDomainError(error);
     } finally {
@@ -1060,6 +1458,180 @@ class WorksController {
   }
 }
 
+@Controller('api/v1/works')
+class PreviewController {
+  constructor(
+    @Inject('SESSION') private readonly session: OperatorSession,
+    @Inject('PREVIEWS') private readonly previews: SourcePreviewService,
+    @Inject('SOURCE_WINDOWS')
+    private readonly sourceWindows: SourceWindowService,
+  ) {}
+
+  @Get(':id/previews/frames')
+  async frame(
+    @Req() request: IncomingMessage,
+    @Res() response: ServerResponse,
+    @Param('id') id: string,
+    @Query() query: Record<string, unknown>,
+  ): Promise<void> {
+    const { actorId } = this.session.require(request);
+    const abort = new AbortController();
+    const onClose = () => {
+      if (!response.writableEnded) abort.abort();
+    };
+    response.once('close', onClose);
+    try {
+      const parsed = parsePreviewFrameQuery(query);
+      const frame = await this.previews.frame({
+        workId: id,
+        actorId,
+        sourceArtifactId: parsed.sourceArtifactId,
+        positionMs: parsed.positionMs,
+        direction: parsed.direction,
+        signal: abort.signal,
+      });
+      sendFrame(response, frame, 'private, immutable');
+    } catch (error) {
+      if (!response.destroyed && !response.writableEnded) mapDomainError(error);
+    } finally {
+      response.off('close', onClose);
+    }
+  }
+
+  @Post(':id/previews/thumbnails')
+  async thumbnails(
+    @Req() request: IncomingMessage,
+    @Param('id') id: string,
+    @Body() body: unknown,
+  ) {
+    const { actorId } = this.session.require(request, true);
+    try {
+      const parsed = parsePreviewThumbnailsBody(objectBody(body));
+      const thumbnails = await this.previews.thumbnails({
+        workId: id,
+        actorId,
+        sourceArtifactId: parsed.sourceArtifactId,
+        positionsMs: parsed.positionsMs,
+        width: parsed.width,
+        height: parsed.height,
+      });
+      return thumbnails.map(({ bytes: _bytes, ...metadata }) => metadata);
+    } catch (error) {
+      mapDomainError(error);
+    }
+  }
+
+  @Post(':id/previews/source-windows')
+  @HttpCode(200)
+  async sourceWindow(
+    @Req() request: IncomingMessage,
+    @Param('id') id: string,
+    @Body() body: unknown,
+  ) {
+    const { actorId } = this.session.require(request, true);
+    try {
+      const parsed = parseSourceWindowBody(objectBody(body));
+      return await this.sourceWindows.createWindow({
+        workId: id,
+        actorId,
+        ...parsed,
+      });
+    } catch (error) {
+      mapDomainError(error);
+    }
+  }
+
+  private async sendWindowContent(
+    request: IncomingMessage,
+    response: ServerResponse,
+    workId: string,
+    actorId: string,
+    previewId: string,
+  ): Promise<void> {
+    try {
+      const resource = await this.sourceWindows.openWindowContent(
+        workId,
+        actorId,
+        previewId,
+      );
+      await sendPreviewBytes(request, response, resource);
+    } catch (error) {
+      if (response.headersSent) {
+        response.destroy();
+        return;
+      }
+      mapDomainError(error);
+    }
+  }
+
+  @Get(':id/previews/source-windows/:previewId/content')
+  async sourceWindowContent(
+    @Req() request: IncomingMessage,
+    @Res() response: ServerResponse,
+    @Param('id') id: string,
+    @Param('previewId') previewId: string,
+  ): Promise<void> {
+    const { actorId } = this.session.require(request);
+    await this.sendWindowContent(request, response, id, actorId, previewId);
+  }
+
+  @Head(':id/previews/source-windows/:previewId/content')
+  async sourceWindowContentHead(
+    @Req() request: IncomingMessage,
+    @Res() response: ServerResponse,
+    @Param('id') id: string,
+    @Param('previewId') previewId: string,
+  ): Promise<void> {
+    const { actorId } = this.session.require(request);
+    await this.sendWindowContent(request, response, id, actorId, previewId);
+  }
+
+  private async sendAssetContent(
+    request: IncomingMessage,
+    response: ServerResponse,
+    workId: string,
+    actorId: string,
+    previewId: string,
+  ): Promise<void> {
+    try {
+      const resource = await this.previews.openAssetContent(
+        workId,
+        actorId,
+        previewId,
+      );
+      await sendPreviewBytes(request, response, resource);
+    } catch (error) {
+      if (response.headersSent) {
+        response.destroy();
+        return;
+      }
+      mapDomainError(error);
+    }
+  }
+
+  @Get(':id/previews/assets/:previewId/content')
+  async assetContent(
+    @Req() request: IncomingMessage,
+    @Res() response: ServerResponse,
+    @Param('id') id: string,
+    @Param('previewId') previewId: string,
+  ): Promise<void> {
+    const { actorId } = this.session.require(request);
+    await this.sendAssetContent(request, response, id, actorId, previewId);
+  }
+
+  @Head(':id/previews/assets/:previewId/content')
+  async assetContentHead(
+    @Req() request: IncomingMessage,
+    @Res() response: ServerResponse,
+    @Param('id') id: string,
+    @Param('previewId') previewId: string,
+  ): Promise<void> {
+    const { actorId } = this.session.require(request);
+    await this.sendAssetContent(request, response, id, actorId, previewId);
+  }
+}
+
 @Controller('api/v1/runs')
 class RunsController {
   constructor(
@@ -1162,6 +1734,7 @@ async function bootstrap(): Promise<void> {
   const uploadsDir = env.CLIPFLOW_UPLOAD_DIR ?? '.clipflow/uploads';
   const jobsDir = env.CLIPFLOW_JOB_DIR ?? '.clipflow/jobs';
   const modelCacheDir = env.CLIPFLOW_MODEL_CACHE_DIR ?? '.clipflow/models';
+  const previewDir = env.CLIPFLOW_PREVIEW_DIR ?? '.clipflow/previews';
   const maxUploadBytes = positiveInteger(
     env.CLIPFLOW_MAX_UPLOAD_BYTES,
     512 * 1024 * 1024,
@@ -1210,6 +1783,7 @@ async function bootstrap(): Promise<void> {
     60_000,
     'CLIPFLOW_S3_TIMEOUT_MS',
   );
+  const remoteConfig = remoteSourceConfig(env);
 
   const db = postgres(databaseUrl);
   const session = new OperatorSession(actorId, token);
@@ -1234,14 +1808,46 @@ async function bootstrap(): Promise<void> {
     works,
     highlightSources,
   );
-  const highlightFrames = new HighlightFrameService(
-    new FfmpegExactFrameExtractor({
+  const previewCache = new SqlPreviewCache(db);
+  const previewSources = new SqlPreviewSourceCatalog(db);
+  const previewStorage = new FilePreviewBlobStore(previewDir);
+  const previews = new SourcePreviewService({
+    workAccess: works,
+    sources: previewSources,
+    cache: previewCache,
+    storage: previewStorage,
+    media: new FfmpegSourcePreview({
       ffmpegBinary: ffmpegBin,
       ffprobeBinary: env.CLIPFLOW_FFPROBE_BIN ?? 'ffprobe',
       ffmpegTimeoutMs,
       ffprobeTimeoutMs,
       resources: mediaResources,
     }),
+  });
+  const sourceWindows = new SourceWindowService({
+    workAccess: works,
+    sources: previewSources,
+    cache: previewCache,
+    storage: previewStorage,
+    media: new FfmpegSourceWindow({
+      ffmpegBinary: ffmpegBin,
+      ffprobeBinary: env.CLIPFLOW_FFPROBE_BIN ?? 'ffprobe',
+      ffmpegTimeoutMs,
+      ffprobeTimeoutMs,
+      resources: mediaResources,
+    }),
+  });
+  const highlightFrames = new HighlightFrameService(
+    new PreviewBackedHighlightFrameExtractor(
+      previews,
+      new FfmpegExactFrameExtractor({
+        ffmpegBinary: ffmpegBin,
+        ffprobeBinary: env.CLIPFLOW_FFPROBE_BIN ?? 'ffprobe',
+        ffmpegTimeoutMs,
+        ffprobeTimeoutMs,
+        resources: mediaResources,
+      }),
+    ),
     works,
     highlightSources,
   );
@@ -1319,16 +1925,36 @@ async function bootstrap(): Promise<void> {
   const runs = new PipelineRunService(db);
   const copy = new BackgroundCopyService(uploads, runs);
   const backgroundRenders = new BackgroundRenderService(renders, runs);
+  const sourceCredentials = new AesGcmSourceCredentialCodec({
+    key: sourceUrlKey(env),
+    keyId: sourceUrlKeyId(env),
+  });
+  const sourceRepository = new SqlSourceRepository(db, sourceCredentials);
+  const remoteSources = new RemoteSourceService(
+    works,
+    sourceRepository,
+    new SourceAdapterRegistry([
+      new GenericHttpsDirectAdapter(),
+      new UnsupportedPageAdapter(),
+      new UnknownServiceAdapter(),
+    ]),
+    new HttpsSourceUrlNormalizer(),
+    sourceRepository,
+    () => new Date(),
+    remoteConfig.credentialTtlMs,
+  );
   const exchange = new WorkExchange(works, artifacts);
   @Module({
     controllers: [
       HealthController,
       SessionController,
       WorksController,
+      PreviewController,
       ArtifactsController,
       RunsController,
     ],
     providers: [
+      { provide: 'DATABASE', useValue: db },
       { provide: 'SESSION', useValue: session },
       { provide: 'WORKS', useValue: works },
       { provide: 'ARTIFACTS', useValue: artifacts },
@@ -1341,8 +1967,11 @@ async function bootstrap(): Promise<void> {
       { provide: 'RUNS', useValue: runs },
       { provide: 'COPY', useValue: copy },
       { provide: 'BACKGROUND_RENDERS', useValue: backgroundRenders },
+      { provide: 'REMOTE_SOURCES', useValue: remoteSources },
       { provide: 'HIGHLIGHTS', useValue: highlights },
       { provide: 'HIGHLIGHT_FRAMES', useValue: highlightFrames },
+      { provide: 'PREVIEWS', useValue: previews },
+      { provide: 'SOURCE_WINDOWS', useValue: sourceWindows },
       { provide: 'TRANSCRIPTS', useValue: transcripts },
       ...(s3Importer ? [{ provide: 'S3_IMPORTER', useValue: s3Importer }] : []),
     ],
@@ -1350,7 +1979,7 @@ async function bootstrap(): Promise<void> {
   class AppModule {}
   const app = await NestFactory.create(AppModule);
   app.enableShutdownHooks();
-  await app.listen(apiPort(process.env.PORT), '127.0.0.1');
+  await app.listen(apiPort(env.PORT), apiHost(env.CLIPFLOW_API_HOST));
 }
 
 void bootstrap();

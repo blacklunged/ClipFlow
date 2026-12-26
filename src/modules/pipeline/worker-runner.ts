@@ -16,6 +16,7 @@ import {
 export interface PipelineStepExecutionContext {
   stepId: string;
   attemptId: string;
+  attemptNo: number;
   workerId: string;
   signal: AbortSignal;
 }
@@ -227,7 +228,13 @@ export class PipelineWorkerRunner {
     );
     if (!lease) return idleResult();
 
-    return this.execute(lease.stepId, lease.attemptId, handler, signal);
+    return this.execute(
+      lease.stepId,
+      lease.attemptId,
+      lease.attemptNo,
+      handler,
+      signal,
+    );
   }
 
   async run(signal: AbortSignal): Promise<void> {
@@ -248,6 +255,7 @@ export class PipelineWorkerRunner {
   private async execute(
     stepId: string,
     attemptId: string,
+    attemptNo: number,
     handler: PipelineStepHandler,
     externalSignal?: AbortSignal,
   ): Promise<PipelineWorkerRunOnceResult> {
@@ -296,6 +304,7 @@ export class PipelineWorkerRunner {
         resultRef = await handler({
           stepId,
           attemptId,
+          attemptNo,
           workerId: this.options.workerId,
           signal: handlerAbort.signal,
         });

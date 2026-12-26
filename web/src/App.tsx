@@ -19,6 +19,7 @@ import {
 } from './api.js';
 import { type CaptionMatch, captionSceneSeek } from './captions.js';
 import { HighlightEditor } from './HighlightEditor.js';
+import { RemoteSourcePanel } from './RemoteSourcePanel.js';
 import { TranscriptEditor } from './TranscriptEditor.js';
 
 const api = new ClipFlowApi();
@@ -395,6 +396,7 @@ export function App() {
   const [clipBusy, setClipBusy] = useState(false);
   const [clipError, setClipError] = useState('');
   const [clipResult, setClipResult] = useState<ClipResultView | null>(null);
+  const uploadFileInputRef = useRef<HTMLInputElement | null>(null);
   const [transcriptRefreshToken, setTranscriptRefreshToken] = useState(0);
   const [sceneSeekRequest, setSceneSeekRequest] = useState<ReturnType<
     typeof captionSceneSeek
@@ -811,6 +813,7 @@ export function App() {
             <input
               id="upload-file"
               type="file"
+              ref={uploadFileInputRef}
               disabled={uploadBusy || !work}
               onChange={(event) => {
                 const selected = event.target.files?.[0] ?? null;
@@ -974,6 +977,19 @@ export function App() {
           </div>
         </div>
       </section>
+      {work && session && (
+        <RemoteSourcePanel
+          key={work.id}
+          workId={work.id}
+          csrfToken={session.csrfToken}
+          onLocalFileRequest={() => uploadFileInputRef.current?.click()}
+          onAccepted={() => {
+            void refreshArtifacts(work.id).catch((error: unknown) =>
+              setMessage(errorText(error)),
+            );
+          }}
+        />
+      )}
       <section className="panel artifacts-panel">
         <h2>Артефакты и автоматический клип</h2>
         <p>
