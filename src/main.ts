@@ -328,6 +328,19 @@ function contentDisposition(
   return `${kind}; filename="${safeDownloadName(filename)}"; filename*=UTF-8''${encoded}`;
 }
 
+function optionalQueryInteger(
+  value: unknown,
+  field: string,
+): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || !/^\d+$/.test(value))
+    throw new BadRequestException(`${field} must be a non-negative integer`);
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed))
+    throw new BadRequestException(`${field} must be a safe integer`);
+  return parsed;
+}
+
 function parseBooleanEnv(
   value: string | undefined,
   label: string,
@@ -522,6 +535,41 @@ class WorksController {
     const { actorId } = this.session.require(request, true);
     try {
       return await this.transcripts.import(id, actorId, body);
+    } catch (error) {
+      mapDomainError(error);
+    }
+  }
+
+  @Get(':id/transcripts/:transcriptId/export')
+  async exportTranscript(
+    @Req() request: IncomingMessage,
+    @Res() response: ServerResponse,
+    @Param('id') id: string,
+    @Param('transcriptId') transcriptId: string,
+    @Query() query: Record<string, unknown>,
+  ): Promise<void> {
+    const { actorId } = this.session.require(request);
+    const format = typeof query.format === 'string' ? query.format : 'srt';
+    const revision = optionalQueryInteger(query.revision, 'revision');
+    const startMs = optionalQueryInteger(query.startMs, 'startMs');
+    const endMs = optionalQueryInteger(query.endMs, 'endMs');
+    try {
+      const exported = await this.transcripts.export(
+        id,
+        actorId,
+        transcriptId,
+        format,
+        { revision, startMs, endMs },
+      );
+      response.setHeader('Content-Type', 'application/x-subrip; charset=utf-8');
+      response.setHeader(
+        'Content-Disposition',
+        contentDisposition(
+          'attachment',
+          `transcript-${transcriptId}-r${exported.revision}.srt`,
+        ),
+      );
+      response.end(exported.content);
     } catch (error) {
       mapDomainError(error);
     }

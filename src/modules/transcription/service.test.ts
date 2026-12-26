@@ -90,6 +90,22 @@ test('imports a timed subtitle into an immutable work result', async () => {
       checksum: { algorithm: 'sha256', hex: checksum },
     },
   ]);
+  const exported = await service.export(
+    'work-1',
+    'operator-1',
+    'transcript-1',
+    'srt',
+    { startMs: 121_000, endMs: 123_000 },
+  );
+  assert.equal(exported.revision, 1);
+  assert.deepEqual(exported.cues, [
+    { startMs: 0, endMs: 1_000, text: 'Привет, мир!' },
+  ]);
+  assert.match(exported.content, /00:00:00,000 --> 00:00:01,000/);
+  await assert.rejects(
+    service.export('work-1', 'operator-1', 'transcript-1', 'ass'),
+    /INVALID_TRANSCRIPT_EXPORT/,
+  );
   await assert.rejects(
     service.import('work-1', 'operator-1', {
       format: 'srt',

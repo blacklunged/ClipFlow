@@ -1,5 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { type ContractError, parseTranscript } from '../../contracts/index.js';
+import {
+  type CaptionRange,
+  formatSrt,
+  projectCaptionRange,
+} from '../clips/captions/projection.js';
 import type {
   ManualResult,
   WorkRepository,
@@ -32,6 +37,19 @@ export interface ImportTranscriptInput {
   timeBase: TranscriptTimeBase;
   fragmentStartMs?: number;
   audioArtifactId: string;
+}
+
+export interface TranscriptExportOptions {
+  revision?: number;
+  startMs?: number;
+  endMs?: number;
+}
+
+export interface TranscriptExport {
+  format: 'srt';
+  revision: number;
+  content: string;
+  cues: TranscriptSegment[];
 }
 
 function parseStoredTranscript(result: ManualResult): TranscriptView {
@@ -107,6 +125,55 @@ export class TranscriptionService {
       .sort((left, right) => right.revision - left.revision);
     if (!matches[0]) throw new TranscriptionError('TRANSCRIPT_NOT_FOUND');
     return matches[0];
+  }
+
+  async export(
+    workId: string,
+    actorId: string,
+    transcriptId: string,
+    format: string,
+    options: TranscriptExportOptions = {},
+  ): Promise<TranscriptExport> {
+    if (format !== 'srt')
+      throw new TranscriptionError('INVALID_TRANSCRIPT_EXPORT', 'format');
+    if (
+      options.revision !== undefined &&
+      (!Number.isSafeInteger(options.revision) || options.revision < 1)
+    )
+      throw new TranscriptionError('INVALID_TRANSCRIPT_EXPORT', 'revision');
+    const hasStart = options.startMs !== undefined;
+    const hasEnd = options.endMs !== undefined;
+    if (hasStart !== hasEnd)
+      throw new TranscriptionError(
+        'INVALID_TRANSCRIPT_EXPORT',
+        hasStart ? 'endMs' : 'startMs',
+      );
+    const transcript = await this.get(
+      workId,
+      actorId,
+      transcriptId,
+      options.revision,
+    );
+    let cues = transcript.segments;
+    if (hasStart && hasEnd) {
+      const range: CaptionRange = {
+        startMs: options.startMs as number,
+        endMs: options.endMs as number,
+      };
+      try {
+        cues = projectCaptionRange(transcript.segments, range);
+      } catch (error) {
+        throw new TranscriptionError('INVALID_TIME_RANGE', 'range', undefined, {
+          cause: error,
+        });
+      }
+    }
+    return {
+      format: 'srt',
+      revision: transcript.revision,
+      content: formatSrt(cues),
+      cues,
+    };
   }
 
   async import(
