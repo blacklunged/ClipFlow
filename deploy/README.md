@@ -21,6 +21,33 @@ Smoke-проверка запускает роли из одного образ�
 только процесс API. Worker создаёт `CLIPFLOW_WORKER_READY_FILE` после
 проверки доступности схемы и удаляет его при штатной остановке.
 
+### Проверка выпуска и digest
+
+`tools/release-image.sh` выполняет release gate на чистом checkout текущего
+коммита: собирает образ с точной меткой ревизии, запускает `image-smoke.sh` и
+только после успешного тестового рендера публикует образ, если явно передан
+`--publish`. При ошибке сборки или smoke публикация не запускается.
+
+```bash
+bash tools/release-image.sh
+bash tools/release-image.sh --publish ghcr.io/blacklunged/clipflow
+```
+
+Перед публикацией должны быть выданы отдельное разрешение и доступ к registry.
+Скрипт отправляет неизменяемый тег с полным SHA коммита и печатает адрес для
+развёртывания в формате `repository@sha256:...`. Для Compose используйте
+именно digest, а не тег:
+
+```bash
+export CLIPFLOW_IMAGE='ghcr.io/blacklunged/clipflow@sha256:<digest>'
+docker compose --env-file deploy/.env -f deploy/compose.release.yml up -d --wait
+```
+
+Ручной workflow `.github/workflows/release.yml` проверяет точный `github.sha`
+и по умолчанию только собирает и тестирует образ. Публикация в GHCR включается
+отдельным флажком `publish`; digest и адрес развёртывания записываются в summary
+запуска. Автоматических публикаций из CI нет.
+
 `deploy/compose.release.yml` не публикует PostgreSQL и Redis. API по умолчанию
 привязан к `127.0.0.1`; перед внешним пилотом доступ оператора должен идти
 через TLS-прокси и firewall, а не через прямой порт БД. Секреты задаются в
