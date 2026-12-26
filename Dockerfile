@@ -47,12 +47,6 @@ RUN git init /opt/clipyyy \
     && rm -rf /opt/clipyyy/.git
 
 FROM node-base AS runtime
-ARG CLIPFLOW_REVISION=unknown
-ARG CLIPYYY_REVISION=fb45e2b0efc300e8f5a090618dc4f4a3c61016e2
-LABEL org.opencontainers.image.revision="${CLIPFLOW_REVISION}" \
-      org.opencontainers.image.title="ClipFlow" \
-      org.opencontainers.image.description="ClipFlow API and worker runtime" \
-      io.clipflow.clipyyy.revision="${CLIPYYY_REVISION}"
 ENV NODE_ENV=production \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \
@@ -86,5 +80,11 @@ RUN ln -s /opt/clipyyy/.venv/bin/clipyyy /usr/local/bin/clipyyy \
     && mkdir -p /data /run/clipflow \
     && chown -R node:node /app /data /run/clipflow
 USER node
+ARG CLIPFLOW_REVISION=unknown
+ARG CLIPYYY_REVISION=fb45e2b0efc300e8f5a090618dc4f4a3c61016e2
+LABEL org.opencontainers.image.revision="${CLIPFLOW_REVISION}" \
+      org.opencontainers.image.title="ClipFlow" \
+      org.opencontainers.image.description="ClipFlow API and worker runtime" \
+      io.clipflow.clipyyy.revision="${CLIPYYY_REVISION}"
 EXPOSE 3000
 CMD ["node", "dist/main.js"]

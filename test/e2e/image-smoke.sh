@@ -41,9 +41,12 @@ test -n "$api_container"
 test -n "$worker_container"
 test "$(docker inspect --format '{{.Image}}' "$api_container")" = "$(docker inspect --format '{{.Image}}' "$worker_container")"
 
-"${compose[@]}" exec -T api fc-match 'Lato:lang=ru' | grep -q '^Lato'
-"${compose[@]}" exec -T api fc-match 'DejaVu Sans:lang=ru' | grep -q 'DejaVu Sans'
-"${compose[@]}" exec -T api ffmpeg -hide_banner -filters | grep -Eq ' (ass|subtitles) '
+lato_match="$("${compose[@]}" exec -T api fc-match 'Lato:lang=ru')"
+[[ "$lato_match" == Lato* ]]
+dejavu_match="$("${compose[@]}" exec -T api fc-match 'DejaVu Sans:lang=ru')"
+[[ "$dejavu_match" == *'DejaVu Sans'* ]]
+filters="$("${compose[@]}" exec -T api ffmpeg -hide_banner -filters)"
+grep -Eq ' (ass|subtitles) ' <<< "$filters"
 "${compose[@]}" exec -T api test -x /usr/local/bin/clipyyy
 test "$("${compose[@]}" exec -T api clipyyy --version | tr -d '\r')" = "clipyyy 0.1.0"
 "${compose[@]}" exec -T api sh -eu -c '
