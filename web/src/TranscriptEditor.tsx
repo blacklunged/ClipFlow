@@ -31,12 +31,11 @@ import {
 import { formatTimecodeMs, parseTimecodeMs } from './highlights.js';
 import {
   recognitionAutomaticStartAvailable,
+  recognitionCanCancel,
   recognitionDurationLabel,
-  recognitionExpenseLabel,
   recognitionOperationStateLabel,
-  recognitionPriceLabel,
   recognitionProviderExplanation,
-  recognitionReconciliationLabel,
+  recognitionResultStateLabel,
   recognitionScopeLabel,
 } from './recognition.js';
 
@@ -60,14 +59,12 @@ function recognitionErrorText(error: unknown): string {
         'Границы выделения должны быть целыми миллисекундами внутри длительности источника.',
       SOURCE_DURATION_UNAVAILABLE:
         'Длительность источника неизвестна, поэтому выделение проверить нельзя.',
-      PRICE_UNAVAILABLE: 'Цена распознавания не определена.',
       RECOGNITION_PROVIDER_NOT_CONFIGURED:
         'Провайдер распознавания не настроен; используйте ручной импорт.',
       RECOGNITION_OPERATION_NOT_FOUND: 'Операция распознавания не найдена.',
       RECOGNITION_IDEMPOTENCY_CONFLICT:
         'Этот ключ уже относится к другому запросу распознавания.',
-      RECOGNITION_OPERATION_NOT_RECONCILABLE:
-        'Текущее состояние операции не допускает сверку.',
+      RECOGNITION_OPERATION_NOT_CANCELLABLE: 'Операцию уже нельзя отменить.',
       INVALID_RECOGNITION_REQUEST:
         'Проверьте обязательные параметры запроса распознавания.',
     };
@@ -178,13 +175,13 @@ export function TranscriptEditor({
   const [planLoading, setPlanLoading] = useState(false);
   const [planError, setPlanError] = useState('');
   const [recognitionError, setRecognitionError] = useState('');
-  const [budgetId, setBudgetId] = useState('');
   const [recognitionBusy, setRecognitionBusy] = useState(false);
   const [operation, setOperation] = useState<RecognitionOperationView | null>(
     null,
   );
   const [recognitionMessage, setRecognitionMessage] = useState('');
   const [executionKey, setExecutionKey] = useState(newExecutionKey);
+  const openedResultOperation = useRef('');
   const fileInput = useRef<HTMLInputElement | null>(null);
 
   const sources = artifacts.filter(({ link }) =>
@@ -301,8 +298,62 @@ export function TranscriptEditor({
   }, [workId, effectiveSource, scopeMode, scopeTrack, scopeStart, scopeEnd]);
 
   useEffect(() => {
-    setExecutionKey(newExecutionKey());
-  }, [budgetId]);
+    if (
+      !operation ||
+      !['pending', 'queued', 'running'].includes(operation.status)
+    )
+      return;
+    let active = true;
+    const timer = window.setInterval(() => {
+      void client
+        .getRecognitionOperation(workId, operation.id)
+        .then((updated) => {
+          if (active) setOperation(updated);
+        })
+        .catch((pollError: unknown) => {
+          if (active) setRecognitionError(recognitionErrorText(pollError));
+        });
+    }, 1200);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [workId, operation?.id, operation?.status]);
+
+  useEffect(() => {
+    if (
+      !operation ||
+      operation.status !== 'succeeded' ||
+      !operation.resultRef ||
+      openedResultOperation.current === operation.id
+    )
+      return;
+    openedResultOperation.current = operation.id;
+    let active = true;
+    void client
+      .listTranscripts(workId)
+      .then((list) => {
+        if (!active) return;
+        setTranscripts(list);
+        setSelectedId(operation.resultRef!.transcriptId);
+        onChanged?.();
+      })
+      .catch(() => {
+        if (active)
+          setRecognitionMessage(
+            'Распознавание завершено, но список редакций не обновился. Повторите загрузку.',
+          );
+      });
+    return () => {
+      active = false;
+    };
+  }, [
+    workId,
+    operation?.id,
+    operation?.status,
+    operation?.resultRef,
+    onChanged,
+  ]);
 
   async function executeRecognition(): Promise<void> {
     if (recognitionBusy) return;
@@ -320,12 +371,6 @@ export function TranscriptEditor({
       );
       return;
     }
-    const selectedBudget = budgetId.trim();
-    if (!selectedBudget) {
-      setRecognitionError('Укажите ID бюджета для резерва расхода.');
-      return;
-    }
-
     let selection: RecognitionScopeSelectionInput;
     try {
       selection = buildRecognitionSelection({
@@ -344,35 +389,16 @@ export function TranscriptEditor({
     try {
       const result: RecognitionExecutionView = await client.executeRecognition(
         workId,
-        { ...selection, budgetId: selectedBudget },
+        selection,
         csrfToken,
         executionKey,
       );
-      if (result.kind === 'cache_hit') {
-        setOperation(null);
-        setRecognitionMessage(
-          'Выбранный объём уже покрыт сохранённой расшифровкой; платный вызов не создан.',
-        );
-        return;
-      }
       setOperation(result.operation);
       setRecognitionMessage(
         result.created
           ? `Создана операция распознавания ${result.operation.id}.`
           : `Повторно использована операция ${result.operation.id}.`,
       );
-      if (result.operation.resultRef) {
-        try {
-          const list = await client.listTranscripts(workId);
-          setTranscripts(list);
-          setSelectedId(result.operation.resultRef.transcriptId);
-          onChanged?.();
-        } catch {
-          setRecognitionMessage(
-            `Операция ${result.operation.id} завершена, но список титров не обновился. Повторите загрузку страницы.`,
-          );
-        }
-      }
     } catch (executeError) {
       setRecognitionError(recognitionErrorText(executeError));
     } finally {
@@ -380,27 +406,21 @@ export function TranscriptEditor({
     }
   }
 
-  async function reconcileRecognition(): Promise<void> {
+  async function cancelRecognition(): Promise<void> {
     if (recognitionBusy || !operation) return;
     setRecognitionError('');
     setRecognitionMessage('');
-    if (!recognitionPlan?.provider.available) {
-      setRecognitionError(
-        'Сверка недоступна: провайдер не настроен. Ручной импорт продолжает работать.',
-      );
-      return;
-    }
     setRecognitionBusy(true);
     try {
-      const reconciled = await client.reconcileRecognition(
+      const cancelled = await client.cancelRecognition(
         workId,
         operation.id,
         csrfToken,
       );
-      setOperation(reconciled);
-      setRecognitionMessage(`Статус сверки обновлён для ${reconciled.id}.`);
-    } catch (reconcileError) {
-      setRecognitionError(recognitionErrorText(reconcileError));
+      setOperation(cancelled);
+      setRecognitionMessage(`Операция ${cancelled.id} отменена.`);
+    } catch (cancelError) {
+      setRecognitionError(recognitionErrorText(cancelError));
     } finally {
       setRecognitionBusy(false);
     }
@@ -761,38 +781,34 @@ export function TranscriptEditor({
         {recognitionPlan && (
           <>
             <p>
-              <strong>Режим:</strong>{' '}
-              {recognitionScopeLabel(recognitionPlan.scope.mode)}
-              {recognitionPlan.scope.startMs !== null &&
-              recognitionPlan.scope.endMs !== null
-                ? ` · [${recognitionPlan.scope.startMs}; ${recognitionPlan.scope.endMs}) мс`
-                : ''}
+              <strong>Режим и длительность:</strong>{' '}
+              {recognitionPlan.scope
+                ? `${recognitionScopeLabel(recognitionPlan.scope.mode)} · ${recognitionDurationLabel(recognitionPlan.scope.durationMs)}${recognitionPlan.scope.startMs !== null && recognitionPlan.scope.endMs !== null ? ` · [${recognitionPlan.scope.startMs}; ${recognitionPlan.scope.endMs}) мс` : ''}`
+                : 'объём не рассчитан'}
             </p>
             <p>
               <strong>Выбранная дорожка:</strong>{' '}
               {recognitionPlan.selectedTrack.label}
             </p>
             <p>
-              <strong>Длительность:</strong>{' '}
-              {recognitionDurationLabel(recognitionPlan.scope.durationMs)}
-              {recognitionPlan.scope.durationMs !== null
-                ? ` (${recognitionPlan.scope.durationMs} мс)`
-                : ''}
-            </p>
-            <p>
-              <strong>Цена:</strong>{' '}
-              {recognitionPriceLabel(recognitionPlan.estimate)}
-            </p>
-            <p>
-              <strong>Провайдер:</strong>{' '}
+              <strong>Движок:</strong>{' '}
               {recognitionProviderExplanation(recognitionPlan)}
+            </p>
+            <p>
+              <strong>Прямая стоимость:</strong> USD 0.000000 ·
+              амортизированная: неизвестна.
+            </p>
+            <p>
+              <strong>Покрытие:</strong>{' '}
+              {recognitionPlan.coverage
+                ? `${recognitionPlan.coverage.coveredIntervals.length} покрытых интервалов, ${recognitionPlan.coverage.missingIntervals.length} отсутствующих${recognitionPlan.coverage.cacheHit ? ' · результат будет переиспользован через очередь' : ''}.`
+                : 'данные о покрытии отсутствуют.'}
             </p>
           </>
         )}
         {!recognitionPlan && !planLoading && !planError && effectiveSource && (
           <p className="meta">
-            Выберите режим и корректные границы, чтобы увидеть длительность и
-            оценку.
+            Выберите режим и корректные границы, чтобы рассчитать объём.
           </p>
         )}
         <p>
@@ -801,14 +817,6 @@ export function TranscriptEditor({
             ? 'импорт SRT, VTT или JSON доступен без настройки провайдера.'
             : 'ручной импорт недоступен.'}
         </p>
-        <label htmlFor="recognition-budget">ID бюджета для резерва</label>
-        <input
-          id="recognition-budget"
-          value={budgetId}
-          placeholder="budget-id"
-          disabled={busy || recognitionBusy}
-          onChange={(event) => setBudgetId(event.target.value)}
-        />
         <div className="actions">
           <button
             type="button"
@@ -817,8 +825,7 @@ export function TranscriptEditor({
               recognitionBusy ||
               planLoading ||
               Boolean(planError) ||
-              !recognitionAutomaticStartAvailable(recognitionPlan) ||
-              !budgetId.trim()
+              !recognitionAutomaticStartAvailable(recognitionPlan)
             }
             onClick={() => void executeRecognition()}
           >
@@ -842,15 +849,13 @@ export function TranscriptEditor({
               <dt>ID</dt>
               <dd>{operation.id}</dd>
               <dt>Статус</dt>
-              <dd>{recognitionOperationStateLabel(operation.state)}</dd>
-              <dt>Сверка</dt>
-              <dd>
-                {recognitionReconciliationLabel(operation.reconciliationStatus)}
-              </dd>
-              <dt>Расход</dt>
-              <dd>{recognitionExpenseLabel(operation.expense)}</dd>
-              <dt>Запрос провайдера</dt>
-              <dd>{operation.providerRequestId ?? 'не получен'}</dd>
+              <dd>{recognitionOperationStateLabel(operation.status)}</dd>
+              <dt>Движок</dt>
+              <dd>clipyyy · Whisper small · русский язык</dd>
+              <dt>Содержимое</dt>
+              <dd>{recognitionResultStateLabel(operation.resultState)}</dd>
+              <dt>Конфликты покрытия</dt>
+              <dd>{operation.conflictCount}</dd>
               <dt>Результат</dt>
               <dd>
                 {operation.resultRef
@@ -858,7 +863,19 @@ export function TranscriptEditor({
                   : 'пока отсутствует'}
               </dd>
               <dt>Ошибка</dt>
-              <dd>{operation.error?.code ?? 'нет'}</dd>
+              <dd>
+                {operation.status === 'failed'
+                  ? (operation.error?.code ?? 'ошибка без кода')
+                  : (operation.error?.code ?? 'нет')}
+              </dd>
+              <dt>Прямая / амортизированная стоимость</dt>
+              <dd>USD 0.000000 / неизвестна</dd>
+              <dt>Ресурсы</dt>
+              <dd>
+                {operation.resources
+                  ? `${operation.resources.wallMs} мс · CPU ${operation.resources.cpuMs} мс · пик памяти ${operation.resources.peakRssBytes} Б · диск ${operation.resources.diskBytes} Б · ошибок ${operation.resources.errorCount}`
+                  : 'пока не зафиксированы'}
+              </dd>
               <dt>Ручной импорт</dt>
               <dd>
                 {operation.manualImportAvailable
@@ -866,21 +883,24 @@ export function TranscriptEditor({
                   : 'недоступен'}
               </dd>
             </dl>
-            {operation.reconciliationStatus === 'pending' && (
+            {recognitionCanCancel(operation.status) && (
               <div className="actions">
                 <button
                   type="button"
-                  disabled={
-                    busy ||
-                    recognitionBusy ||
-                    !recognitionPlan?.provider.available
-                  }
-                  onClick={() => void reconcileRecognition()}
+                  disabled={busy || recognitionBusy}
+                  onClick={() => void cancelRecognition()}
                 >
-                  Сверить расход
+                  Отменить операцию
                 </button>
               </div>
             )}
+            {operation.status === 'succeeded' &&
+              operation.resultState === 'empty' && (
+                <p className="status">
+                  Речь не обнаружена. Пустой результат не добавлен как обычная
+                  расшифровка.
+                </p>
+              )}
           </div>
         )}
       </section>
