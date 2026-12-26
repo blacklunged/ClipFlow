@@ -8,6 +8,10 @@ worker используют один и тот же образ с команда
 `node dist/worker.js`; `deploy/compose.release.yml` задаёт основные сервисы,
 общие тома и закрытую сеть для PostgreSQL и Redis.
 
+Подготовка образа и release gate проверены локально. Образ ещё не опубликован
+в registry, а `07.04–07.07` не развёрнуты: для серверного пилота нужны
+отдельное разрешение, доступ к выбранному провайдеру и параметры окружения.
+
 ```bash
 commit="$(git rev-parse HEAD)"
 docker build --build-arg "CLIPFLOW_REVISION=${commit}" -t "clipflow:${commit}" .
