@@ -1,0 +1,104 @@
+name: clipflow-release
+
+x-app: &app
+  image: ${CLIPFLOW_IMAGE:?Set CLIPFLOW_IMAGE to a verified image digest}
+  restart: unless-stopped
+  networks: [backend, app]
+  volumes:
+    - clipflow_data:/data
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+    environment:
+      POSTGRES_DB: clipflow
+      POSTGRES_USER: clipflow
+      POSTGRES_PASSWORD: ${CLIPFLOW_POSTGRES_PASSWORD:?Set CLIPFLOW_POSTGRES_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks: [backend]
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U clipflow -d clipflow']
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  redis:
+    image: redis:8-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
+    command:
+      - redis-server
+      - --appendonly
+      - 'yes'
+      - --requirepass
+      - '${CLIPFLOW_REDIS_PASSWORD:?Set CLIPFLOW_REDIS_PASSWORD}'
+    environment:
+      CLIPFLOW_REDIS_PASSWORD: ${CLIPFLOW_REDIS_PASSWORD:?Set CLIPFLOW_REDIS_PASSWORD}
+    volumes:
+      - redis_data:/data
+    networks: [backend]
+    healthcheck:
+      test: [CMD-SHELL, 'redis-cli -a "$${CLIPFLOW_REDIS_PASSWORD}" ping | grep -q PONG']
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  api:
+    <<: *app
+    command: [node, dist/main.js]
+    environment: &app-environment
+      DATABASE_URL: postgres://clipflow:${CLIPFLOW_POSTGRES_PASSWORD:?Set CLIPFLOW_POSTGRES_PASSWORD}@postgres:5432/clipflow
+      PORT: '3000'
+      CLIPFLOW_API_HOST: 0.0.0.0
+      CLIPFLOW_OPERATOR_ID: ${CLIPFLOW_OPERATOR_ID:?Set CLIPFLOW_OPERATOR_ID}
+      CLIPFLOW_OPERATOR_TOKEN: ${CLIPFLOW_OPERATOR_TOKEN:?Set CLIPFLOW_OPERATOR_TOKEN}
+      CLIPFLOW_SOURCE_URL_KEY: ${CLIPFLOW_SOURCE_URL_KEY:?Set CLIPFLOW_SOURCE_URL_KEY}
+      CLIPFLOW_SOURCE_URL_KEY_ID: ${CLIPFLOW_SOURCE_URL_KEY_ID:-pilot-v1}
+      CLIPFLOW_REMOTE_MAX_BYTES: ${CLIPFLOW_REMOTE_MAX_BYTES:-2147483648}
+      CLIPFLOW_REMOTE_TIMEOUT_MS: ${CLIPFLOW_REMOTE_TIMEOUT_MS:-1800000}
+      CLIPFLOW_REMOTE_IDLE_TIMEOUT_MS: ${CLIPFLOW_REMOTE_IDLE_TIMEOUT_MS:-30000}
+      CLIPFLOW_MIN_FREE_DISK_BYTES: ${CLIPFLOW_MIN_FREE_DISK_BYTES:-10737418240}
+      CLIPFLOW_FFMPEG_TIMEOUT_MS: ${CLIPFLOW_FFMPEG_TIMEOUT_MS:-300000}
+      CLIPFLOW_WORKER_LEASE_MS: ${CLIPFLOW_WORKER_LEASE_MS:-60000}
+      CLIPFLOW_WORKER_HEARTBEAT_MS: ${CLIPFLOW_WORKER_HEARTBEAT_MS:-15000}
+      CLIPFLOW_WORKER_POLL_MS: ${CLIPFLOW_WORKER_POLL_MS:-1000}
+      CLIPFLOW_WORKER_READY_FILE: /run/clipflow/worker.ready
+    ports:
+      - '${CLIPFLOW_API_BIND:-127.0.0.1}:${CLIPFLOW_API_PORT:-3000}:3000'
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3000/health').then((response) => { if (!response.ok) process.exit(1); }).catch(() => process.exit(1));"
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  worker:
+    <<: *app
+    command: [node, dist/worker.js]
+    environment: *app-environment
+    healthcheck:
+      test: [CMD-SHELL, 'test -s /run/clipflow/worker.ready']
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+networks:
+  backend:
+    internal: true
+  app: {}
+
+volumes:
+  postgres_data:
+  redis_data:
+  clipflow_data:

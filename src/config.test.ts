@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  apiHost,
   apiPort,
   positiveInteger,
   remoteSourceConfig,
@@ -17,6 +18,20 @@ describe('apiPort', () => {
     assert.throws(() => apiPort('0'));
     assert.throws(() => apiPort('65536'));
     assert.throws(() => apiPort('abc'));
+  });
+});
+
+describe('apiHost', () => {
+  it('uses loopback by default and accepts explicit bind addresses', () => {
+    assert.equal(apiHost(undefined), '127.0.0.1');
+    assert.equal(apiHost(' 0.0.0.0 '), '0.0.0.0');
+    assert.equal(apiHost('::'), '::');
+  });
+
+  it('rejects whitespace and control characters', () => {
+    assert.throws(() => apiHost('127.0.0.1 localhost'));
+    assert.throws(() => apiHost('127.0.0.1\nlocalhost'));
+    assert.throws(() => apiHost(`127.0.0.1${String.fromCharCode(0)}localhost`));
   });
 });
 

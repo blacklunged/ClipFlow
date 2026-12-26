@@ -1,5 +1,31 @@
 # Локальные сервисы A01
 
+## Единый образ API и worker
+
+Корневой `Dockerfile` собирает Node.js-приложение, закреплённый `clipyyy`
+`fb45e2b`, FFmpeg с libass и кириллические шрифты Lato/DejaVu Sans. API и
+worker используют один и тот же образ с командами `node dist/main.js` и
+`node dist/worker.js`; `deploy/compose.release.yml` задаёт основные сервисы,
+общие тома и закрытую сеть для PostgreSQL и Redis.
+
+```bash
+commit="$(git rev-parse HEAD)"
+docker build --build-arg "CLIPFLOW_REVISION=${commit}" -t "clipflow:${commit}" .
+bash test/e2e/image-smoke.sh "clipflow:${commit}" "${commit}"
+```
+
+Smoke-проверка запускает роли из одного образа, применяет миграции, проверяет
+шрифты, libass, `clipyyy`, готовность API/worker и выполняет фоновый
+вертикальный рендер через worker. `GET /health` проверяет доступ к таблице
+`works` и возвращает `503` при недоступной БД; `GET /health/live` проверяет
+только процесс API. Worker создаёт `CLIPFLOW_WORKER_READY_FILE` после
+проверки доступности схемы и удаляет его при штатной остановке.
+
+`deploy/compose.release.yml` не публикует PostgreSQL и Redis. API по умолчанию
+привязан к `127.0.0.1`; перед внешним пилотом доступ оператора должен идти
+через TLS-прокси и firewall, а не через прямой порт БД. Секреты задаются в
+защищённом `.env`, а не в Git и не в командной строке.
+
 Создайте `deploy/.env` из `.env.example` и замените демонстрационные пароли. Запуск из корня:
 
 ```bash
