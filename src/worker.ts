@@ -226,23 +226,20 @@ async function setReadiness(ready: boolean): Promise<void> {
 }
 
 async function runWorker(): Promise<void> {
-  let ready = false;
   try {
+    await setReadiness(false);
     await db`SELECT 1 FROM pipeline_steps LIMIT 1`;
     await setReadiness(true);
-    ready = true;
     process.stdout.write(`ClipFlow worker ${workerId} started\n`);
     await runner.run(shutdown.signal);
   } finally {
     process.off('SIGINT', stop);
     process.off('SIGTERM', stop);
-    if (ready) {
-      await setReadiness(false).catch((error: unknown) => {
-        process.stderr.write(
-          `ClipFlow worker readiness cleanup failed: ${String(error)}\n`,
-        );
-      });
-    }
+    await setReadiness(false).catch((error: unknown) => {
+      process.stderr.write(
+        `ClipFlow worker readiness cleanup failed: ${String(error)}\n`,
+      );
+    });
     await db.end();
     process.stdout.write('ClipFlow worker stopped\n');
   }
