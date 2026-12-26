@@ -1,9 +1,17 @@
+import {
+  type CompositionLayout,
+  CompositionLayoutError,
+  resolveLayoutWindow,
+  validateCompositionLayout,
+} from '../composition/layout.js';
+
 export type RenderRequest = Readonly<{
   inputPath: string;
   outputPath: string;
   startMs: number;
   endMs: number;
   profile?: RenderProfileName;
+  layout?: CompositionLayout;
   subtitlePath?: string;
   timeoutMs?: number;
   signal?: AbortSignal;
@@ -51,13 +59,26 @@ export function validateRenderRequest(request: RenderRequest): void {
     throw new RenderValidationError('startMs');
   if (!Number.isSafeInteger(request.endMs) || request.endMs <= request.startMs)
     throw new RenderValidationError('endMs');
-  if (request.profile !== undefined && !(request.profile in RENDER_PROFILES))
+  if (
+    request.profile !== undefined &&
+    !Object.hasOwn(RENDER_PROFILES, request.profile)
+  )
     throw new RenderValidationError('profile');
   if (
     request.subtitlePath !== undefined &&
     (!request.subtitlePath.trim() || request.subtitlePath.includes('\0'))
   )
     throw new RenderValidationError('subtitlePath');
+  if (request.layout !== undefined) {
+    const profile = RENDER_PROFILES[request.profile ?? 'vertical-360-preview'];
+    try {
+      resolveLayoutWindow(request.layout, profile.width, profile.height);
+    } catch (error) {
+      if (error instanceof CompositionLayoutError)
+        throw new RenderValidationError(`layout.${error.field}`);
+      throw error;
+    }
+  }
 }
 
 function rotationFilter(rotation: number | null): string {
@@ -73,6 +94,41 @@ export function buildVideoFilter(
   startMs: number,
   endMs: number,
   video: RenderVideoMetadata,
+  layout?: CompositionLayout,
+): string {
+  const prefix = buildVideoPrefixFilter(startMs, endMs, video);
+  if (layout !== undefined) {
+    let validated: CompositionLayout;
+    try {
+      validated = validateCompositionLayout(layout);
+    } catch (error) {
+      if (error instanceof CompositionLayoutError)
+        throw new RenderValidationError(`layout.${error.field}`);
+      throw error;
+    }
+    if (validated.kind !== 'cover')
+      throw new RenderValidationError('layout.kind');
+    return [
+      prefix,
+      buildFocusedVideoFilter(profile.width, profile.height, validated),
+      'format=yuv420p',
+      'fps=30',
+    ].join(',');
+  }
+  return [
+    prefix,
+    `scale=${profile.width}:${profile.height}:force_original_aspect_ratio=decrease`,
+    `pad=${profile.width}:${profile.height}:(ow-iw)/2:(oh-ih)/2:color=black`,
+    'setsar=1',
+    'format=yuv420p',
+    'fps=30',
+  ].join(',');
+}
+
+export function buildVideoPrefixFilter(
+  startMs: number,
+  endMs: number,
+  video: RenderVideoMetadata,
 ): string {
   return [
     `trim=start=${startMs / 1000}:end=${endMs / 1000}`,
@@ -80,11 +136,23 @@ export function buildVideoFilter(
     'scale=iw*sar:ih',
     'setsar=1',
     rotationFilter(video.rotationDegrees),
-    `scale=${profile.width}:${profile.height}:force_original_aspect_ratio=decrease`,
-    `pad=${profile.width}:${profile.height}:(ow-iw)/2:(oh-ih)/2:color=black`,
+  ].join(',');
+}
+
+export function buildFocusedVideoFilter(
+  targetWidth: number,
+  targetHeight: number,
+  focus: { focusX: number; focusY: number; zoom: number },
+): string {
+  const width = `max(2,trunc(min(iw,ih*${targetWidth}/${targetHeight})/${focus.zoom}/2)*2)`;
+  const height = `max(2,trunc(min(ih,iw*${targetHeight}/${targetWidth})/${focus.zoom}/2)*2)`;
+  const x = `min(iw-ow,max(0,${focus.focusX}*iw-ow/2))`;
+  const y = `min(ih-oh,max(0,${focus.focusY}*ih-oh/2))`;
+  return [
+    `crop=w='${width}':h='${height}':x='${x}':y='${y}'`,
+    `scale=${targetWidth}:${targetHeight}:force_original_aspect_ratio=increase`,
+    `crop=${targetWidth}:${targetHeight}:(iw-ow)/2:(ih-oh)/2`,
     'setsar=1',
-    'format=yuv420p',
-    'fps=30',
   ].join(',');
 }
 

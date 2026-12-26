@@ -53,6 +53,41 @@ async function grayFrame(
   return result.stdout;
 }
 
+async function rgbFrame(
+  path: string,
+  width: number,
+  height: number,
+  seconds = 0,
+): Promise<Buffer> {
+  const result = await runBoundedProcess(
+    'ffmpeg',
+    [
+      '-v',
+      'error',
+      '-ss',
+      String(seconds),
+      '-i',
+      path,
+      '-map',
+      '0:v:0',
+      '-frames:v',
+      '1',
+      '-pix_fmt',
+      'rgb24',
+      '-f',
+      'rawvideo',
+      'pipe:1',
+    ],
+    {
+      maxStdoutBytes: width * height * 3 + 1024,
+      maxStderrBytes: 64 * 1024,
+    },
+  );
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stdout.length, width * height * 3);
+  return result.stdout;
+}
+
 function brightPixels(frame: Buffer): number {
   let count = 0;
   for (const value of frame) if (value > 100) count += 1;
@@ -390,6 +425,332 @@ test('renders rotated SAR media with an undistorted square marker', async () => 
       Math.min(...points.map(([, y]) => y)) +
       1;
     assert.ok(Math.abs(width - height) <= 8, `marker=${width}x${height}`);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('cover keeps focused grid points centered, proportional, and edge-to-edge in both profiles', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'clipflow-render-cover-'));
+  const source = join(directory, 'grid.mp4');
+  const leftOutput = join(directory, 'left.mp4');
+  const rightOutput = join(directory, 'right.mp4');
+  const executor = new FfmpegExecutor();
+  const probe = new FfprobeMediaProbe();
+  try {
+    await executor.run([
+      '-hide_banner',
+      '-nostdin',
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=red:size=640x360:rate=30,drawbox=x=320:y=0:w=320:h=360:color=blue:t=fill,drawbox=x=108:y=160:w=40:h=40:color=lime:t=fill,drawbox=x=492:y=160:w=40:h=40:color=lime:t=fill',
+      '-t',
+      '1',
+      '-an',
+      '-c:v',
+      'libx264',
+      '-pix_fmt',
+      'yuv420p',
+      source,
+    ]);
+    const renderer = new FfmpegClipRenderer(executor, probe);
+    await renderer.render({
+      inputPath: source,
+      outputPath: leftOutput,
+      startMs: 0,
+      endMs: 1000,
+      profile: 'vertical-360-preview',
+      layout: { kind: 'cover', focusX: 0.2, focusY: 0.5, zoom: 1 },
+    });
+    await renderer.render({
+      inputPath: source,
+      outputPath: rightOutput,
+      startMs: 0,
+      endMs: 1000,
+      profile: 'vertical-1080-v1',
+      layout: { kind: 'cover', focusX: 0.8, focusY: 0.5, zoom: 2 },
+    });
+
+    const markerWidths: number[] = [];
+    for (const [path, width, height, expectBlue] of [
+      [leftOutput, 360, 640, false],
+      [rightOutput, 1080, 1920, true],
+    ] as const) {
+      const frame = await rgbFrame(path, width, height);
+      const pixel = (x: number, y: number) => {
+        const offset = (y * width + x) * 3;
+        return [frame[offset], frame[offset + 1], frame[offset + 2]];
+      };
+      const center = pixel(width / 2, height / 2);
+      assert.ok(
+        center[1] > 150 && center[0] < 100 && center[2] < 100,
+        `path=${path} center=${center}`,
+      );
+      const topEdge = pixel(width / 2, 8);
+      const bottomEdge = pixel(width / 2, height - 9);
+      for (const edge of [topEdge, bottomEdge]) {
+        assert.ok(Math.max(...edge) - Math.min(...edge) > 80, `edge=${edge}`);
+        assert.ok(edge[2] > edge[0] * 1.5 === expectBlue, `edge=${edge}`);
+      }
+
+      const greenPoints: Array<[number, number]> = [];
+      for (let y = height * 0.25; y < height * 0.75; y++) {
+        for (let x = width * 0.25; x < width * 0.75; x++) {
+          const [red, green, blue] = pixel(x, y);
+          if (green > 150 && red < 120 && blue < 120) greenPoints.push([x, y]);
+        }
+      }
+      assert.ok(greenPoints.length > 100);
+      const bounds = greenPoints.reduce(
+        ([minX, minY, maxX, maxY], [x, y]) => [
+          Math.min(minX, x),
+          Math.min(minY, y),
+          Math.max(maxX, x),
+          Math.max(maxY, y),
+        ],
+        [width, height, 0, 0],
+      );
+      const markerWidth = bounds[2] - bounds[0] + 1;
+      const markerHeight = bounds[3] - bounds[1] + 1;
+      assert.ok(
+        Math.abs(markerWidth - markerHeight) <= 8,
+        `marker=${markerWidth}x${markerHeight}`,
+      );
+      markerWidths.push(markerWidth / width);
+    }
+    assert.ok(
+      Math.abs(markerWidths[1] / markerWidths[0] - 2) < 0.15,
+      `normalized marker widths=${markerWidths}`,
+    );
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('contain keeps the full frame over a blurred background with one audio stream', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'clipflow-render-contain-'));
+  const source = join(directory, 'pattern.mp4');
+  const output = join(directory, 'contain.mp4');
+  const executor = new FfmpegExecutor();
+  const probe = new FfprobeMediaProbe();
+  try {
+    await executor.run([
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=yellow:s=640x360:r=30,drawbox=x=0:y=0:w=160:h=360:c=red:t=fill,drawbox=x=480:y=0:w=160:h=360:c=blue:t=fill,drawbox=x=314:y=0:w=12:h=360:c=black:t=fill',
+      '-f',
+      'lavfi',
+      '-i',
+      'sine=frequency=440:sample_rate=48000',
+      '-f',
+      'lavfi',
+      '-i',
+      'sine=frequency=880:sample_rate=48000',
+      '-map',
+      '0:v:0',
+      '-map',
+      '1:a:0',
+      '-map',
+      '2:a:0',
+      '-t',
+      '0.5',
+      '-c:v',
+      'libx264',
+      '-c:a',
+      'aac',
+      source,
+    ]);
+    await new FfmpegClipRenderer(executor, probe).render({
+      inputPath: source,
+      outputPath: output,
+      startMs: 0,
+      endMs: 500,
+      profile: 'vertical-360-preview',
+      layout: {
+        kind: 'contain',
+        centerX: 0.5,
+        centerY: 0.5,
+        widthByWidth: 1,
+        heightByHeight: 1,
+        background: { kind: 'blur' },
+      },
+    });
+
+    const observed = await probe.probe(output);
+    assert.equal(
+      observed.streams.filter((stream) => stream.kind === 'audio').length,
+      1,
+    );
+    assert.ok(Math.abs((observed.durationMs ?? 0) - 500) <= 35);
+    const frame = await rgbFrame(output, 360, 640);
+    const pixel = (x: number, y: number) => {
+      const offset = (y * 360 + x) * 3;
+      return [frame[offset], frame[offset + 1], frame[offset + 2]];
+    };
+    const left = pixel(20, 320);
+    const right = pixel(339, 320);
+    assert.ok(left[0] > 170 && left[2] < 60, `left edge: ${left}`);
+    assert.ok(right[2] > 170 && right[0] < 60, `right edge: ${right}`);
+    assert.ok(pixel(180, 320).every((channel) => channel < 45));
+    for (const y of [8, 632]) {
+      const blurred = pixel(180, y);
+      assert.ok(blurred[0] > 65 && blurred[1] > 65, `blurred line: ${blurred}`);
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('square keeps its position and changes the visible source with focus', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'clipflow-render-square-'));
+  const source = join(directory, 'pattern.mp4');
+  const executor = new FfmpegExecutor();
+  const renderer = new FfmpegClipRenderer(executor, new FfprobeMediaProbe());
+  try {
+    await executor.run([
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=red:s=640x360:r=30,drawbox=x=320:y=0:w=320:h=360:c=blue:t=fill',
+      '-t',
+      '0.5',
+      '-c:v',
+      'libx264',
+      source,
+    ]);
+    for (const [profile, width, height, x, y, side, focusX] of [
+      ['vertical-360-preview', 360, 640, 30, 120, 300, 0.25],
+      ['vertical-1080-v1', 1080, 1920, 90, 360, 900, 0.75],
+    ] as const) {
+      const output = join(directory, `${profile}.mp4`);
+      await renderer.render({
+        inputPath: source,
+        outputPath: output,
+        startMs: 0,
+        endMs: 500,
+        profile,
+        layout: {
+          kind: 'square',
+          centerX: 0.5,
+          centerY: 0.421875,
+          sizeByWidth: 5 / 6,
+          focusX,
+          focusY: 0.5,
+          zoom: 1,
+          background: { kind: 'solid', color: '#64D200' },
+        },
+      });
+      const frame = await rgbFrame(output, width, height);
+      const pixel = (column: number, row: number) => {
+        const offset = (row * width + column) * 3;
+        return [frame[offset], frame[offset + 1], frame[offset + 2]];
+      };
+      const cx = x + side / 2;
+      const cy = y + side / 2;
+      for (const [column, row] of [
+        [x - 4, cy],
+        [x + side + 4, cy],
+        [cx, y - 4],
+        [cx, y + side + 4],
+      ]) {
+        const [red, green, blue] = pixel(column, row);
+        assert.ok(green > 150 && red < 130 && blue < 60);
+      }
+      for (const [column, row] of [
+        [x + 4, cy],
+        [x + side - 4, cy],
+        [cx, y + 4],
+        [cx, y + side - 4],
+      ]) {
+        assert.ok(pixel(column, row)[1] < 60);
+      }
+      const [red, green, blue] = pixel(cx, cy);
+      assert.ok(green < 60);
+      assert.ok(focusX < 0.5 ? red > 180 && blue < 60 : blue > 180 && red < 60);
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('circle preserves the background in corners and a smooth, equal diameter', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'clipflow-render-circle-'));
+  const source = join(directory, 'pattern.mp4');
+  const output = join(directory, 'circle.mp4');
+  const executor = new FfmpegExecutor();
+  const probe = new FfprobeMediaProbe();
+  try {
+    await executor.run([
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=white:s=640x360:r=30',
+      '-t',
+      '0.5',
+      '-c:v',
+      'libx264',
+      source,
+    ]);
+    await new FfmpegClipRenderer(executor, probe).render({
+      inputPath: source,
+      outputPath: output,
+      startMs: 0,
+      endMs: 500,
+      profile: 'vertical-1080-v1',
+      layout: {
+        kind: 'circle',
+        centerX: 0.5,
+        centerY: 0.421875,
+        sizeByWidth: 5 / 6,
+        focusX: 0.5,
+        focusY: 0.5,
+        zoom: 1,
+        background: { kind: 'solid', color: '#FF00FF' },
+      },
+    });
+
+    const frame = await rgbFrame(output, 1080, 1920, 0.3);
+    const pixel = (column: number, row: number) => {
+      const offset = (row * 1080 + column) * 3;
+      return [frame[offset], frame[offset + 1], frame[offset + 2]];
+    };
+    for (const [column, row] of [
+      [100, 370],
+      [979, 370],
+      [100, 1249],
+      [979, 1249],
+    ]) {
+      const [red, green, blue] = pixel(column, row);
+      assert.ok(red > 220 && green < 40 && blue > 220);
+    }
+    const diameter = (length: number, axis: 'x' | 'y') => {
+      let count = 0;
+      for (let point = 0; point < length; point++) {
+        const [red, green, blue] =
+          axis === 'x' ? pixel(point, 809) : pixel(539, point);
+        assert.ok(red > 210 && blue > 210, 'dark edge on circle');
+        if (green > 190) count++;
+      }
+      return count;
+    };
+    assert.deepEqual([diameter(1080, 'x'), diameter(1920, 'y')], [900, 900]);
+    assert.ok(pixel(539, 809).every((channel) => channel > 235));
+    const diagonalEdge = Array.from({ length: 5 }, (_, dx) =>
+      Array.from({ length: 5 }, (_, dy) => pixel(855 + dx, 1125 + dy)),
+    ).flat();
+    assert.ok(
+      diagonalEdge.some(
+        ([red, green, blue]) =>
+          red > 210 && green > 30 && green < 220 && blue > 210,
+      ),
+      `no blended diagonal edge: ${JSON.stringify(diagonalEdge)}`,
+    );
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

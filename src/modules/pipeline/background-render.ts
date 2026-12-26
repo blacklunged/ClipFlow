@@ -5,6 +5,8 @@ import {
   type RenderProfileName,
 } from '../clips/render/clip-renderer.js';
 import {
+  parseRenderLayout,
+  type RenderParameters,
   WorkRenderError,
   type WorkRenderService,
 } from '../clips/render/work-render.js';
@@ -34,7 +36,8 @@ interface BackgroundRenderPayload {
   startMs: number;
   endMs: number;
   profile: RenderProfileName;
-  captions?: { transcriptId: string; revision: number };
+  captions?: RenderParameters['captions'];
+  layout?: RenderParameters['layout'];
   idempotencyKey: string | null;
 }
 
@@ -99,13 +102,26 @@ function parseRenderPayload(value: unknown): BackgroundRenderPayload {
       category: 'permanent',
       code: 'INVALID_RENDER_REQUEST',
     });
+  const profile = payload.profile as RenderProfileName;
+  let layout: RenderParameters['layout'];
+  try {
+    layout = parseRenderLayout(payload.layout, profile);
+  } catch (error) {
+    if (error instanceof WorkRenderError && error.code === 'INVALID_LAYOUT')
+      throw new PipelineExecutionError({
+        category: 'permanent',
+        code: 'INVALID_RENDER_REQUEST',
+      });
+    throw error;
+  }
   return {
     kind: 'render',
     sourceArtifactId: payload.sourceArtifactId.trim(),
     startMs: payload.startMs,
     endMs: payload.endMs,
-    profile: payload.profile as RenderProfileName,
+    profile,
     ...(captions ? { captions } : {}),
+    ...(layout ? { layout } : {}),
     idempotencyKey: payload.idempotencyKey as string | null,
   };
 }
@@ -232,11 +248,7 @@ export class BackgroundRenderService {
     );
     const requestPayload = {
       kind: 'render',
-      sourceArtifactId: parameters.sourceArtifactId,
-      startMs: parameters.startMs,
-      endMs: parameters.endMs,
-      profile: parameters.profile,
-      ...(parameters.captions ? { captions: parameters.captions } : {}),
+      ...parameters,
       idempotencyKey,
     } satisfies BackgroundRenderPayload;
     const requestFingerprint = createHash('sha256')
@@ -295,6 +307,7 @@ export class BackgroundRenderHandler {
           endMs: request.endMs,
           profile: request.profile,
           ...(request.captions ? { captions: request.captions } : {}),
+          ...(request.layout ? { layout: request.layout } : {}),
           idempotencyKey,
         },
         context.signal,

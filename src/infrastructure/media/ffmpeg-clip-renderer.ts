@@ -1,10 +1,15 @@
 import { access, copyFile, mkdir, mkdtemp, rename, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { resolveLayoutWindow } from '../../modules/clips/composition/layout.js';
 import {
   buildAudioFilter,
+  buildFocusedVideoFilter,
   buildVideoFilter,
+  buildVideoPrefixFilter,
   RENDER_PROFILES,
+  type RenderProfile,
   type RenderRequest,
+  type RenderVideoMetadata,
   validateRenderRequest,
 } from '../../modules/clips/render/clip-renderer.js';
 import type { MediaProbe } from '../../modules/sources/media-probe.js';
@@ -27,6 +32,53 @@ export interface FfmpegRunner {
     args: readonly string[],
     options?: FfmpegExecutionOptions,
   ): Promise<unknown>;
+}
+
+function buildVideoGraph(
+  request: RenderRequest,
+  profile: RenderProfile,
+  video: RenderVideoMetadata,
+): string {
+  const { startMs, endMs, layout } = request;
+  if (!layout || layout.kind === 'cover')
+    return `[0:v:0]${buildVideoFilter(profile, startMs, endMs, video, layout)}`;
+  const { x, y, width, height } = resolveLayoutWindow(
+    layout,
+    profile.width,
+    profile.height,
+  );
+  const prefix = `[0:v:0]${buildVideoPrefixFilter(startMs, endMs, video)},fps=30`;
+  const background = layout.background;
+  const graph =
+    background.kind === 'blur'
+      ? [
+          `${prefix},split[main][blurInput]`,
+          `[blurInput]${buildFocusedVideoFilter(360, 640, { focusX: 0.5, focusY: 0.5, zoom: 1 })},boxblur=12:2:6:2,scale=${profile.width}:${profile.height},setsar=1[background]`,
+        ]
+      : [
+          `${prefix}[main]`,
+          `color=c=0x${background.color.slice(1)}:s=${profile.width}x${profile.height}:r=30[background]`,
+        ];
+  const foreground =
+    layout.kind === 'contain'
+      ? `scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1`
+      : buildFocusedVideoFilter(width, height, layout);
+  if (layout.kind === 'circle') {
+    const center = (width - 1) / 2;
+    const edge = width / 2 + 0.5;
+    // The alpha plane is constant and alphamerge repeats its last frame.
+    graph.push(
+      `[main]${foreground},format=yuv444p[circleInput]`,
+      `color=c=black:s=${width}x${height}:r=30,format=gray,trim=end_frame=1,geq=lum='255*clip(${edge}-hypot(X-${center},Y-${center}),0,1)'[mask]`,
+      '[circleInput][mask]alphamerge[foreground]',
+    );
+  } else {
+    graph.push(`[main]${foreground}[foreground]`);
+  }
+  graph.push(
+    `[background][foreground]overlay=x='${x}+(${width}-overlay_w)/2':y='${y}+(${height}-overlay_h)/2':eval=init:shortest=1:format=yuv444,format=yuv420p`,
+  );
+  return graph.join(';');
 }
 
 export class FfmpegClipRenderer {
@@ -86,8 +138,9 @@ export class FfmpegClipRenderer {
               '-noautorotate',
               '-i',
               request.inputPath,
+              ...(request.layout ? ['-filter_complex_threads', '2'] : []),
               '-filter_complex',
-              `[0:v:0]${buildVideoFilter(profile, request.startMs, request.endMs, video)}${subtitleFilename ? `,ass=${subtitleFilename}` : ''}[v];${hasAudio ? `[0:a:0]${buildAudioFilter(request.startMs, request.endMs)}[a]` : `${buildAudioFilter(request.startMs, request.endMs, false)}[a]`}`,
+              `${buildVideoGraph(request, profile, video)}${subtitleFilename ? `,ass=${subtitleFilename}` : ''}[v];${hasAudio ? `[0:a:0]${buildAudioFilter(request.startMs, request.endMs)}[a]` : `${buildAudioFilter(request.startMs, request.endMs, false)}[a]`}`,
               '-map',
               '[v]',
               '-map',
