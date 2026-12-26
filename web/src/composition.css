@@ -1,0 +1,218 @@
+.composition-editor {
+  margin-top: 20px;
+}
+.composition-heading,
+.composition-preview-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 20px;
+}
+.composition-heading h2 {
+  margin-bottom: 6px;
+}
+.composition-layout {
+  display: grid;
+  grid-template-columns: minmax(180px, 0.75fr) minmax(320px, 1.8fr);
+  gap: 22px;
+  margin-top: 20px;
+}
+.composition-variants {
+  display: grid;
+  align-content: start;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.composition-variant {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid #dbe2e8;
+  border-radius: 9px;
+}
+.composition-variant.is-active {
+  border-color: #175a88;
+  box-shadow: inset 3px 0 #175a88;
+}
+.composition-variant .composition-variant-focus {
+  width: 100%;
+  color: #17212b;
+  background: #f8fafc;
+  text-align: left;
+}
+.composition-selection,
+.composition-guide-controls label,
+.composition-background label {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0;
+  font-size: 13px;
+  font-weight: 400;
+}
+.composition-selection input,
+.composition-guide-controls input,
+.composition-background input[type="radio"] {
+  width: auto;
+  margin: 0;
+}
+.composition-controls > label {
+  margin-top: 12px;
+}
+.composition-preview-row {
+  justify-content: flex-start;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 16px 0;
+}
+.composition-canvas {
+  position: relative;
+  width: min(160px, 35vw);
+  min-width: 100px;
+  overflow: hidden;
+  border: 1px solid #637b8d;
+  border-radius: 4px;
+  background: linear-gradient(135deg, #293847, #657d8e 50%, #304354);
+}
+.composition-canvas-grid {
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(#ffffff25 1px, transparent 1px),
+    linear-gradient(90deg, #ffffff25 1px, transparent 1px);
+  background-size: 25% 25%;
+}
+.composition-window {
+  position: absolute;
+  box-sizing: border-box;
+  border: 2px solid #fff;
+  background: #90b4cd88;
+  box-shadow: 0 0 0 1px #17212b;
+}
+.composition-window-cover {
+  background: #90b4cd22;
+}
+.composition-window-square {
+  border-radius: 0;
+}
+.composition-window-circle {
+  border-radius: 50%;
+}
+.composition-focus {
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  border: 1px solid #17212b;
+  border-radius: 50%;
+  background: #fff;
+  transform: translate(-50%, -50%);
+}
+.composition-guide {
+  position: absolute;
+  z-index: 2;
+  display: block;
+  pointer-events: none;
+  background: #ffd166;
+}
+.composition-guide-left,
+.composition-guide-right {
+  top: 0;
+  bottom: 0;
+  width: 1px;
+}
+.composition-guide-left {
+  left: 8%;
+}
+.composition-guide-right {
+  right: 8%;
+}
+.composition-guide-top,
+.composition-guide-bottom {
+  left: 0;
+  right: 0;
+  height: 1px;
+}
+.composition-guide-top {
+  top: 10%;
+}
+.composition-guide-bottom {
+  bottom: 10%;
+}
+.composition-guide-controls {
+  display: grid;
+  gap: 8px;
+  max-width: 190px;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid #dbe2e8;
+  border-radius: 8px;
+  color: #31546c;
+  font-size: 13px;
+}
+.composition-guide-controls small {
+  color: #556b7c;
+  line-height: 1.4;
+}
+.composition-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 18px;
+}
+.composition-control {
+  display: grid;
+  grid-template-columns: minmax(90px, 1fr) minmax(80px, 1.3fr) 42px;
+  align-items: center;
+  gap: 8px;
+  margin: 2px 0;
+  font-size: 13px;
+  font-weight: 500;
+}
+.composition-control input {
+  width: 100%;
+  margin: 0;
+  padding: 0;
+}
+.composition-control output {
+  color: #49677d;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.composition-background {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  margin: 14px 0 0;
+  padding: 10px 12px;
+  border: 1px solid #dbe2e8;
+  border-radius: 8px;
+}
+.composition-background legend {
+  padding: 0 4px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.composition-background input[type="color"] {
+  width: 42px;
+  height: 34px;
+  margin: 0;
+  padding: 2px;
+}
+.composition-dimensions {
+  color: #31546c;
+  font-size: 13px;
+}
+@media (max-width: 720px) {
+  .composition-heading,
+  .composition-layout {
+    grid-template-columns: 1fr;
+  }
+  .composition-heading {
+    display: grid;
+  }
+  .composition-fields {
+    grid-template-columns: 1fr;
+  }
+}
