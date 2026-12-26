@@ -29,8 +29,9 @@ import {
   UnprocessableEntityException,
 } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
-import postgres from 'postgres';
+import postgres, { type Sql } from 'postgres';
 import {
+  apiHost,
   apiPort,
   positiveInteger,
   remoteSourceConfig,
@@ -629,8 +630,22 @@ function sendFrame(
 
 @Controller('health')
 class HealthController {
-  @Get() health(): { status: string } {
-    return { status: 'ok' };
+  constructor(@Inject('DATABASE') private readonly database: Sql) {}
+
+  @Get('live') live(): { status: string; role: string } {
+    return { status: 'ok', role: 'api' };
+  }
+
+  @Get() async health(): Promise<{ status: string; role: string }> {
+    try {
+      await this.database`SELECT 1 FROM works LIMIT 1`;
+      return { status: 'ok', role: 'api' };
+    } catch {
+      throw new ServiceUnavailableException({
+        status: 'unavailable',
+        role: 'api',
+      });
+    }
   }
 }
 
@@ -1788,6 +1803,7 @@ async function bootstrap(): Promise<void> {
       RunsController,
     ],
     providers: [
+      { provide: 'DATABASE', useValue: db },
       { provide: 'SESSION', useValue: session },
       { provide: 'WORKS', useValue: works },
       { provide: 'ARTIFACTS', useValue: artifacts },
@@ -1811,7 +1827,7 @@ async function bootstrap(): Promise<void> {
   class AppModule {}
   const app = await NestFactory.create(AppModule);
   app.enableShutdownHooks();
-  await app.listen(apiPort(process.env.PORT), '127.0.0.1');
+  await app.listen(apiPort(env.PORT), apiHost(env.CLIPFLOW_API_HOST));
 }
 
 void bootstrap();

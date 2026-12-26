@@ -1,6 +1,8 @@
 import 'reflect-metadata';
 import { randomUUID } from 'node:crypto';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { hostname } from 'node:os';
+import { dirname } from 'node:path';
 import postgres from 'postgres';
 import {
   positiveInteger,
@@ -95,6 +97,8 @@ const workerId =
   `worker-${hostname()}-${process.pid}-${randomUUID().slice(0, 8)}`;
 const remoteConfig = remoteSourceConfig(process.env);
 const remoteMaxAttempts = 4;
+const readinessFile =
+  process.env.CLIPFLOW_WORKER_READY_FILE?.trim() || undefined;
 
 const db = postgres(databaseUrl);
 const works = new WorkRepository(db);
@@ -208,13 +212,34 @@ const stop = (): void => shutdown.abort();
 process.once('SIGINT', stop);
 process.once('SIGTERM', stop);
 
-process.stdout.write(`ClipFlow worker ${workerId} started\n`);
+async function setReadiness(ready: boolean): Promise<void> {
+  if (!readinessFile) return;
+  if (ready) {
+    await mkdir(dirname(readinessFile), { recursive: true });
+    await writeFile(readinessFile, `${process.pid}\n`, {
+      encoding: 'utf8',
+      mode: 0o644,
+    });
+    return;
+  }
+  await rm(readinessFile, { force: true });
+}
+
 async function runWorker(): Promise<void> {
   try {
+    await setReadiness(false);
+    await db`SELECT 1 FROM pipeline_steps LIMIT 1`;
+    await setReadiness(true);
+    process.stdout.write(`ClipFlow worker ${workerId} started\n`);
     await runner.run(shutdown.signal);
   } finally {
     process.off('SIGINT', stop);
     process.off('SIGTERM', stop);
+    await setReadiness(false).catch((error: unknown) => {
+      process.stderr.write(
+        `ClipFlow worker readiness cleanup failed: ${String(error)}\n`,
+      );
+    });
     await db.end();
     process.stdout.write('ClipFlow worker stopped\n');
   }

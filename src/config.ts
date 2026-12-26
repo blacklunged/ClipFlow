@@ -6,6 +6,22 @@ export function apiPort(value: string | undefined): number {
   return port;
 }
 
+export function apiHost(value: string | undefined): string {
+  const host = value?.trim() || '127.0.0.1';
+  if (
+    [...host].some(
+      (character) =>
+        character.trim() === '' ||
+        character.charCodeAt(0) < 32 ||
+        character.charCodeAt(0) === 127,
+    )
+  )
+    throw new Error(
+      'CLIPFLOW_API_HOST must not contain whitespace or control characters',
+    );
+  return host;
+}
+
 export function positiveInteger(
   value: string | undefined,
   fallback: number,
