@@ -17,6 +17,7 @@ import {
   type WorkArtifactView,
   type WorkView,
 } from './api.js';
+import { type CaptionMatch, captionSceneSeek } from './captions.js';
 import { HighlightEditor } from './HighlightEditor.js';
 import { TranscriptEditor } from './TranscriptEditor.js';
 
@@ -395,6 +396,18 @@ export function App() {
   const [clipError, setClipError] = useState('');
   const [clipResult, setClipResult] = useState<ClipResultView | null>(null);
   const [transcriptRefreshToken, setTranscriptRefreshToken] = useState(0);
+  const [sceneSeekRequest, setSceneSeekRequest] = useState<ReturnType<
+    typeof captionSceneSeek
+  > | null>(null);
+
+  function openCaptionMatch(match: CaptionMatch): void {
+    setSceneSeekRequest((current) =>
+      captionSceneSeek(match, (current?.requestId ?? 0) + 1),
+    );
+    document
+      .getElementById('scene-editor')
+      ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
 
   function resetIntake(): void {
     setArtifacts([]);
@@ -1154,11 +1167,12 @@ export function App() {
             onChanged={() =>
               setTranscriptRefreshToken((current) => current + 1)
             }
+            onSeek={openCaptionMatch}
           />
         </section>
       )}
       {work && session && (
-        <section className="panel highlights-panel">
+        <section id="scene-editor" className="panel highlights-panel">
           <h2>Разметка сцен</h2>
           <p className="meta">
             S/M/E в абсолютном времени источника. I/M/O работают вне полей
@@ -1169,6 +1183,7 @@ export function App() {
             workId={work.id}
             csrfToken={session.csrfToken}
             videos={markupArtifacts}
+            seekRequest={sceneSeekRequest}
           />
         </section>
       )}

@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   ClipFlowApi,
-  type HighlightCreateInput,
   HighlightConflictError,
+  type HighlightCreateInput,
   type HighlightFrameDirection,
   type HighlightSceneView,
   type WorkArtifactView,
 } from './api.js';
+import type { CaptionSceneSeek } from './captions.js';
 import {
   formatTimecodeMs,
   type HighlightDraft,
@@ -173,10 +174,12 @@ export function HighlightEditor({
   workId,
   csrfToken,
   videos,
+  seekRequest,
 }: {
   workId: string;
   csrfToken: string;
   videos: WorkArtifactView[];
+  seekRequest?: CaptionSceneSeek | null;
 }) {
   const [initialVideos] = useState(() => videos);
   const [stored] = useState(() => readStoredDraft(workId));
@@ -193,6 +196,11 @@ export function HighlightEditor({
   const [lostPunchlineMs, setLostPunchlineMs] = useState<number | null>(null);
   const [windowKind, setWindowKind] = useState<SceneWindowKind>('scene');
   const [cursorMs, setCursorMs] = useState(0);
+  const [previewSourceArtifactId, setPreviewSourceArtifactId] = useState('');
+  const [pendingSeek, setPendingSeek] = useState<{
+    sourceArtifactId: string;
+    startMs: number;
+  } | null>(null);
   const [frame, setFrame] = useState<DisplayedFrame | null>(null);
   const [frameBusy, setFrameBusy] = useState(false);
   const [jsonText, setJsonText] = useState('');
@@ -201,11 +209,15 @@ export function HighlightEditor({
   const frameRequestRef = useRef<AbortController | null>(null);
   const frameUrlRef = useRef<string | null>(null);
   const programmaticSeekRef = useRef(false);
+  const handledSeekRequestRef = useRef(0);
 
   const selectedScene = scenes.find((scene) => scene.id === selectedId);
   const sourceVideo = videos.find(
     (item) => item.artifact.id === draft.sourceArtifactId,
   );
+  const playerVideo =
+    videos.find((item) => item.artifact.id === previewSourceArtifactId) ??
+    sourceVideo;
   const parsedStart = parseTimecodeMs(draft.startMs);
   const parsedEnd = parseTimecodeMs(draft.endMs);
   const parsedPunchline = draft.punchlineMs.trim()
@@ -327,6 +339,46 @@ export function HighlightEditor({
   );
 
   useEffect(() => {
+    if (!seekRequest || handledSeekRequestRef.current >= seekRequest.requestId)
+      return;
+    const target = videos.find(
+      (item) => item.artifact.id === seekRequest.sourceArtifactId,
+    );
+    if (!target) {
+      setError(
+        'Видеоисточник реплики не найден среди записей для разметки сцены.',
+      );
+      return;
+    }
+    handledSeekRequestRef.current = seekRequest.requestId;
+    frameRequestRef.current?.abort();
+    setFrame(null);
+    setError('');
+    setPreviewSourceArtifactId(target.artifact.id);
+    setPendingSeek({
+      sourceArtifactId: target.artifact.id,
+      startMs: seekRequest.startMs,
+    });
+    setCursorMs(seekRequest.startMs);
+    setMessage(
+      `Переход к реплике: ${formatTimecodeMs(seekRequest.startMs)}. Поля сцены не изменены.`,
+    );
+  }, [seekRequest, videos]);
+
+  useEffect(() => {
+    if (
+      !pendingSeek ||
+      !playerVideo ||
+      playerVideo.artifact.id !== pendingSeek.sourceArtifactId
+    )
+      return;
+    const player = playerRef.current;
+    if (!player || player.readyState < 1) return;
+    seekPlayer(player, pendingSeek.startMs);
+    setPendingSeek(null);
+  }, [pendingSeek, playerVideo]);
+
+  useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.ctrlKey || event.metaKey || event.altKey) return;
       if (isEditableTarget(event.target)) return;
@@ -381,6 +433,8 @@ export function HighlightEditor({
   function selectScene(scene: HighlightSceneView | null): void {
     frameRequestRef.current?.abort();
     setFrame(null);
+    setPreviewSourceArtifactId('');
+    setPendingSeek(null);
     setLostPunchlineMs(null);
     setError('');
     setMessage('');
@@ -468,10 +522,8 @@ export function HighlightEditor({
     }
   }
 
-  function seekTo(sourceMs: number): void {
-    const player = playerRef.current;
+  function seekPlayer(player: HTMLVideoElement, sourceMs: number): void {
     setCursorMs(sourceMs);
-    if (!player) return;
     const maximum = Number.isFinite(player.duration)
       ? Math.max(0, player.duration * 1000)
       : sourceMs;
@@ -480,16 +532,38 @@ export function HighlightEditor({
     player.currentTime = target / 1000;
   }
 
+  function seekTo(sourceMs: number): void {
+    const player = playerRef.current;
+    setCursorMs(sourceMs);
+    if (player) seekPlayer(player, sourceMs);
+  }
+
+  function seekToDraft(sourceMs: number): void {
+    if (
+      previewSourceArtifactId &&
+      previewSourceArtifactId !== draft.sourceArtifactId
+    ) {
+      setPreviewSourceArtifactId('');
+      setPendingSeek({
+        sourceArtifactId: draft.sourceArtifactId,
+        startMs: sourceMs,
+      });
+      setCursorMs(sourceMs);
+      return;
+    }
+    seekTo(sourceMs);
+  }
+
   function openWindow(kind: SceneWindowKind): void {
     if (!effectiveScene) return;
     frameRequestRef.current?.abort();
     setFrame(null);
     setWindowKind(kind);
-    seekTo(sceneWindow(effectiveScene, kind, CONTEXT_MS).startMs);
+    seekToDraft(sceneWindow(effectiveScene, kind, CONTEXT_MS).startMs);
   }
 
   async function stepFrame(direction: HighlightFrameDirection): Promise<void> {
-    if (!sourceVideo || frameBusy) return;
+    if (!playerVideo || frameBusy) return;
     const baseMs = frame?.timestampMs ?? cursorMs;
     frameRequestRef.current?.abort();
     const abort = new AbortController();
@@ -499,7 +573,7 @@ export function HighlightEditor({
     try {
       const result = await client.getHighlightFrame(
         workId,
-        sourceVideo.artifact.id,
+        playerVideo.artifact.id,
         baseMs,
         direction,
         abort.signal,
@@ -598,6 +672,8 @@ export function HighlightEditor({
       ...(durationMs === null ? {} : { sourceDurationMs: String(durationMs) }),
     }));
     setFrame(null);
+    setPreviewSourceArtifactId('');
+    setPendingSeek(null);
     setCursorMs(0);
     setMessage('');
   }
@@ -782,14 +858,23 @@ export function HighlightEditor({
 
         <div>
           <h3>Плеер и контекст</h3>
-          {sourceVideo ? (
+          {playerVideo ? (
             <video
-              key={sourceVideo.artifact.id}
+              key={playerVideo.artifact.id}
               ref={playerRef}
               className="highlight-player"
               controls
               preload="metadata"
-              src={client.artifactContentUrl(sourceVideo.artifact.id)}
+              src={client.artifactContentUrl(playerVideo.artifact.id)}
+              onLoadedMetadata={(event) => {
+                if (
+                  pendingSeek &&
+                  pendingSeek.sourceArtifactId === playerVideo.artifact.id
+                ) {
+                  seekPlayer(event.currentTarget, pendingSeek.startMs);
+                  setPendingSeek(null);
+                }
+              }}
               onTimeUpdate={(event) => {
                 setCursorMs(Math.round(event.currentTarget.currentTime * 1000));
                 if (!programmaticSeekRef.current) setFrame(null);
@@ -810,11 +895,39 @@ export function HighlightEditor({
             </p>
           )}
 
+          {previewSourceArtifactId &&
+            previewSourceArtifactId !== draft.sourceArtifactId &&
+            playerVideo && (
+              <p className="notice">
+                Открыт источник реплики{' '}
+                <strong>{playerVideo.link.filename}</strong>. Поля и выбранная
+                сцена не изменены.{' '}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const targetMs = parsedStart ?? 0;
+                    setPreviewSourceArtifactId('');
+                    setPendingSeek(
+                      draft.sourceArtifactId
+                        ? {
+                            sourceArtifactId: draft.sourceArtifactId,
+                            startMs: targetMs,
+                          }
+                        : null,
+                    );
+                    setCursorMs(targetMs);
+                  }}
+                >
+                  Вернуться к сцене
+                </button>
+              </p>
+            )}
+
           <div className="actions">
             <button
               type="button"
               disabled={parsedStart === null}
-              onClick={() => parsedStart !== null && seekTo(parsedStart)}
+              onClick={() => parsedStart !== null && seekToDraft(parsedStart)}
             >
               Начало S
             </button>
@@ -822,7 +935,7 @@ export function HighlightEditor({
               type="button"
               disabled={parsedPunchline === null}
               onClick={() =>
-                parsedPunchline !== null && seekTo(parsedPunchline)
+                parsedPunchline !== null && seekToDraft(parsedPunchline)
               }
             >
               К M
@@ -830,7 +943,7 @@ export function HighlightEditor({
             <button
               type="button"
               disabled={parsedEnd === null}
-              onClick={() => parsedEnd !== null && seekTo(parsedEnd)}
+              onClick={() => parsedEnd !== null && seekToDraft(parsedEnd)}
             >
               Конец E
             </button>
@@ -882,14 +995,14 @@ export function HighlightEditor({
           <div className="actions">
             <button
               type="button"
-              disabled={!sourceVideo || frameBusy}
+              disabled={!playerVideo || frameBusy}
               onClick={() => void stepFrame('previous')}
             >
               ← Предыдущий кадр
             </button>
             <button
               type="button"
-              disabled={!sourceVideo || frameBusy}
+              disabled={!playerVideo || frameBusy}
               onClick={() => void stepFrame('next')}
             >
               Следующий кадр →

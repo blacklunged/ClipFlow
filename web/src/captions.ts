@@ -17,6 +17,12 @@ export interface CaptionMatch {
   text: string;
 }
 
+export interface CaptionSceneSeek {
+  requestId: number;
+  sourceArtifactId: string;
+  startMs: number;
+}
+
 export function editableTranscript(
   transcript: TranscriptView,
 ): EditableTranscriptSegment[] {
@@ -117,4 +123,17 @@ export function findCaptionMatches(
       left.transcriptId.localeCompare(right.transcriptId) ||
       left.segmentIndex - right.segmentIndex,
   );
+}
+
+export function captionSceneSeek(
+  match: CaptionMatch,
+  requestId: number,
+): CaptionSceneSeek {
+  if (!Number.isSafeInteger(requestId) || requestId < 1)
+    throw new Error('Некорректный идентификатор перехода к сцене.');
+  return {
+    requestId,
+    sourceArtifactId: match.sourceArtifactId,
+    startMs: match.startMs,
+  };
 }

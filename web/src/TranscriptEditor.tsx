@@ -13,13 +13,15 @@ import {
   type WorkArtifactView,
 } from './api.js';
 import {
+  type CaptionMatch,
   type EditableTranscriptSegment,
   editableTranscript,
+  findCaptionMatches,
   mergeTranscriptSegments,
   parseEditableTranscript,
   splitTranscriptSegment,
 } from './captions.js';
-import { parseTimecodeMs } from './highlights.js';
+import { formatTimecodeMs, parseTimecodeMs } from './highlights.js';
 
 const client = new ClipFlowApi();
 
@@ -51,11 +53,13 @@ export function TranscriptEditor({
   csrfToken,
   artifacts,
   onChanged,
+  onSeek,
 }: {
   workId: string;
   csrfToken: string;
   artifacts: WorkArtifactView[];
   onChanged?: () => void;
+  onSeek?: (match: CaptionMatch) => void;
 }) {
   const [transcripts, setTranscripts] = useState<TranscriptView[]>([]);
   const [selectedId, setSelectedId] = useState('');
@@ -74,6 +78,7 @@ export function TranscriptEditor({
   const [sourceArtifactId, setSourceArtifactId] = useState('');
   const [exportStart, setExportStart] = useState('');
   const [exportEnd, setExportEnd] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
   const fileInput = useRef<HTMLInputElement | null>(null);
 
   const sources = artifacts.filter(({ link }) =>
@@ -84,6 +89,7 @@ export function TranscriptEditor({
   )
     ? sourceArtifactId
     : (sources[0]?.artifact.id ?? '');
+  const matches = findCaptionMatches(transcripts, searchQuery);
 
   useEffect(() => {
     let cancelled = false;
@@ -408,6 +414,47 @@ export function TranscriptEditor({
               </option>
             ))}
           </select>
+          <div className="caption-search">
+            <label htmlFor="caption-search">Поиск по репликам</label>
+            <input
+              id="caption-search"
+              value={searchQuery}
+              placeholder="Слово или фраза"
+              onChange={(event) => setSearchQuery(event.target.value)}
+            />
+            {searchQuery.trim() && (
+              <p className="meta">
+                Найдено: {matches.length}. Переход открывает интервал всей
+                реплики; положение отдельного слова не определяется.
+              </p>
+            )}
+            {searchQuery.trim() && matches.length === 0 && (
+              <p className="meta">Совпадений нет.</p>
+            )}
+            {matches.length > 0 && (
+              <div className="caption-match-list">
+                {matches.map((match) => (
+                  <button
+                    type="button"
+                    className="caption-match"
+                    key={`${match.transcriptId}:${match.revision}:${match.segmentIndex}`}
+                    disabled={!onSeek}
+                    onClick={() => onSeek?.(match)}
+                  >
+                    <strong>
+                      {formatTimecodeMs(match.startMs)}–
+                      {formatTimecodeMs(match.endMs)}
+                    </strong>
+                    <span>{match.text}</span>
+                    <span className="meta">
+                      {match.transcriptId} · редакция {match.revision} ·{' '}
+                      {match.startMs}–{match.endMs} мс
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
           {selected && (
             <>
               <p className="meta">

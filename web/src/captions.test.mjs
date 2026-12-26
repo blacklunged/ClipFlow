@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  captionSceneSeek,
   findCaptionMatches,
   mergeTranscriptSegments,
   parseEditableTranscript,
@@ -63,4 +64,9 @@ test('word search returns exact segment time without guessed word offsets', () =
   assert.equal(matches[0]?.startMs, 120_000);
   assert.equal(matches[0]?.segmentIndex, 0);
   assert.equal('wordOffset' in (matches[0] ?? {}), false);
+  assert.deepEqual(captionSceneSeek(matches[0], 7), {
+    requestId: 7,
+    sourceArtifactId: 'video-1',
+    startMs: 120_000,
+  });
 });
