@@ -1,6 +1,7 @@
 import {
   type CompositionLayout,
   CompositionLayoutError,
+  resolveLayoutWindow,
   validateCompositionLayout,
 } from '../composition/layout.js';
 
@@ -58,7 +59,10 @@ export function validateRenderRequest(request: RenderRequest): void {
     throw new RenderValidationError('startMs');
   if (!Number.isSafeInteger(request.endMs) || request.endMs <= request.startMs)
     throw new RenderValidationError('endMs');
-  if (request.profile !== undefined && !(request.profile in RENDER_PROFILES))
+  if (
+    request.profile !== undefined &&
+    !Object.hasOwn(RENDER_PROFILES, request.profile)
+  )
     throw new RenderValidationError('profile');
   if (
     request.subtitlePath !== undefined &&
@@ -66,15 +70,16 @@ export function validateRenderRequest(request: RenderRequest): void {
   )
     throw new RenderValidationError('subtitlePath');
   if (request.layout !== undefined) {
-    let layout: CompositionLayout;
+    const profile = RENDER_PROFILES[request.profile ?? 'vertical-360-preview'];
     try {
-      layout = validateCompositionLayout(request.layout);
+      resolveLayoutWindow(request.layout, profile.width, profile.height);
     } catch (error) {
       if (error instanceof CompositionLayoutError)
         throw new RenderValidationError(`layout.${error.field}`);
       throw error;
     }
-    if (layout.kind !== 'cover') throw new RenderValidationError('layout.kind');
+    if (request.layout.kind !== 'cover' && request.layout.kind !== 'contain')
+      throw new RenderValidationError('layout.kind');
   }
 }
 
@@ -107,10 +112,7 @@ export function buildVideoFilter(
       throw new RenderValidationError('layout.kind');
     return [
       prefix,
-      coverCropFilter(profile, validated),
-      `scale=${profile.width}:${profile.height}:force_original_aspect_ratio=increase`,
-      `crop=${profile.width}:${profile.height}:(iw-ow)/2:(ih-oh)/2`,
-      'setsar=1',
+      buildFocusedVideoFilter(profile.width, profile.height, validated),
       'format=yuv420p',
       'fps=30',
     ].join(',');
@@ -139,16 +141,21 @@ export function buildVideoPrefixFilter(
   ].join(',');
 }
 
-function coverCropFilter(
-  profile: RenderProfile,
-  layout: Extract<CompositionLayout, { kind: 'cover' }>,
+export function buildFocusedVideoFilter(
+  targetWidth: number,
+  targetHeight: number,
+  focus: { focusX: number; focusY: number; zoom: number },
 ): string {
-  const aspect = `${profile.width}/${profile.height}`;
-  const width = `max(2\\,trunc(min(iw\\,ih*${aspect})/${layout.zoom}/2)*2)`;
-  const height = `max(2\\,trunc(min(ih\\,iw*${profile.height}/${profile.width})/${layout.zoom}/2)*2)`;
-  const x = `min(iw-ow\\,max(0\\,${layout.focusX}*iw-ow/2))`;
-  const y = `min(ih-oh\\,max(0\\,${layout.focusY}*ih-oh/2))`;
-  return `crop=w='${width}':h='${height}':x='${x}':y='${y}'`;
+  const width = `max(2,trunc(min(iw,ih*${targetWidth}/${targetHeight})/${focus.zoom}/2)*2)`;
+  const height = `max(2,trunc(min(ih,iw*${targetHeight}/${targetWidth})/${focus.zoom}/2)*2)`;
+  const x = `min(iw-ow,max(0,${focus.focusX}*iw-ow/2))`;
+  const y = `min(ih-oh,max(0,${focus.focusY}*ih-oh/2))`;
+  return [
+    `crop=w='${width}':h='${height}':x='${x}':y='${y}'`,
+    `scale=${targetWidth}:${targetHeight}:force_original_aspect_ratio=increase`,
+    `crop=${targetWidth}:${targetHeight}:(iw-ow)/2:(ih-oh)/2`,
+    'setsar=1',
+  ].join(',');
 }
 
 export function buildAudioFilter(

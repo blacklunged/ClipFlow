@@ -139,7 +139,7 @@ test('burns ASS from an isolated working directory without changing the source',
   }
 });
 
-test('rejects explicit layouts other than cover before probing or running FFmpeg', async () => {
+test('rejects a layout with an out-of-bounds window before running FFmpeg', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'clipflow-adapter-test-'));
   const inputPath = join(directory, 'input.mp4');
   let probed = false;
@@ -167,7 +167,7 @@ test('rejects explicit layouts other than cover before probing or running FFmpeg
           endMs: 1000,
           layout: {
             kind: 'contain',
-            centerX: 0.5,
+            centerX: 0.1,
             centerY: 0.5,
             widthByWidth: 1,
             heightByHeight: 1,
@@ -175,7 +175,8 @@ test('rejects explicit layouts other than cover before probing or running FFmpeg
           },
         }),
       (error: unknown) =>
-        error instanceof RenderValidationError && error.field === 'layout.kind',
+        error instanceof RenderValidationError &&
+        error.field === 'layout.window',
     );
     assert.equal(probed, false);
     assert.equal(executed, false);
