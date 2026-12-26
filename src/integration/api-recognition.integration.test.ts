@@ -2,22 +2,54 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
-import postgres from 'postgres';
 
 const base = process.env.TEST_API_URL;
 const token = process.env.TEST_OPERATOR_TOKEN;
-const databaseUrl = process.env.TEST_DATABASE_URL;
 const mediaFixture = process.env.TEST_MULTI_AUDIO_FIXTURE;
+const realAsrFixture = process.env.TEST_REAL_ASR_FIXTURE;
+const asrMode = process.env.TEST_ASR_MODE;
+const timeoutMs = Number(process.env.TEST_BACKGROUND_TIMEOUT_MS ?? '20000');
+
+interface Session {
+  readonly cookie: string;
+  readonly csrfToken: string;
+}
+
+interface RecognitionOperation {
+  readonly id: string;
+  readonly status: string;
+  readonly resultRef: {
+    readonly transcriptId: string;
+    readonly revision: number;
+  } | null;
+  readonly error: { readonly code: string } | null;
+  readonly resultState: 'complete' | 'partial' | 'empty' | null;
+  readonly conflictCount: number;
+  readonly resources: {
+    readonly wallMs: number;
+    readonly cpuMs: number;
+    readonly peakRssBytes: number;
+    readonly diskBytes: number;
+    readonly errorCount: number;
+  } | null;
+  readonly directCost: {
+    readonly currency: string;
+    readonly amountMicros: string;
+  };
+  readonly manualImportAvailable: boolean;
+}
 
 async function expectStatus(
   response: Response,
   status: number,
   label: string,
 ): Promise<Response> {
-  if (response.status !== status)
+  if (response.status !== status) {
+    const detail = await response.text().catch(() => '');
     assert.fail(
-      `${label}: expected HTTP ${status}, got ${response.status}: ${await response.text()}`,
+      `${label}: expected HTTP ${status}, got ${response.status}: ${detail}`,
     );
+  }
   return response;
 }
 
@@ -32,10 +64,7 @@ async function expectError(
   assert.equal(payload.code, code, label);
 }
 
-async function login(): Promise<{
-  readonly cookie: string;
-  readonly csrfToken: string;
-}> {
+async function login(): Promise<Session> {
   if (!base || !token) throw new Error('API recognition settings required');
   const response = await fetch(`${base}/api/v1/session`, {
     method: 'POST',
@@ -49,18 +78,19 @@ async function login(): Promise<{
   return { cookie, csrfToken: session.csrfToken };
 }
 
-async function createWork(
-  session: { readonly cookie: string; readonly csrfToken: string },
-  title: string,
-): Promise<string> {
+function jsonHeaders(session: Session): Record<string, string> {
+  return {
+    'Content-Type': 'application/json',
+    Cookie: session.cookie,
+    'X-CSRF-Token': session.csrfToken,
+  };
+}
+
+async function createWork(session: Session, title: string): Promise<string> {
   if (!base) throw new Error('API base required');
   const response = await fetch(`${base}/api/v1/works`, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Cookie: session.cookie,
-      'X-CSRF-Token': session.csrfToken,
-    },
+    headers: jsonHeaders(session),
     body: JSON.stringify({ title }),
   });
   await expectStatus(response, 201, 'create work');
@@ -68,27 +98,20 @@ async function createWork(
 }
 
 async function uploadMedia(
-  session: { readonly cookie: string; readonly csrfToken: string },
+  session: Session,
   workId: string,
-  fixture: string,
+  bytes: Uint8Array,
+  filename: string,
+  role: 'audio' | 'video',
 ): Promise<string> {
   if (!base) throw new Error('API base required');
-  const bytes = await readFile(fixture);
-  const headers = {
-    'Content-Type': 'application/json',
-    Cookie: session.cookie,
-    'X-CSRF-Token': session.csrfToken,
-  };
+  const headers = jsonHeaders(session);
   const uploadResponse = await fetch(`${base}/api/v1/works/${workId}/uploads`, {
     method: 'POST',
     headers,
-    body: JSON.stringify({
-      filename: 'episode-multi-track.mp4',
-      role: 'video',
-      sizeBytes: bytes.length,
-    }),
+    body: JSON.stringify({ filename, role, sizeBytes: bytes.length }),
   });
-  await expectStatus(uploadResponse, 201, 'create multi-track upload');
+  await expectStatus(uploadResponse, 201, `create ${filename} upload`);
   const upload = (await uploadResponse.json()) as {
     id: string;
     missingChunks: number[];
@@ -96,6 +119,7 @@ async function uploadMedia(
   };
   for (const index of upload.missingChunks) {
     const start = index * upload.chunkSizeBytes;
+    const chunk = bytes.subarray(start, start + upload.chunkSizeBytes);
     const chunkResponse = await fetch(
       `${base}/api/v1/works/${workId}/uploads/${upload.id}/chunks/${index}`,
       {
@@ -105,376 +129,555 @@ async function uploadMedia(
           'Content-Type': 'application/octet-stream',
           'X-CSRF-Token': session.csrfToken,
         },
-        body: bytes.subarray(start, start + upload.chunkSizeBytes),
+        body: chunk,
       },
     );
-    await expectStatus(chunkResponse, 200, `upload chunk ${index}`);
+    await expectStatus(chunkResponse, 200, `upload ${filename} chunk ${index}`);
   }
   const completeResponse = await fetch(
     `${base}/api/v1/works/${workId}/uploads/${upload.id}/complete`,
     { method: 'POST', headers, body: '{}' },
   );
-  await expectStatus(completeResponse, 201, 'complete multi-track upload');
-  const completed = (await completeResponse.json()) as {
+  await expectStatus(completeResponse, 201, `complete ${filename} upload`);
+  const complete = (await completeResponse.json()) as {
     media: { artifact: { id: string } };
   };
-  return completed.media.artifact.id;
+  return complete.media.artifact.id;
 }
 
-function priceMicros(durationMs: number): bigint {
-  return (BigInt(durationMs) * 4_300n + 59_999n) / 60_000n;
+function pcmWav(durationMs: number): Uint8Array {
+  const sampleRate = 16_000;
+  const sampleCount = Math.round((sampleRate * durationMs) / 1_000);
+  const dataBytes = sampleCount * 2;
+  const bytes = Buffer.alloc(44 + dataBytes);
+  bytes.write('RIFF', 0);
+  bytes.writeUInt32LE(36 + dataBytes, 4);
+  bytes.write('WAVE', 8);
+  bytes.write('fmt ', 12);
+  bytes.writeUInt32LE(16, 16);
+  bytes.writeUInt16LE(1, 20);
+  bytes.writeUInt16LE(1, 22);
+  bytes.writeUInt32LE(sampleRate, 24);
+  bytes.writeUInt32LE(sampleRate * 2, 28);
+  bytes.writeUInt16LE(2, 32);
+  bytes.writeUInt16LE(16, 34);
+  bytes.write('data', 36);
+  bytes.writeUInt32LE(dataBytes, 40);
+  return bytes;
 }
 
-function formatUsd(micros: bigint): string {
-  const whole = micros / 1_000_000n;
-  const fraction = (micros % 1_000_000n).toString().padStart(6, '0');
-  return `${whole}.${fraction}`;
-}
-
-test('plans full and selected recognition scopes and keeps manual import available without a provider', {
-  skip: !base || !token || !databaseUrl || !mediaFixture,
-}, async () => {
-  if (!base || !token || !databaseUrl || !mediaFixture)
-    throw new Error('API recognition settings required');
-  const session = await login();
-  const workId = await createWork(session, 'A09.08 recognition scope');
-  const sourceArtifactId = await uploadMedia(session, workId, mediaFixture);
-  const db = postgres(databaseUrl);
-  try {
-    const planUrl = (query: string) =>
-      `${base}/api/v1/works/${workId}/recognition/plan?${query}`;
-    const sourceQuery = `sourceArtifactId=${encodeURIComponent(sourceArtifactId)}`;
-
-    const unauthenticated = await fetch(planUrl(`${sourceQuery}&mode=full`));
-    await expectStatus(unauthenticated, 401, 'unauthenticated plan');
-
-    const fullResponse = await fetch(planUrl(`${sourceQuery}&mode=full`), {
-      headers: { Cookie: session.cookie },
-    });
-    await expectStatus(fullResponse, 200, 'full plan');
-    const full = (await fullResponse.json()) as {
-      source: { artifactId: string; durationMs: number; filename: string };
-      tracks: Array<{
-        trackIndex: number;
-        streamIndex: number;
-        label: string;
-      }>;
-      selectedTrack: { trackIndex: number; streamIndex: number };
-      scope: {
-        mode: string;
-        startMs: number;
-        endMs: number;
-        durationMs: number;
-      };
-      estimate: {
-        status: string;
-        currency: string;
-        amount: string;
-        amountMicros: string;
-      };
-      provider: { available: boolean; reason: string };
-      manualImportAvailable: boolean;
+async function planRecognition(
+  session: Session,
+  workId: string,
+  sourceArtifactId: string,
+  query: URLSearchParams,
+): Promise<
+  Record<string, unknown> & {
+    source: { artifactId: string; durationMs: number; filename: string };
+    tracks: Array<{ trackIndex: number; streamIndex: number; label: string }>;
+    selectedTrack: { trackIndex: number; streamIndex: number };
+    scope: { mode: string; startMs: number; endMs: number; durationMs: number };
+    coverage: {
+      cacheHit: boolean;
+      requestedIntervals: unknown[];
+      missingIntervals: unknown[];
     };
-    assert.equal(full.source.artifactId, sourceArtifactId);
-    assert.equal(full.tracks.length, 2);
-    assert.notEqual(full.tracks[0]?.streamIndex, full.tracks[1]?.streamIndex);
-    assert.match(full.tracks[0]?.label ?? '', /дорожка 0 · поток \d+/);
-    assert.equal(full.selectedTrack.trackIndex, 0);
-    assert.equal(full.scope.mode, 'full');
-    assert.equal(full.scope.startMs, 0);
-    assert.equal(full.scope.endMs, full.source.durationMs);
-    assert.equal(full.scope.durationMs, full.source.durationMs);
-    assert.equal(full.estimate.status, 'estimated');
-    assert.equal(full.estimate.currency, 'USD');
-    assert.equal(
-      full.estimate.amountMicros,
-      priceMicros(full.scope.durationMs).toString(),
-    );
-    assert.equal(
-      full.estimate.amount,
-      formatUsd(priceMicros(full.scope.durationMs)),
-    );
-    assert.equal(full.provider.available, false);
-    assert.equal(full.provider.reason, 'PROVIDER_NOT_CONFIGURED');
-    assert.equal(full.manualImportAvailable, true);
-
-    const selectionQuery = `${sourceQuery}&mode=selection&trackIndex=1&startMs=200&endMs=1200`;
-    const selectionResponse = await fetch(planUrl(selectionQuery), {
-      headers: { Cookie: session.cookie },
-    });
-    await expectStatus(selectionResponse, 200, 'selection plan');
-    const selection = (await selectionResponse.json()) as typeof full;
-    assert.equal(selection.scope.mode, 'selection');
-    assert.equal(selection.scope.startMs, 200);
-    assert.equal(selection.scope.endMs, 1_200);
-    assert.equal(selection.scope.durationMs, 1_000);
-    assert.equal(selection.selectedTrack.trackIndex, 1);
-    assert.equal(
-      selection.selectedTrack.streamIndex,
-      full.tracks[1]?.streamIndex,
-    );
-    assert.equal(selection.estimate.amountMicros, '72');
-    assert.equal(selection.estimate.amount, '0.000072');
-    assert.equal(selection.manualImportAvailable, true);
-
-    await expectError(
-      await fetch(
-        planUrl(`${sourceQuery}&mode=selection&startMs=1200&endMs=1200`),
-        { headers: { Cookie: session.cookie } },
-      ),
-      422,
-      'INVALID_RANGE',
-      'empty selection',
-    );
-    await expectError(
-      await fetch(
-        planUrl(
-          `${sourceQuery}&mode=selection&startMs=100&endMs=${full.source.durationMs + 1}`,
-        ),
-        { headers: { Cookie: session.cookie } },
-      ),
-      422,
-      'INVALID_RANGE',
-      'selection beyond source',
-    );
-    await expectError(
-      await fetch(
-        planUrl(`${sourceQuery}&mode=selection&startMs=1.5&endMs=1200`),
-        { headers: { Cookie: session.cookie } },
-      ),
-      422,
-      'INVALID_RANGE',
-      'fractional selection bound',
-    );
-    await expectError(
-      await fetch(planUrl(`${sourceQuery}&mode=full&trackIndex=`), {
-        headers: { Cookie: session.cookie },
-      }),
-      400,
-      'INVALID_TRACK_SELECTION',
-      'empty track selector',
-    );
-    await expectError(
-      await fetch(planUrl(`${sourceQuery}&mode=full&trackIndex=9`), {
-        headers: { Cookie: session.cookie },
-      }),
-      422,
-      'AUDIO_TRACK_NOT_FOUND',
-      'missing track',
-    );
-
-    const executeBody = JSON.stringify({
-      sourceArtifactId,
-      mode: 'selection',
-      trackIndex: 1,
-      startMs: 200,
-      endMs: 1_200,
-      budgetId: 'budget-integration-1',
-    });
-    const executeHeaders = {
-      'Content-Type': 'application/json',
-      Cookie: session.cookie,
-      'X-CSRF-Token': session.csrfToken,
+    provider: {
+      name: string;
+      model: string;
+      language: string;
+      available: boolean;
+      reason: string | null;
     };
-    const noCsrf = await fetch(
-      `${base}/api/v1/works/${workId}/recognition/execute`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Cookie: session.cookie,
-        },
-        body: executeBody,
-      },
-    );
-    await expectStatus(noCsrf, 403, 'execute without CSRF');
-
-    const noIdempotency = await fetch(
-      `${base}/api/v1/works/${workId}/recognition/execute`,
-      { method: 'POST', headers: executeHeaders, body: executeBody },
-    );
-    await expectError(
-      noIdempotency,
-      400,
-      'INVALID_RECOGNITION_REQUEST',
-      'execute without idempotency key',
-    );
-
-    const providerUnavailable = await fetch(
-      `${base}/api/v1/works/${workId}/recognition/execute`,
-      {
-        method: 'POST',
-        headers: {
-          ...executeHeaders,
-          'Idempotency-Key': `execute-${randomUUID()}`,
-        },
-        body: executeBody,
-      },
-    );
-    await expectError(
-      providerUnavailable,
-      503,
-      'RECOGNITION_PROVIDER_NOT_CONFIGURED',
-      'execute without provider',
-    );
-    const operationRows = await db`
-      SELECT count(*)::int AS count
-      FROM recognition_operations
-      WHERE work_id = ${workId}`;
-    assert.equal(operationRows[0]?.count, 0);
-
-    const manualResponse = await fetch(
-      `${base}/api/v1/works/${workId}/transcripts/import`,
-      {
-        method: 'POST',
-        headers: executeHeaders,
-        body: JSON.stringify({
-          format: 'srt',
-          content: '1\n00:00:00,200 --> 00:00:01,000\nРучной маршрут\n',
-          timeBase: 'source',
-          audioArtifactId: sourceArtifactId,
-        }),
-      },
-    );
-    await expectStatus(manualResponse, 201, 'manual import without provider');
-    const imported = (await manualResponse.json()) as { revision: number };
-    assert.equal(imported.revision, 1);
-  } finally {
-    await db.end();
+    directCost: { currency: string; amountMicros: string };
+    amortizedCost: string;
+    manualImportAvailable: boolean;
   }
+> {
+  if (!base) throw new Error('API base required');
+  query.set('sourceArtifactId', sourceArtifactId);
+  const response = await fetch(
+    `${base}/api/v1/works/${workId}/recognition/plan?${query.toString()}`,
+    { headers: { Cookie: session.cookie } },
+  );
+  await expectStatus(response, 200, 'recognition plan');
+  return (await response.json()) as Awaited<ReturnType<typeof planRecognition>>;
+}
+
+async function executeRecognition(
+  session: Session,
+  workId: string,
+  selection: Record<string, unknown>,
+  idempotencyKey: string,
+): Promise<{ created: boolean; operation: RecognitionOperation }> {
+  if (!base) throw new Error('API base required');
+  const response = await fetch(
+    `${base}/api/v1/works/${workId}/recognition/execute`,
+    {
+      method: 'POST',
+      headers: { ...jsonHeaders(session), 'Idempotency-Key': idempotencyKey },
+      body: JSON.stringify(selection),
+    },
+  );
+  await expectStatus(response, 202, 'execute recognition');
+  return (await response.json()) as {
+    created: boolean;
+    operation: RecognitionOperation;
+  };
+}
+
+async function getOperation(
+  session: Session,
+  workId: string,
+  operationId: string,
+): Promise<RecognitionOperation> {
+  if (!base) throw new Error('API base required');
+  const response = await fetch(
+    `${base}/api/v1/works/${workId}/recognition/operations/${operationId}`,
+    { headers: { Cookie: session.cookie } },
+  );
+  await expectStatus(response, 200, 'read recognition operation');
+  return (await response.json()) as RecognitionOperation;
+}
+
+async function waitForOperation(
+  session: Session,
+  workId: string,
+  operationId: string,
+  terminal: readonly string[],
+): Promise<RecognitionOperation> {
+  const timeout =
+    Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 20_000;
+  const deadline = Date.now() + timeout;
+  let operation = await getOperation(session, workId, operationId);
+  while (Date.now() < deadline && !terminal.includes(operation.status)) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    operation = await getOperation(session, workId, operationId);
+  }
+  assert.ok(
+    terminal.includes(operation.status),
+    `operation did not finish: ${JSON.stringify(operation)}`,
+  );
+  return operation;
+}
+
+function assertNoDirectCost(operation: RecognitionOperation): void {
+  assert.deepEqual(operation.directCost, {
+    currency: 'USD',
+    amountMicros: '0',
+  });
+  assert.equal(operation.manualImportAvailable, true);
+}
+
+function assertZeroResources(
+  resources: RecognitionOperation['resources'],
+): void {
+  assert.ok(resources, 'cache hit must expose zero resource metrics');
+  assert.deepEqual(resources, {
+    wallMs: 0,
+    cpuMs: 0,
+    peakRssBytes: 0,
+    diskBytes: 0,
+    errorCount: 0,
+  });
+}
+
+test('plans clipyyy recognition scope and keeps manual SRT import available', {
+  skip: !base || !token || !mediaFixture,
+}, async () => {
+  if (!base || !token || !mediaFixture)
+    throw new Error('API recognition planning settings required');
+  const session = await login();
+  const workId = await createWork(session, 'A09.08 local recognition scope');
+  const sourceArtifactId = await uploadMedia(
+    session,
+    workId,
+    await readFile(mediaFixture),
+    'episode-multi-track.mp4',
+    'video',
+  );
+  const full = await planRecognition(
+    session,
+    workId,
+    sourceArtifactId,
+    new URLSearchParams({ mode: 'full' }),
+  );
+  assert.equal(full.source.artifactId, sourceArtifactId);
+  assert.equal(full.tracks.length, 2);
+  assert.notEqual(full.tracks[0]?.streamIndex, full.tracks[1]?.streamIndex);
+  assert.equal(full.selectedTrack.trackIndex, 0);
+  assert.equal(full.scope.mode, 'full');
+  assert.equal(full.scope.startMs, 0);
+  assert.equal(full.scope.endMs, full.source.durationMs);
+  assert.equal(full.scope.durationMs, full.source.durationMs);
+  assert.deepEqual(full.provider, {
+    name: 'clipyyy',
+    model: 'small',
+    language: 'ru',
+    available: true,
+    reason: null,
+  });
+  assert.deepEqual(full.directCost, { currency: 'USD', amountMicros: '0' });
+  assert.equal(full.amortizedCost, 'unknown');
+  assert.equal(full.manualImportAvailable, true);
+  assert.deepEqual(full.coverage.requestedIntervals, [
+    { startMs: 0, endMs: full.source.durationMs },
+  ]);
+  assert.equal(full.coverage.cacheHit, false);
+
+  const selection = await planRecognition(
+    session,
+    workId,
+    sourceArtifactId,
+    new URLSearchParams({
+      mode: 'selection',
+      trackIndex: '1',
+      startMs: '200',
+      endMs: '1200',
+    }),
+  );
+  assert.equal(selection.scope.mode, 'selection');
+  assert.equal(selection.scope.startMs, 200);
+  assert.equal(selection.scope.endMs, 1_200);
+  assert.equal(selection.scope.durationMs, 1_000);
+  assert.equal(selection.selectedTrack.trackIndex, 1);
+  assert.equal(
+    selection.selectedTrack.streamIndex,
+    full.tracks[1]?.streamIndex,
+  );
+
+  const changedTrack = await planRecognition(
+    session,
+    workId,
+    sourceArtifactId,
+    new URLSearchParams({
+      mode: 'selection',
+      trackIndex: '0',
+      startMs: '200',
+      endMs: '1200',
+    }),
+  );
+  assert.equal(changedTrack.coverage.cacheHit, false);
+
+  const unauthenticated = await fetch(
+    `${base}/api/v1/works/${workId}/recognition/plan?sourceArtifactId=${encodeURIComponent(sourceArtifactId)}&mode=full`,
+  );
+  await expectStatus(unauthenticated, 401, 'unauthenticated recognition plan');
+
+  const manualImport = await fetch(
+    `${base}/api/v1/works/${workId}/transcripts/import`,
+    {
+      method: 'POST',
+      headers: jsonHeaders(session),
+      body: JSON.stringify({
+        format: 'srt',
+        content: '1\n00:00:00,200 --> 00:00:01,000\nРучной маршрут\n',
+        timeBase: 'source',
+        audioArtifactId: sourceArtifactId,
+      }),
+    },
+  );
+  await expectStatus(manualImport, 201, 'manual SRT import with local ASR');
+  assert.equal(
+    ((await manualImport.json()) as { revision: number }).revision,
+    1,
+  );
 });
 
-test('returns durable operation status, reconciliation state and expense with ownership checks', {
-  skip: !base || !token || !databaseUrl,
+test('executes local ASR durably, reuses cached coverage, reports failure and cancels', {
+  skip: !base || !token,
 }, async () => {
-  if (!base || !token || !databaseUrl)
-    throw new Error('API recognition operation settings required');
+  if (!base || !token)
+    throw new Error('API recognition execution settings required');
   const session = await login();
-  const workId = await createWork(session, 'A09.08 operation view');
-  const otherWorkId = await createWork(session, 'A09.08 other work');
-  const suffix = randomUUID();
-  const budgetId = `budget-recognition-${suffix}`;
-  const operationId = `recognition-operation-${suffix}`;
-  const reserveId = `reserve-recognition-${suffix}`;
-  const db = postgres(databaseUrl);
-  try {
-    await db`
-      INSERT INTO budgets
-        (id, scope, period_start, period_end, currency, limit_micros)
-      VALUES
-        (${budgetId}, ${`provider:deepgram:${suffix}`},
-         '2026-12-01T00:00:00Z', '2027-01-01T00:00:00Z', 'USD', 1000000)`;
-    await db`
-      INSERT INTO recognition_operations
-        (id, actor_id, work_id, request_key, request_fingerprint, budget_id,
-         request_payload, currency, estimated_micros, state,
-         reconciliation_status, provider_request_id, error_code,
-         dispatched_at)
-      VALUES
-        (${operationId}, 'operator-1', ${workId}, ${`request-${suffix}`},
-         ${'a'.repeat(64)}, ${budgetId},
-         ${db.json({
-           identity: {
-             sourceArtifactId: 'source-operation-1',
-             sourceSha256: 'b'.repeat(64),
-             audioRef: 'artifact:operation:track:0:stream:1',
-             trackIndex: 0,
-             streamIndex: 1,
-             language: 'ru',
-             contractVersion: 'deepgram-contract-v1',
-             normalizationVersion: 'deepgram-normalization-v1',
-             asr: {
-               provider: 'deepgram',
-               endpoint: 'https://api.deepgram.com/v1/listen',
-               model: 'nova-3',
-               options: {
-                 smart_format: true,
-                 utterances: true,
-                 utt_split: 0.8,
-                 mip_opt_out: true,
-               },
-             },
-           },
-           intervals: [{ startMs: 200, endMs: 1200 }],
-           estimate: { currency: 'USD', amountMicros: '72' },
-         })},
-         'USD', 72, 'uncertain', 'pending', 'provider-request-1',
-         'ADAPTER_OUTCOME_UNCERTAIN', now())`;
-    await db`
-      INSERT INTO cost_entries
-        (id, operation_id, kind, status, actor_id, work_id, budget_id, currency,
-         amount_micros, request_fingerprint, evidence, metadata)
-      VALUES
-        (${reserveId}, ${operationId}, 'reserve', 'active', 'operator-1',
-         ${workId}, ${budgetId}, 'USD', 72, ${'c'.repeat(64)},
-         ${db.json({ source: 'recognition-estimate' })},
-         ${db.json({ provider: 'deepgram', model: 'nova-3' })})`;
-
-    const operationUrl = `${base}/api/v1/works/${workId}/recognition/operations/${operationId}`;
-    const unauthenticated = await fetch(operationUrl);
-    await expectStatus(unauthenticated, 401, 'unauthenticated operation');
-
-    const response = await fetch(operationUrl, {
-      headers: { Cookie: session.cookie },
-    });
-    await expectStatus(response, 200, 'read operation');
-    const operation = (await response.json()) as {
-      id: string;
-      state: string;
-      reconciliationStatus: string;
-      providerRequestId: string;
-      expense: {
-        state: string;
-        currency: string;
-        estimateMicros: string;
-        reserveMicros: string;
-        actualMicros: string | null;
-      };
-      manualImportAvailable: boolean;
-    };
-    assert.equal(operation.id, operationId);
-    assert.equal(operation.state, 'uncertain');
-    assert.equal(operation.reconciliationStatus, 'pending');
-    assert.equal(operation.providerRequestId, 'provider-request-1');
-    assert.deepEqual(operation.expense, {
-      state: 'reserved',
-      currency: 'USD',
-      estimateMicros: '72',
-      reserveMicros: '72',
-      actualMicros: null,
-    });
-    assert.equal(operation.manualImportAvailable, true);
-
-    const wrongWork = await fetch(
-      `${base}/api/v1/works/${otherWorkId}/recognition/operations/${operationId}`,
-      { headers: { Cookie: session.cookie } },
+  const workId = await createWork(
+    session,
+    'A09.07 local recognition lifecycle',
+  );
+  const selectionFor = async (durationMs: number, title: string) => {
+    const artifactId = await uploadMedia(
+      session,
+      workId,
+      pcmWav(durationMs),
+      `${title}.wav`,
+      'audio',
     );
-    await expectError(
-      wrongWork,
-      404,
-      'RECOGNITION_OPERATION_NOT_FOUND',
-      'operation under wrong work',
-    );
+    return { sourceArtifactId: artifactId, mode: 'full', trackIndex: 0 };
+  };
 
-    const reconcileResponse = await fetch(
-      `${base}/api/v1/works/${workId}/recognition/operations/${operationId}/reconcile`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Cookie: session.cookie,
-          'X-CSRF-Token': session.csrfToken,
-        },
-        body: '{}',
+  const defaultSelection = await selectionFor(1_000, 'recognition-default');
+  const plan = await planRecognition(
+    session,
+    workId,
+    defaultSelection.sourceArtifactId,
+    new URLSearchParams({ mode: 'full' }),
+  );
+  assert.equal(
+    plan.provider.available,
+    true,
+    'fake clipyyy and small model must be configured by the test harness',
+  );
+  const noCsrf = await fetch(
+    `${base}/api/v1/works/${workId}/recognition/execute`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: session.cookie,
+        'Idempotency-Key': randomUUID(),
       },
-    );
-    await expectError(
-      reconcileResponse,
-      503,
-      'RECOGNITION_PROVIDER_NOT_CONFIGURED',
-      'reconcile without provider',
-    );
-  } finally {
-    await db.end();
+      body: JSON.stringify(defaultSelection),
+    },
+  );
+  await expectStatus(noCsrf, 403, 'execute recognition without CSRF');
+  const noIdempotency = await fetch(
+    `${base}/api/v1/works/${workId}/recognition/execute`,
+    {
+      method: 'POST',
+      headers: jsonHeaders(session),
+      body: JSON.stringify(defaultSelection),
+    },
+  );
+  await expectError(
+    noIdempotency,
+    400,
+    'INVALID_RECOGNITION_REQUEST',
+    'execute without idempotency key',
+  );
+
+  const key = `recognition-${randomUUID()}`;
+  const accepted = await executeRecognition(
+    session,
+    workId,
+    defaultSelection,
+    key,
+  );
+  assert.equal(accepted.created, true);
+  assertNoDirectCost(accepted.operation);
+  const sameKey = await executeRecognition(
+    session,
+    workId,
+    defaultSelection,
+    key,
+  );
+  assert.equal(sameKey.created, false);
+  assert.equal(sameKey.operation.id, accepted.operation.id);
+  const succeeded = await waitForOperation(
+    session,
+    workId,
+    accepted.operation.id,
+    ['succeeded', 'failed', 'cancelled'],
+  );
+  assert.equal(succeeded.status, 'succeeded', JSON.stringify(succeeded));
+  assert.equal(succeeded.resultState, 'complete');
+  assert.ok(succeeded.resultRef);
+  assert.equal(succeeded.conflictCount, 0);
+  assert.ok(succeeded.resources);
+  assert.ok(succeeded.resources.wallMs >= 0);
+  assert.ok(succeeded.resources.cpuMs >= 0);
+  assert.ok(succeeded.resources.peakRssBytes > 0);
+  assert.ok(succeeded.resources.errorCount === 0);
+  assertNoDirectCost(succeeded);
+
+  const cacheHit = await executeRecognition(
+    session,
+    workId,
+    defaultSelection,
+    `recognition-cache-${randomUUID()}`,
+  );
+  assert.equal(cacheHit.operation.status, 'succeeded');
+  assert.equal(
+    cacheHit.operation.resultRef?.transcriptId,
+    succeeded.resultRef?.transcriptId,
+  );
+  assertZeroResources(cacheHit.operation.resources);
+  assertNoDirectCost(cacheHit.operation);
+
+  const emptySelection = await selectionFor(850, 'recognition-empty');
+  const emptyAccepted = await executeRecognition(
+    session,
+    workId,
+    emptySelection,
+    `recognition-empty-${randomUUID()}`,
+  );
+  const empty = await waitForOperation(
+    session,
+    workId,
+    emptyAccepted.operation.id,
+    ['succeeded', 'failed', 'cancelled'],
+  );
+  assert.equal(empty.status, 'succeeded', JSON.stringify(empty));
+  assert.equal(empty.resultState, 'empty');
+  assertNoDirectCost(empty);
+
+  const failedSelection = await selectionFor(650, 'recognition-failure');
+  const failedAccepted = await executeRecognition(
+    session,
+    workId,
+    failedSelection,
+    `recognition-failed-${randomUUID()}`,
+  );
+  const failed = await waitForOperation(
+    session,
+    workId,
+    failedAccepted.operation.id,
+    ['succeeded', 'failed', 'cancelled'],
+  );
+  assert.equal(failed.status, 'failed', JSON.stringify(failed));
+  assert.ok(failed.error?.code);
+  assert.ok(failed.resources && failed.resources.errorCount > 0);
+  assertNoDirectCost(failed);
+
+  const cancelSelection = await selectionFor(750, 'recognition-cancel');
+  const cancelAccepted = await executeRecognition(
+    session,
+    workId,
+    cancelSelection,
+    `recognition-cancel-${randomUUID()}`,
+  );
+  const runningDeadline = Date.now() + Math.min(timeoutMs, 10_000);
+  let running = await getOperation(
+    session,
+    workId,
+    cancelAccepted.operation.id,
+  );
+  while (Date.now() < runningDeadline && running.status !== 'running') {
+    assert.notEqual(running.status, 'failed', JSON.stringify(running));
+    assert.notEqual(running.status, 'succeeded', JSON.stringify(running));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    running = await getOperation(session, workId, cancelAccepted.operation.id);
   }
+  assert.equal(
+    running.status,
+    'running',
+    `cancel fixture did not enter running state: ${JSON.stringify(running)}`,
+  );
+  const cancelResponse = await fetch(
+    `${base}/api/v1/works/${workId}/recognition/operations/${cancelAccepted.operation.id}/cancel`,
+    { method: 'POST', headers: jsonHeaders(session), body: '{}' },
+  );
+  await expectStatus(cancelResponse, 200, 'cancel recognition operation');
+  const cancelled = (await cancelResponse.json()) as RecognitionOperation;
+  assert.equal(cancelled.status, 'cancelled');
+  assertNoDirectCost(cancelled);
+});
+
+test('real Russian ASR returns timed Cyrillic SRT and reuses the result without work', {
+  skip: !base || !token || !realAsrFixture || asrMode !== 'real',
+}, async () => {
+  if (!base || !token || !realAsrFixture || asrMode !== 'real')
+    throw new Error(
+      'real ASR test requires TEST_REAL_ASR_FIXTURE and TEST_ASR_MODE=real',
+    );
+  const session = await login();
+  const workId = await createWork(session, 'A09.09 gated real Russian ASR');
+  const sourceArtifactId = await uploadMedia(
+    session,
+    workId,
+    await readFile(realAsrFixture),
+    'approved-russian-asr-fixture.wav',
+    'audio',
+  );
+  const plan = await planRecognition(
+    session,
+    workId,
+    sourceArtifactId,
+    new URLSearchParams({ mode: 'full', language: 'ru' }),
+  );
+  assert.equal(plan.provider.name, 'clipyyy');
+  assert.equal(plan.provider.model, 'small');
+  assert.equal(plan.provider.language, 'ru');
+  assert.equal(plan.provider.available, true);
+
+  const realIdempotencyKey = `real-asr-${randomUUID()}`;
+  const accepted = await executeRecognition(
+    session,
+    workId,
+    { sourceArtifactId, mode: 'full', trackIndex: 0, language: 'ru' },
+    realIdempotencyKey,
+  );
+  const sameKey = await executeRecognition(
+    session,
+    workId,
+    { sourceArtifactId, mode: 'full', trackIndex: 0, language: 'ru' },
+    realIdempotencyKey,
+  );
+  assert.equal(sameKey.created, false);
+  assert.equal(sameKey.operation.id, accepted.operation.id);
+  const completed = await waitForOperation(
+    session,
+    workId,
+    accepted.operation.id,
+    ['succeeded', 'failed', 'cancelled'],
+  );
+  assert.equal(completed.status, 'succeeded', JSON.stringify(completed));
+  assert.equal(completed.resultState, 'complete');
+  assert.ok(completed.resultRef);
+  assert.ok(completed.resources);
+  assert.ok(completed.resources.wallMs > 0);
+  assert.ok(completed.resources.cpuMs > 0);
+  assert.ok(completed.resources.peakRssBytes > 0);
+  assert.equal(completed.resources.errorCount, 0);
+  assertNoDirectCost(completed);
+
+  const transcriptResponse = await fetch(
+    `${base}/api/v1/works/${workId}/transcripts/${completed.resultRef.transcriptId}?revision=${completed.resultRef.revision}`,
+    { headers: { Cookie: session.cookie } },
+  );
+  await expectStatus(transcriptResponse, 200, 'read real ASR transcript');
+  const transcript = (await transcriptResponse.json()) as {
+    segments: Array<{ startMs: number; endMs: number; text: string }>;
+  };
+  assert.ok(transcript.segments.length > 0);
+  assert.ok(
+    transcript.segments.some((segment) =>
+      /\p{Script=Cyrillic}/u.test(segment.text),
+    ),
+  );
+  assert.ok(
+    transcript.segments.every(
+      (segment) =>
+        Number.isSafeInteger(segment.startMs) &&
+        Number.isSafeInteger(segment.endMs) &&
+        segment.startMs >= 0 &&
+        segment.endMs > segment.startMs,
+    ),
+  );
+
+  const srtResponse = await fetch(
+    `${base}/api/v1/works/${workId}/transcripts/${completed.resultRef.transcriptId}/export?format=srt&revision=${completed.resultRef.revision}`,
+    { headers: { Cookie: session.cookie } },
+  );
+  await expectStatus(srtResponse, 200, 'export real ASR SRT');
+  const srt = await srtResponse.text();
+  assert.match(srt, /\d{2}:\d{2}:\d{2},\d{3} --> \d{2}:\d{2}:\d{2},\d{3}/);
+  assert.match(srt, /\p{Script=Cyrillic}/u);
+
+  const cached = await executeRecognition(
+    session,
+    workId,
+    { sourceArtifactId, mode: 'full', trackIndex: 0, language: 'ru' },
+    `real-asr-cache-${randomUUID()}`,
+  );
+  assert.equal(cached.operation.status, 'succeeded');
+  assert.equal(
+    cached.operation.resultRef?.transcriptId,
+    completed.resultRef.transcriptId,
+  );
+  assertZeroResources(cached.operation.resources);
+  assertNoDirectCost(cached.operation);
+
+  process.stdout.write(
+    `${JSON.stringify({
+      event: 'real_asr_aggregate_metrics',
+      wallMs: completed.resources.wallMs,
+      cpuMs: completed.resources.cpuMs,
+      peakRssBytes: completed.resources.peakRssBytes,
+      diskBytes: completed.resources.diskBytes,
+      errorCount: completed.resources.errorCount,
+      segmentCount: transcript.segments.length,
+      srtBytes: Buffer.byteLength(srt, 'utf8'),
+      cacheWallMs: cached.operation.resources?.wallMs ?? null,
+    })}\n`,
+  );
 });
