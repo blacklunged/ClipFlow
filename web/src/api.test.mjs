@@ -5,6 +5,7 @@ import {
   formatBytes,
   HighlightConflictError,
   manualStep,
+  TranscriptConflictError,
   uploadPercent,
 } from './api.ts';
 
@@ -664,4 +665,103 @@ test('exact frame client exposes the server timestamp and image bytes', async ()
   assert.equal(frame.totalFrames, 5);
   assert.equal(frame.cached, true);
   assert.equal(frame.blob.size, 4);
+});
+
+test('transcript client imports, edits, exports and recovers conflicts', async () => {
+  const original = {
+    id: 'transcript-1',
+    revision: 1,
+    audioArtifactId: 'audio-1',
+    timeBase: 'source',
+    segments: [{ startMs: 100, endMs: 900, text: 'Привет, мир!' }],
+  };
+  const updated = {
+    ...original,
+    revision: 2,
+    segments: [
+      { startMs: 100, endMs: 500, text: 'Привет,' },
+      { startMs: 500, endMs: 900, text: 'мир!' },
+    ],
+  };
+  const calls = [];
+  const api = new ClipFlowApi(async (path, init) => {
+    calls.push({ path, init });
+    if (path.endsWith('/transcripts') && init.method === 'GET')
+      return Response.json([original]);
+    if (path.endsWith('/transcripts/import') && init.method === 'POST')
+      return Response.json(original, { status: 201 });
+    if (path.endsWith('/transcripts/transcript-1') && init.method === 'PATCH')
+      return Response.json(updated);
+    if (path.includes('/transcripts/transcript-1/export?'))
+      return new Response('1\n00:00:00,100 --> 00:00:00,900\nПривет, мир!\n', {
+        headers: {
+          'Content-Disposition':
+            "attachment; filename*=UTF-8''%D1%82%D0%B8%D1%82%D1%80%D1%8B.srt",
+        },
+      });
+    throw new Error(`unexpected ${init.method} ${path}`);
+  });
+
+  assert.deepEqual(await api.listTranscripts('work/1'), [original]);
+  assert.deepEqual(
+    await api.importTranscript(
+      'work/1',
+      {
+        format: 'srt',
+        content: 'Привет, мир!',
+        timeBase: 'source',
+        audioArtifactId: 'audio-1',
+      },
+      'csrf-1',
+    ),
+    original,
+  );
+  assert.deepEqual(
+    await api.updateTranscript(
+      'work/1',
+      'transcript-1',
+      { expectedRevision: 1, segments: updated.segments },
+      'csrf-1',
+    ),
+    updated,
+  );
+  const exported = await api.exportTranscript('work/1', 'transcript-1', 'srt', {
+    revision: 1,
+    startMs: 0,
+    endMs: 1_000,
+  });
+  assert.equal(exported.filename, 'титры.srt');
+  assert.match(exported.content, /Привет, мир!/);
+  assert.equal(
+    calls[2].path,
+    '/api/v1/works/work%2F1/transcripts/transcript-1',
+  );
+  assert.equal(calls[2].init.headers['X-CSRF-Token'], 'csrf-1');
+  assert.equal(
+    calls[3].path,
+    '/api/v1/works/work%2F1/transcripts/transcript-1/export?format=srt&revision=1&startMs=0&endMs=1000',
+  );
+
+  const conflicting = new ClipFlowApi(async () =>
+    Response.json(
+      {
+        code: 'TRANSCRIPT_REVISION_CONFLICT',
+        currentRevision: 3,
+        current: { ...updated, revision: 3 },
+      },
+      { status: 409 },
+    ),
+  );
+  await assert.rejects(
+    conflicting.updateTranscript(
+      'work-1',
+      'transcript-1',
+      { expectedRevision: 2, segments: updated.segments },
+      'csrf-1',
+    ),
+    (error) =>
+      error instanceof TranscriptConflictError &&
+      error.currentRevision === 3 &&
+      error.current.revision === 3,
+  );
 });

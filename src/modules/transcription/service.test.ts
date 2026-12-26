@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import type { ManualResult, WorkView } from '../pipeline/work.js';
 import { RevisionConflict } from '../pipeline/work.js';
 import type { ArtifactWithLink } from '../sources/work-artifacts.js';
+import { TranscriptionError } from './errors.js';
 import { TranscriptionService } from './service.js';
 
 const checksum = 'a'.repeat(64);
@@ -24,7 +25,7 @@ const source: ArtifactWithLink = {
     originRef: null,
     filename: 'video.mp4',
     actorId: 'operator-1',
-    metadata: {},
+    metadata: { probe: { durationMs: 180_000 } },
     createdAt: '2026-12-26T10:00:00.000Z',
   },
 };
@@ -111,6 +112,39 @@ test('imports a timed subtitle into an immutable work result', async () => {
   assert.equal(ass.format, 'ass');
   assert.match(ass.content, /Style: Caption,DejaVu Sans/);
   assert.match(ass.content, /Dialogue: 0,0:02:00\.00,0:02:02\.00/);
+  const split = [
+    { startMs: 120_000, endMs: 121_000, text: 'Привет,' },
+    { startMs: 121_000, endMs: 122_000, text: 'мир!' },
+  ];
+  const updated = await service.update('work-1', 'operator-1', 'transcript-1', {
+    expectedRevision: 1,
+    segments: split,
+  });
+  assert.equal(updated.revision, 2);
+  assert.deepEqual(updated.segments, split);
+  assert.deepEqual(
+    (await service.get('work-1', 'operator-1', 'transcript-1', 1)).segments,
+    [{ startMs: 120_000, endMs: 122_000, text: 'Привет, мир!' }],
+  );
+  await assert.rejects(
+    service.update('work-1', 'operator-1', 'transcript-1', {
+      expectedRevision: 1,
+      segments: split,
+    }),
+    (error: unknown) =>
+      error instanceof TranscriptionError &&
+      error.code === 'TRANSCRIPT_REVISION_CONFLICT' &&
+      error.details?.currentRevision === 2,
+  );
+  await assert.rejects(
+    service.update('work-1', 'operator-1', 'transcript-1', {
+      expectedRevision: 2,
+      segments: [{ startMs: 179_000, endMs: 181_000, text: 'За границей' }],
+    }),
+    (error: unknown) =>
+      error instanceof TranscriptionError &&
+      error.code === 'INVALID_TIME_RANGE',
+  );
   await assert.rejects(
     service.export('work-1', 'operator-1', 'transcript-1', 'vtt'),
     /INVALID_TRANSCRIPT_EXPORT/,

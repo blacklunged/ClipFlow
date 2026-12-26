@@ -22,6 +22,7 @@ import {
   type TranscriptImportFormat,
   type TranscriptSegment,
   type TranscriptTimeBase,
+  validateTranscriptSegments,
 } from './importers.js';
 
 export interface TranscriptView {
@@ -94,6 +95,15 @@ function inputRef(file: ArtifactWithLink) {
     id: file.artifact.id,
     checksum: { algorithm: 'sha256', hex: file.artifact.sha256 },
   };
+}
+
+function sourceDurationMs(file: ArtifactWithLink): number | null {
+  const probe = file.link.metadata.probe;
+  if (!probe || typeof probe !== 'object' || Array.isArray(probe)) return null;
+  const durationMs = (probe as Record<string, unknown>).durationMs;
+  return Number.isSafeInteger(durationMs) && (durationMs as number) > 0
+    ? (durationMs as number)
+    : null;
 }
 
 export class TranscriptionService {
@@ -265,6 +275,101 @@ export class TranscriptionService {
       timeBase: 'source',
       segments,
     };
+  }
+
+  async update(
+    workId: string,
+    actorId: string,
+    transcriptId: string,
+    value: unknown,
+  ): Promise<TranscriptView> {
+    if (value === null || typeof value !== 'object' || Array.isArray(value))
+      throw new TranscriptionError('INVALID_TRANSCRIPT_UPDATE');
+    const input = value as Record<string, unknown>;
+    if (
+      Object.keys(input).some(
+        (key) => !['expectedRevision', 'segments'].includes(key),
+      ) ||
+      typeof input.expectedRevision !== 'number' ||
+      !Number.isSafeInteger(input.expectedRevision) ||
+      input.expectedRevision < 1 ||
+      !Array.isArray(input.segments)
+    )
+      throw new TranscriptionError('INVALID_TRANSCRIPT_UPDATE');
+    const expectedRevision = input.expectedRevision;
+    const segments = validateTranscriptSegments(input.segments);
+    const files = await this.links.list(workId, actorId);
+
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const work = await this.works.get(workId, actorId);
+      if (!work) throw new TranscriptionError('WORK_NOT_FOUND');
+      const current = await this.get(workId, actorId, transcriptId);
+      if (current.revision !== expectedRevision)
+        throw new TranscriptionError(
+          'TRANSCRIPT_REVISION_CONFLICT',
+          'expectedRevision',
+          { currentRevision: current.revision, current },
+        );
+      const source = files.find(
+        (item) => item.artifact.id === current.audioArtifactId,
+      );
+      if (!source) throw new TranscriptionError('SOURCE_NOT_FOUND');
+      const durationMs = sourceDurationMs(source);
+      const lastSegment = segments[segments.length - 1];
+      if (
+        durationMs !== null &&
+        lastSegment !== undefined &&
+        lastSegment.endMs > durationMs
+      )
+        throw new TranscriptionError(
+          'INVALID_TIME_RANGE',
+          `segments.${segments.length - 1}.endMs`,
+          { sourceDurationMs: durationMs },
+        );
+      const revision = current.revision + 1;
+      const result: ManualResult = {
+        id: transcriptId,
+        revision,
+        kind: 'transcript',
+        schemaVersion: 1,
+        actorId,
+        inputRefs: [inputRef(source)],
+        validationStatus: 'accepted',
+        payload: {
+          schemaVersion: 1,
+          kind: 'transcript',
+          id: transcriptId,
+          revision,
+          audioArtifactId: current.audioArtifactId,
+          timeBase: 'source',
+          segments,
+        },
+      };
+      try {
+        await this.works.addManualResult(
+          workId,
+          actorId,
+          work.revision,
+          result,
+        );
+        return {
+          id: transcriptId,
+          revision,
+          audioArtifactId: current.audioArtifactId,
+          timeBase: 'source',
+          segments,
+        };
+      } catch (error) {
+        if (error instanceof RevisionConflict && attempt < 2) continue;
+        throw new TranscriptionError(
+          'TRANSCRIPT_REVISION_CONFLICT',
+          'expectedRevision',
+          { currentRevision: current.revision, current },
+          { cause: error },
+        );
+      }
+    }
+    throw new TranscriptionError('TRANSCRIPT_REVISION_CONFLICT');
   }
 
   private async append(

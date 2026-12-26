@@ -17,6 +17,7 @@ import {
   type WorkView,
 } from './api.js';
 import { HighlightEditor } from './HighlightEditor.js';
+import { TranscriptEditor } from './TranscriptEditor.js';
 
 const api = new ClipFlowApi();
 const PRIMARY_MODEL = 'moonshotai/kimi-k3.1-pro';
@@ -1048,6 +1049,21 @@ export function App() {
           </div>
         )}
       </section>
+      {work && session && (
+        <section className="panel captions-panel">
+          <h2>Реплики и титры</h2>
+          <p className="meta">
+            Импорт SRT, VTT и JSON без ASR. Правка создаёт новую редакцию,
+            прежняя остаётся в истории.
+          </p>
+          <TranscriptEditor
+            key={work.id}
+            workId={work.id}
+            csrfToken={session.csrfToken}
+            artifacts={artifacts}
+          />
+        </section>
+      )}
       {work && session && (
         <section className="panel highlights-panel">
           <h2>Разметка сцен</h2>

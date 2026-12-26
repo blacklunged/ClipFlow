@@ -540,6 +540,21 @@ class WorksController {
     }
   }
 
+  @Patch(':id/transcripts/:transcriptId')
+  async updateTranscript(
+    @Req() request: IncomingMessage,
+    @Param('id') id: string,
+    @Param('transcriptId') transcriptId: string,
+    @Body() body: unknown,
+  ) {
+    const { actorId } = this.session.require(request, true);
+    try {
+      return await this.transcripts.update(id, actorId, transcriptId, body);
+    } catch (error) {
+      mapDomainError(error);
+    }
+  }
+
   @Get(':id/transcripts/:transcriptId/export')
   async exportTranscript(
     @Req() request: IncomingMessage,

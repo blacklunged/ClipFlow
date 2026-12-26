@@ -225,6 +225,39 @@ export interface HighlightCollectionView {
   selections: HighlightSelectionInput[];
 }
 
+export interface TranscriptSegmentView {
+  startMs: number;
+  endMs: number;
+  text: string;
+}
+
+export interface TranscriptView {
+  id: string;
+  revision: number;
+  audioArtifactId: string;
+  timeBase: 'source';
+  segments: TranscriptSegmentView[];
+}
+
+export interface TranscriptImportInput {
+  format: 'srt' | 'vtt' | 'json';
+  content: string;
+  timeBase: 'source' | 'fragment';
+  fragmentStartMs?: number;
+  audioArtifactId: string;
+}
+
+export interface TranscriptUpdateInput {
+  expectedRevision: number;
+  segments: TranscriptSegmentView[];
+}
+
+export interface TranscriptExportView {
+  format: 'srt' | 'ass';
+  content: string;
+  filename: string;
+}
+
 export interface HighlightCreateInput {
   sourceArtifactId?: string | null;
   sourceDurationMs?: number;
@@ -254,6 +287,18 @@ export class HighlightConflictError extends Error {
   constructor(currentRevision: number, current: HighlightSceneView) {
     super('Сцена уже изменена. Локальная версия будет сохранена копией.');
     this.name = 'HighlightConflictError';
+    this.currentRevision = currentRevision;
+    this.current = current;
+  }
+}
+
+export class TranscriptConflictError extends Error {
+  readonly currentRevision: number;
+  readonly current: TranscriptView;
+
+  constructor(currentRevision: number, current: TranscriptView) {
+    super('Реплики уже изменены. Получите актуальную редакцию и повторите.');
+    this.name = 'TranscriptConflictError';
     this.currentRevision = currentRevision;
     this.current = current;
   }
@@ -373,6 +418,19 @@ export class ClipFlowApi {
       )
         throw new RenderQualityError(error.quality as Mp4QualityReport);
       if (error && typeof error === 'object') {
+        if (
+          'code' in error &&
+          error.code === 'TRANSCRIPT_REVISION_CONFLICT' &&
+          'currentRevision' in error &&
+          typeof error.currentRevision === 'number' &&
+          'current' in error &&
+          error.current !== null &&
+          typeof error.current === 'object'
+        )
+          throw new TranscriptConflictError(
+            error.currentRevision,
+            error.current as TranscriptView,
+          );
         if (
           'code' in error &&
           error.code === 'HIGHLIGHT_REVISION_CONFLICT' &&
@@ -495,6 +553,73 @@ export class ClipFlowApi {
         : { highlights: manifest, sourceArtifactId },
       csrfToken,
     );
+  }
+  listTranscripts(workId: string): Promise<TranscriptView[]> {
+    return this.json(`/works/${encodeURIComponent(workId)}/transcripts`, 'GET');
+  }
+  getTranscript(
+    workId: string,
+    transcriptId: string,
+    revision?: number,
+  ): Promise<TranscriptView> {
+    const query = revision === undefined ? '' : `?revision=${revision}`;
+    return this.json(
+      `/works/${encodeURIComponent(workId)}/transcripts/${encodeURIComponent(transcriptId)}${query}`,
+      'GET',
+    );
+  }
+  importTranscript(
+    workId: string,
+    input: TranscriptImportInput,
+    csrfToken: string,
+  ): Promise<TranscriptView> {
+    return this.json(
+      `/works/${encodeURIComponent(workId)}/transcripts/import`,
+      'POST',
+      input,
+      csrfToken,
+    );
+  }
+  updateTranscript(
+    workId: string,
+    transcriptId: string,
+    input: TranscriptUpdateInput,
+    csrfToken: string,
+  ): Promise<TranscriptView> {
+    return this.json(
+      `/works/${encodeURIComponent(workId)}/transcripts/${encodeURIComponent(transcriptId)}`,
+      'PATCH',
+      input,
+      csrfToken,
+    );
+  }
+  async exportTranscript(
+    workId: string,
+    transcriptId: string,
+    format: 'srt' | 'ass',
+    options: { revision?: number; startMs?: number; endMs?: number } = {},
+  ): Promise<TranscriptExportView> {
+    const query = new URLSearchParams({ format });
+    if (options.revision !== undefined)
+      query.set('revision', String(options.revision));
+    if (options.startMs !== undefined)
+      query.set('startMs', String(options.startMs));
+    if (options.endMs !== undefined) query.set('endMs', String(options.endMs));
+    const response = await this.send(
+      `/works/${encodeURIComponent(workId)}/transcripts/${encodeURIComponent(transcriptId)}/export?${query.toString()}`,
+      { method: 'GET' },
+    );
+    const disposition = response.headers.get('Content-Disposition') ?? '';
+    const encodedName = /filename\*=UTF-8''([^;]+)/i.exec(disposition)?.[1];
+    let filename = `transcript-${transcriptId}.${format}`;
+    if (encodedName) {
+      try {
+        filename = decodeURIComponent(encodedName);
+      } catch {
+        // Keep the fallback name when an upstream header is malformed.
+      }
+    }
+    return { format, content: await response.text(), filename };
   }
   async getHighlightFrame(
     workId: string,
