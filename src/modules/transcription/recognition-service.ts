@@ -37,6 +37,7 @@ import {
 const identifierLimit = 128;
 const providerRequestIdLimit = 256;
 const errorCodePattern = /^[A-Z][A-Z0-9_]{0,63}$/;
+export const DEFAULT_RECOGNITION_DISPATCH_TIMEOUT_MS = 5 * 60_000;
 
 export interface RecognitionServiceOptions {
   readonly operations: RecognitionOperationRepository;
@@ -45,6 +46,15 @@ export interface RecognitionServiceOptions {
   readonly transcription: Pick<TranscriptionService, 'import'>;
   readonly dispatch?: RecognitionDispatchPort;
   readonly reconciliation?: RecognitionReconciliationPort;
+  readonly dispatchTimeoutMs?: number;
+  readonly now?: () => Date;
+}
+
+function dispatchTimeoutMs(value: number | undefined): number {
+  const resolved = value ?? DEFAULT_RECOGNITION_DISPATCH_TIMEOUT_MS;
+  if (!Number.isSafeInteger(resolved) || resolved <= 0)
+    throw new RangeError('dispatchTimeoutMs must be a positive safe integer');
+  return resolved;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -235,7 +245,13 @@ function planFromLookup(
 }
 
 export class RecognitionService {
-  constructor(private readonly options: RecognitionServiceOptions) {}
+  private readonly dispatchTimeoutMs: number;
+  private readonly now: () => Date;
+
+  constructor(private readonly options: RecognitionServiceOptions) {
+    this.dispatchTimeoutMs = dispatchTimeoutMs(options.dispatchTimeoutMs);
+    this.now = options.now ?? (() => new Date());
+  }
 
   async plan(input: RecognitionPlanInput): Promise<RecognitionPlan> {
     const records = await this.options.cache.listRecords(input.identity);
@@ -284,11 +300,7 @@ export class RecognitionService {
     if (existing) {
       if (existing.requestFingerprint !== fingerprint)
         throw new RecognitionIdempotencyConflictError(existing.id);
-      if (existing.state === 'prepared')
-        return this.resumePrepared(existing, false);
-      if (existing.state === 'not_charged')
-        await this.ensureNotChargedReserveReleased(existing);
-      return this.reusedOperation(existing, false);
+      return this.existingOperation(existing, false);
     }
 
     const plan = await this.plan({
@@ -315,9 +327,7 @@ export class RecognitionService {
     const inserted = await this.options.operations.createPrepared(prepared);
     if (inserted.operation.requestFingerprint !== fingerprint)
       throw new RecognitionIdempotencyConflictError(inserted.operation.id);
-    if (inserted.operation.state !== 'prepared')
-      return this.reusedOperation(inserted.operation, inserted.created);
-    return this.resumePrepared(inserted.operation, inserted.created);
+    return this.existingOperation(inserted.operation, inserted.created);
   }
 
   async get(operationId: string): Promise<RecognitionOperationView> {
@@ -329,16 +339,21 @@ export class RecognitionService {
   }
 
   async reconcile(operationId: string): Promise<RecognitionOperationView> {
-    const operation = await this.options.operations.get(
+    let operation = await this.options.operations.get(
       requiredIdentifier(operationId, 'operationId'),
     );
     if (!operation)
       throw new RecognitionError('RECOGNITION_OPERATION_NOT_FOUND');
+    if (operation.state === 'dispatched')
+      operation = await this.recoverStaleDispatch(operation);
     if (
       operation.reconciliationStatus === 'completed' ||
       operation.reconciliationStatus === 'no_charge'
-    )
+    ) {
+      if (operation.state === 'not_charged')
+        await this.ensureNotChargedReserveReleased(operation);
       return this.view(operation);
+    }
     if (operation.state !== 'uncertain' && operation.state !== 'succeeded')
       throw new RecognitionError(
         'RECOGNITION_OPERATION_NOT_RECONCILABLE',
@@ -485,15 +500,17 @@ export class RecognitionService {
       const current = await this.options.operations.get(operation.id);
       if (!current)
         throw new RecognitionError('RECOGNITION_OPERATION_NOT_FOUND');
-      return this.reusedOperation(current, created);
+      return this.existingOperation(current, created);
     }
 
     let completion: CompleteRecognitionDispatchInput;
     let observedProviderRequestId: string | null = null;
     try {
-      const raw: unknown = await dispatch.dispatch(
-        this.dispatchCommand(claimed, claimed.request.intervals),
-      );
+      const dispatched = await this.dispatchWithTimeout(dispatch, claimed);
+      if (dispatched.kind === 'timeout')
+        throw new RecognitionAdapterError('ADAPTER_TIMEOUT');
+      if (dispatched.kind === 'error') throw dispatched.error;
+      const raw: unknown = dispatched.value;
       observedProviderRequestId = optionalProviderRequestId(
         isRecord(raw) ? raw.providerRequestId : undefined,
       );
@@ -535,10 +552,85 @@ export class RecognitionService {
     };
   }
 
+  private async existingOperation(
+    operation: RecognitionOperationRecord,
+    created: boolean,
+  ): Promise<RecognitionExecutionResult> {
+    if (operation.state === 'prepared')
+      return this.resumePrepared(operation, created);
+    if (operation.state === 'dispatched')
+      return this.reusedOperation(
+        await this.recoverStaleDispatch(operation),
+        created,
+      );
+    return this.reusedOperation(operation, created);
+  }
+
+  private async recoverStaleDispatch(
+    operation: RecognitionOperationRecord,
+  ): Promise<RecognitionOperationRecord> {
+    const staleBefore = new Date(this.now().getTime() - this.dispatchTimeoutMs);
+    const recovered = await this.options.operations.recoverStaleDispatch(
+      operation.id,
+      staleBefore,
+    );
+    if (recovered) return recovered;
+    const current = await this.options.operations.get(operation.id);
+    if (!current) throw new RecognitionError('RECOGNITION_OPERATION_NOT_FOUND');
+    return current;
+  }
+
+  private async dispatchWithTimeout(
+    dispatch: RecognitionDispatchPort,
+    operation: RecognitionOperationRecord,
+  ): Promise<
+    | { readonly kind: 'returned'; readonly value: unknown }
+    | { readonly kind: 'error'; readonly error: unknown }
+    | { readonly kind: 'timeout' }
+  > {
+    const controller = new AbortController();
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<{ readonly kind: 'timeout' }>((resolve) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+        resolve({ kind: 'timeout' });
+      }, this.dispatchTimeoutMs);
+    });
+    const dispatched = Promise.resolve()
+      .then(() =>
+        dispatch.dispatch(
+          this.dispatchCommand(
+            operation,
+            operation.request.intervals,
+            controller.signal,
+          ),
+        ),
+      )
+      .then(
+        (value) =>
+          timedOut
+            ? ({ kind: 'timeout' } as const)
+            : ({ kind: 'returned', value } as const),
+        (error) =>
+          timedOut
+            ? ({ kind: 'timeout' } as const)
+            : ({ kind: 'error', error } as const),
+      );
+    try {
+      return await Promise.race([dispatched, timeout]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
   private async reusedOperation(
     operation: RecognitionOperationRecord,
     created: boolean,
   ): Promise<RecognitionExecutionResult> {
+    if (operation.state === 'not_charged')
+      await this.ensureNotChargedReserveReleased(operation);
     return {
       kind: 'operation',
       operation: await this.view(operation),
@@ -599,6 +691,7 @@ export class RecognitionService {
   private dispatchCommand(
     operation: RecognitionOperationRecord,
     intervals: readonly TranscriptTimeRange[],
+    signal: AbortSignal,
   ): RecognitionDispatchCommand {
     return {
       operationId: operation.id,
@@ -607,6 +700,7 @@ export class RecognitionService {
       identity: operation.request.identity,
       intervals,
       estimate: operation.request.estimate,
+      signal,
     };
   }
 
@@ -702,14 +796,16 @@ export class RecognitionService {
     const reserveStatus = reserve?.status;
     const expenseState = actual
       ? 'charged'
-      : reserveStatus === 'released' || operation.state === 'not_charged'
-        ? 'released'
-        : reserveStatus === 'active'
-          ? 'reserved'
+      : reserveStatus === 'active'
+        ? 'reserved'
+        : reserveStatus === 'released'
+          ? 'released'
           : 'unknown';
-    const actualMicros =
-      actual?.amountMicros ??
-      (expenseState === 'released' ? 0n : operation.actualMicros);
+    const actualMicros = actual
+      ? actual.amountMicros
+      : expenseState === 'released'
+        ? 0n
+        : null;
     return {
       id: operation.id,
       actorId: operation.actorId,

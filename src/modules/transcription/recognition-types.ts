@@ -96,6 +96,10 @@ export interface RecognitionOperationRepository {
   claimDispatch(
     operationId: string,
   ): Promise<RecognitionOperationRecord | undefined>;
+  recoverStaleDispatch(
+    operationId: string,
+    staleBefore: Date,
+  ): Promise<RecognitionOperationRecord | undefined>;
   completeDispatch(
     input: CompleteRecognitionDispatchInput,
   ): Promise<RecognitionOperationRecord | undefined>;
@@ -144,6 +148,7 @@ export interface RecognitionDispatchCommand {
   readonly identity: TranscriptCacheIdentity;
   readonly intervals: readonly TranscriptTimeRange[];
   readonly estimate: RecognitionMoney;
+  readonly signal: AbortSignal;
 }
 
 export type RecognitionDispatchOutcome =

@@ -19,7 +19,10 @@ import {
   type RecognitionReconciliationOutcome,
   type RecognitionReconciliationPort,
 } from './recognition-types.js';
-import { RecognitionService } from './recognition-service.js';
+import {
+  DEFAULT_RECOGNITION_DISPATCH_TIMEOUT_MS,
+  RecognitionService,
+} from './recognition-service.js';
 import type { TranscriptCacheIdentity } from './cache-coverage.js';
 import type { TranscriptionService } from './service.js';
 
@@ -106,6 +109,7 @@ class MemoryCosts implements RecognitionCostPort {
   async release(input: Parameters<RecognitionCostPort['release']>[0]) {
     this.releaseCalls += 1;
     const reserve = this.reserves.get(input.operationId);
+    if (reserve?.status === 'released') return { reserve, reused: true };
     if (reserve?.status !== 'active') throw new Error('RESERVE_NOT_ACTIVE');
     reserve.status = 'released';
     return { reserve, reused: false };
@@ -125,6 +129,9 @@ class MemoryOperations implements RecognitionOperationRepository {
   createCalls = 0;
   failCreatePrepared = false;
   failNextClaimDispatch = false;
+  hideNextFindByRequest = false;
+
+  constructor(private readonly now: () => Date = () => new Date()) {}
 
   async createPrepared(operation: PreparedRecognitionOperation) {
     this.createCalls += 1;
@@ -158,6 +165,10 @@ class MemoryOperations implements RecognitionOperationRepository {
   }
 
   async findByRequest(actorId: string, requestKey: string) {
+    if (this.hideNextFindByRequest) {
+      this.hideNextFindByRequest = false;
+      return undefined;
+    }
     const record = this.byRequest.get(`${actorId}\0${requestKey}`);
     return record ? structuredClone(record) : undefined;
   }
@@ -175,8 +186,23 @@ class MemoryOperations implements RecognitionOperationRepository {
     const record = this.byId.get(operationId);
     if (record?.state !== 'prepared') return undefined;
     record.state = 'dispatched';
-    record.dispatchedAt = record.createdAt;
-    record.updatedAt = record.createdAt;
+    record.dispatchedAt = this.now().toISOString();
+    record.updatedAt = record.dispatchedAt;
+    return structuredClone(record);
+  }
+
+  async recoverStaleDispatch(operationId: string, staleBefore: Date) {
+    const record = this.byId.get(operationId);
+    if (
+      record?.state !== 'dispatched' ||
+      record.dispatchedAt === null ||
+      Date.parse(record.dispatchedAt) > staleBefore.getTime()
+    )
+      return undefined;
+    record.state = 'uncertain';
+    record.reconciliationStatus = 'pending';
+    record.errorCode = record.errorCode ?? 'DISPATCH_LEASE_EXPIRED';
+    record.updatedAt = this.now().toISOString();
     return structuredClone(record);
   }
 
@@ -276,10 +302,13 @@ function makeService(
     cache?: StaticCache;
     adapter?: TestAdapter;
     configured?: boolean;
+    dispatchTimeoutMs?: number;
+    now?: () => Date;
   } = {},
 ) {
+  const now = options.now ?? (() => new Date());
   const costs = options.costs ?? new MemoryCosts();
-  const operations = options.operations ?? new MemoryOperations();
+  const operations = options.operations ?? new MemoryOperations(now);
   const cache = options.cache ?? new StaticCache();
   const adapter = options.adapter ?? new TestAdapter();
   adapter.reconcileOutcome = async () => ({
@@ -303,6 +332,10 @@ function makeService(
       cache,
       costs,
       transcription,
+      now,
+      ...(options.dispatchTimeoutMs === undefined
+        ? {}
+        : { dispatchTimeoutMs: options.dispatchTimeoutMs }),
       ...(configured ? { dispatch: adapter, reconciliation: adapter } : {}),
     }),
     costs,
@@ -344,6 +377,129 @@ test('timeout after dispatch becomes uncertain and redelivery never pays twice',
   assert.equal(setup.costs.reserveCalls, 1);
   assert.equal(setup.costs.reserves.get(first.operation.id)?.status, 'active');
   assert.equal(setup.costs.actuals.has(first.operation.id), false);
+});
+
+test('dispatch timeout aborts the adapter signal and keeps the reserve uncertain', async () => {
+  const setup = makeService({ dispatchTimeoutMs: 25 });
+  let observedSignal: AbortSignal | undefined;
+  setup.adapter.dispatchOutcome = async (dispatchCommand) => {
+    observedSignal = dispatchCommand.signal;
+    return new Promise<RecognitionDispatchOutcome>((_resolve, reject) => {
+      dispatchCommand.signal.addEventListener(
+        'abort',
+        () => reject(new Error('adapter aborted')),
+        { once: true },
+      );
+    });
+  };
+
+  const executed = await setup.service.execute(command());
+  assert.equal(executed.kind, 'operation');
+  assert.equal(executed.operation.state, 'uncertain');
+  assert.equal(executed.operation.reconciliationStatus, 'pending');
+  assert.equal(executed.operation.error?.code, 'ADAPTER_TIMEOUT');
+  assert.equal(observedSignal?.aborted, true);
+  assert.equal(
+    setup.costs.reserves.get(executed.operation.id)?.status,
+    'active',
+  );
+
+  const redelivered = await setup.service.execute(command());
+  assert.equal(redelivered.kind, 'operation');
+  assert.equal(redelivered.dispatch, 'reused');
+  assert.equal(setup.adapter.dispatchCalls, 1);
+});
+
+test('dispatch timeout default is bounded and invalid values are rejected', () => {
+  assert.ok(DEFAULT_RECOGNITION_DISPATCH_TIMEOUT_MS > 0);
+  assert.ok(DEFAULT_RECOGNITION_DISPATCH_TIMEOUT_MS < 10 * 60_000);
+  assert.throws(
+    () => makeService({ dispatchTimeoutMs: 0 }),
+    /dispatchTimeoutMs must be a positive safe integer/,
+  );
+  assert.throws(
+    () => makeService({ dispatchTimeoutMs: 1.5 }),
+    /dispatchTimeoutMs must be a positive safe integer/,
+  );
+});
+
+test('fresh dispatched stays active while stale dispatch recovers without redispatch', async () => {
+  let currentTime = new Date('2026-12-26T10:00:00Z');
+  const setup = makeService({
+    now: () => currentTime,
+    dispatchTimeoutMs: 1_000,
+  });
+  const executed = await setup.service.execute(command());
+  if (executed.kind !== 'operation') throw new Error('operation expected');
+  const operationId = executed.operation.id;
+  const dispatchCalls = setup.adapter.dispatchCalls;
+  setup.operations.setState(operationId, 'dispatched');
+
+  const fresh = await setup.service.execute(command());
+  assert.equal(fresh.kind, 'operation');
+  assert.equal(fresh.operation.state, 'dispatched');
+  assert.equal(fresh.dispatch, 'reused');
+  assert.equal(setup.adapter.dispatchCalls, dispatchCalls);
+  await assert.rejects(
+    setup.service.reconcile(operationId),
+    (error: unknown) =>
+      error instanceof RecognitionError &&
+      error.code === 'RECOGNITION_OPERATION_NOT_RECONCILABLE',
+  );
+
+  currentTime = new Date(currentTime.getTime() + 1_001);
+  const recovered = await setup.service.execute(command());
+  assert.equal(recovered.kind, 'operation');
+  assert.equal(recovered.operation.state, 'uncertain');
+  assert.equal(recovered.operation.reconciliationStatus, 'pending');
+  assert.equal(recovered.operation.error?.code, 'DISPATCH_LEASE_EXPIRED');
+  assert.equal(recovered.dispatch, 'reused');
+  assert.equal(setup.adapter.dispatchCalls, dispatchCalls);
+  assert.equal(setup.costs.reserves.get(operationId)?.status, 'active');
+
+  const reconciled = await setup.service.reconcile(operationId);
+  assert.equal(reconciled.state, 'succeeded');
+  assert.equal(reconciled.reconciliationStatus, 'completed');
+  assert.equal(setup.adapter.reconcileCalls, 1);
+  assert.equal(setup.adapter.dispatchCalls, dispatchCalls);
+});
+
+test('not-charged view follows the ledger and redelivery releases the reserve once', async () => {
+  const setup = makeService();
+  const executed = await setup.service.execute(command());
+  if (executed.kind !== 'operation') throw new Error('operation expected');
+  const operationId = executed.operation.id;
+  setup.operations.setState(operationId, 'not_charged');
+
+  const beforeRelease = await setup.service.get(operationId);
+  assert.deepEqual(beforeRelease.expense, {
+    state: 'reserved',
+    currency: 'USD',
+    estimateMicros: 1_234_567n,
+    reserveMicros: 1_234_567n,
+    actualMicros: null,
+  });
+
+  setup.operations.hideNextFindByRequest = true;
+  const redelivered = await setup.service.execute(command());
+  assert.equal(redelivered.kind, 'operation');
+  assert.equal(redelivered.dispatch, 'reused');
+  assert.equal(redelivered.operation.expense.state, 'released');
+  assert.equal(redelivered.operation.expense.actualMicros, 0n);
+  assert.equal(setup.costs.releaseCalls, 1);
+
+  const afterRelease = await setup.service.get(operationId);
+  assert.deepEqual(afterRelease.expense, {
+    state: 'released',
+    currency: 'USD',
+    estimateMicros: 1_234_567n,
+    reserveMicros: 1_234_567n,
+    actualMicros: 0n,
+  });
+
+  await setup.service.execute(command());
+  assert.equal(setup.costs.releaseCalls, 1);
+  assert.equal(setup.adapter.dispatchCalls, 1);
 });
 
 test('adapter error explicitly classified as not sent releases the reserve', async () => {

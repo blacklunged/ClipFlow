@@ -391,4 +391,130 @@ describe('SQL recognition operation repository', { skip: !databaseUrl }, () => {
       await admin.end();
     }
   });
+
+  it('recovers a stale dispatch without redispatch and then reconciles it', async () => {
+    if (!databaseUrl) throw new Error('TEST_DATABASE_URL required');
+    const admin = postgres(databaseUrl);
+    const name = `clipflow_recognition_${randomUUID().replaceAll('-', '')}`;
+    const testUrl = new URL(databaseUrl);
+    testUrl.pathname = `/${name}`;
+    let db: ReturnType<typeof postgres> | undefined;
+    try {
+      await admin`create database ${admin(name)}`;
+      db = postgres(testUrl.toString(), { max: 2 });
+      await applyRecognitionSchema(db);
+      await seedRecognitionContext(db);
+
+      const costs = new CostService(
+        new SqlCostRepository(db),
+        () => `cost-${randomUUID()}`,
+      );
+      const budget = (
+        await costs.createBudget({
+          scope: 'provider:deepgram',
+          periodStart: '2026-12-01T00:00:00Z',
+          periodEnd: '2027-01-01T00:00:00Z',
+          currency: 'USD',
+          limitMicros: 2_000_000n,
+        })
+      ).budget;
+      let dispatchCalls = 0;
+      let reconcileCalls = 0;
+      const adapter: RecognitionDispatchPort & RecognitionReconciliationPort = {
+        dispatch: async () => {
+          dispatchCalls += 1;
+          return {
+            outcome: 'completed' as const,
+            providerRequestId: 'provider-stale-1',
+          };
+        },
+        reconcile: async () => {
+          reconcileCalls += 1;
+          return {
+            outcome: 'charged' as const,
+            providerRequestId: 'provider-stale-1',
+            cost: { currency: 'USD', amountMicros: 1_100_000n },
+          };
+        },
+      };
+      const service = new RecognitionService({
+        operations: new SqlRecognitionOperationRepository(db),
+        cache,
+        costs,
+        transcription,
+        dispatch: adapter,
+        reconciliation: adapter,
+      });
+      const request = {
+        idempotencyKey: 'step-recognition/attempt-stale',
+        actorId: 'operator-1',
+        workId: 'work-recognition',
+        pipelineStepId: 'step-recognition',
+        pipelineAttemptId: 'attempt-recognition',
+        budgetId: budget.id,
+        identity,
+        intervals: [{ startMs: 1_000, endMs: 3_000 }],
+        estimate: { currency: 'USD', amountMicros: 1_234_567n },
+      };
+
+      const initial = await service.execute(request);
+      if (initial.kind !== 'operation') throw new Error('operation expected');
+      const operationId = initial.operation.id;
+      assert.equal(dispatchCalls, 1);
+      await db`
+        update recognition_operations
+        set state = 'dispatched',
+            reconciliation_status = 'pending',
+            result_ref = null,
+            actual_micros = null,
+            error_code = null,
+            dispatched_at = now(),
+            reconciled_at = null,
+            updated_at = now()
+        where id = ${operationId}
+      `;
+
+      const fresh = await service.execute(request);
+      assert.equal(fresh.kind, 'operation');
+      assert.equal(fresh.operation.state, 'dispatched');
+      assert.equal(fresh.dispatch, 'reused');
+      assert.equal(dispatchCalls, 1);
+      await assert.rejects(
+        service.reconcile(operationId),
+        (error: unknown) =>
+          error instanceof RecognitionError &&
+          error.code === 'RECOGNITION_OPERATION_NOT_RECONCILABLE',
+      );
+      assert.equal(reconcileCalls, 0);
+
+      await db`
+        update recognition_operations
+        set dispatched_at = now() - interval '6 minutes'
+        where id = ${operationId}
+      `;
+      const recovered = await service.execute(request);
+      assert.equal(recovered.kind, 'operation');
+      assert.equal(recovered.operation.state, 'uncertain');
+      assert.equal(recovered.operation.reconciliationStatus, 'pending');
+      assert.equal(recovered.operation.error?.code, 'DISPATCH_LEASE_EXPIRED');
+      assert.equal(recovered.dispatch, 'reused');
+      assert.equal(dispatchCalls, 1);
+      assert.equal(
+        (await costs.findByOperation(operationId, 'reserve'))?.status,
+        'active',
+      );
+
+      const reconciled = await service.reconcile(operationId);
+      assert.equal(reconciled.state, 'succeeded');
+      assert.equal(reconciled.reconciliationStatus, 'completed');
+      assert.equal(reconciled.expense.state, 'charged');
+      assert.equal(reconciled.expense.actualMicros, 1_100_000n);
+      assert.equal(reconcileCalls, 1);
+      assert.equal(dispatchCalls, 1);
+    } finally {
+      if (db) await db.end();
+      await admin`drop database if exists ${admin(name)} with (force)`;
+      await admin.end();
+    }
+  });
 });

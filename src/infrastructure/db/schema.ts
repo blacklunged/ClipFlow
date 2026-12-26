@@ -681,12 +681,28 @@ export const recognitionOperations = pgTable(
       .on(table.pipelineStepId, table.createdAt, table.id)
       .where(sql`${table.pipelineStepId} is not null`),
     check(
-      'recognition_operations_state_valid',
-      sql`${table.state} in ('prepared', 'dispatched', 'uncertain', 'succeeded', 'not_charged', 'failed')`,
+      'recognition_operations_id_valid',
+      sql`length(${table.id}) BETWEEN 1 AND 128 AND ${table.id} !~ '[[:cntrl:]]'`,
     ),
     check(
-      'recognition_operations_reconciliation_valid',
-      sql`${table.reconciliationStatus} in ('not_required', 'pending', 'completed', 'no_charge')`,
+      'recognition_operations_actor_valid',
+      sql`length(${table.actorId}) BETWEEN 1 AND 128 AND ${table.actorId} !~ '[[:cntrl:]]'`,
+    ),
+    check(
+      'recognition_operations_request_key_valid',
+      sql`length(${table.requestKey}) BETWEEN 1 AND 128 AND ${table.requestKey} !~ '[[:cntrl:]]'`,
+    ),
+    check(
+      'recognition_operations_fingerprint_valid',
+      sql`${table.requestFingerprint} ~ '^[a-f0-9]{64}$'`,
+    ),
+    check(
+      'recognition_operations_budget_id_valid',
+      sql`length(${table.budgetId}) BETWEEN 1 AND 128 AND ${table.budgetId} !~ '[[:cntrl:]]'`,
+    ),
+    check(
+      'recognition_operations_request_object',
+      sql`jsonb_typeof(${table.requestPayload}) = 'object'`,
     ),
     check(
       'recognition_operations_currency_valid',
@@ -697,8 +713,40 @@ export const recognitionOperations = pgTable(
       sql`${table.estimatedMicros} between 0 and 9223372036854775807`,
     ),
     check(
+      'recognition_operations_state_valid',
+      sql`${table.state} IN ('prepared', 'dispatched', 'uncertain', 'succeeded', 'not_charged', 'failed')`,
+    ),
+    check(
+      'recognition_operations_reconciliation_valid',
+      sql`${table.reconciliationStatus} IN ('not_required', 'pending', 'completed', 'no_charge')`,
+    ),
+    check(
+      'recognition_operations_state_reconciliation_valid',
+      sql`(${table.state} = 'prepared' AND ${table.reconciliationStatus} = 'not_required') OR (${table.state} = 'dispatched' AND ${table.reconciliationStatus} IN ('not_required', 'pending')) OR (${table.state} = 'uncertain' AND ${table.reconciliationStatus} = 'pending') OR (${table.state} = 'succeeded' AND ${table.reconciliationStatus} IN ('pending', 'completed')) OR (${table.state} = 'not_charged' AND ${table.reconciliationStatus} = 'no_charge') OR (${table.state} = 'failed' AND ${table.reconciliationStatus} = 'not_required')`,
+    ),
+    check(
+      'recognition_operations_provider_request_valid',
+      sql`${table.providerRequestId} IS NULL OR (length(${table.providerRequestId}) BETWEEN 1 AND 256 AND ${table.providerRequestId} !~ '[[:cntrl:]]')`,
+    ),
+    check(
       'recognition_operations_actual_range',
       sql`${table.actualMicros} is null or ${table.actualMicros} between 0 and 9223372036854775807`,
+    ),
+    check(
+      'recognition_operations_result_ref_object',
+      sql`${table.resultRef} IS NULL OR jsonb_typeof(${table.resultRef}) = 'object'`,
+    ),
+    check(
+      'recognition_operations_error_code_valid',
+      sql`${table.errorCode} IS NULL OR ${table.errorCode} ~ '^[A-Z][A-Z0-9_]{0,63}$'`,
+    ),
+    check(
+      'recognition_operations_dispatch_time_valid',
+      sql`(${table.state} = 'prepared' AND ${table.dispatchedAt} IS NULL) OR (${table.state} <> 'prepared' AND ${table.dispatchedAt} IS NOT NULL)`,
+    ),
+    check(
+      'recognition_operations_reconciled_time_valid',
+      sql`(${table.reconciliationStatus} IN ('completed', 'no_charge') AND ${table.reconciledAt} IS NOT NULL) OR (${table.reconciliationStatus} IN ('not_required', 'pending') AND ${table.reconciledAt} IS NULL)`,
     ),
   ],
 );

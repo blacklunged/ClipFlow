@@ -387,14 +387,89 @@ test('credential-like endpoint, audio reference and options are rejected', () =>
       },
       'asr.options.header',
     ],
+    [
+      {
+        ...base,
+        asr: {
+          ...base.asr,
+          options: {
+            ...base.asr.options,
+            headers: { 'X-Auth-Key': 'secret-value' },
+          },
+        },
+      },
+      'asr.options.headers.X-Auth-Key',
+    ],
+    [
+      {
+        ...base,
+        asr: {
+          ...base.asr,
+          options: { ...base.asr.options, debug: 'token=secret-value' },
+        },
+      },
+      'asr.options.debug',
+    ],
+    [
+      {
+        ...base,
+        asr: {
+          ...base.asr,
+          options: {
+            ...base.asr.options,
+            headers: ['X-Auth-Key: secret-value'],
+          },
+        },
+      },
+      'asr.options.headers.0',
+    ],
+    [
+      {
+        ...base,
+        asr: {
+          ...base.asr,
+          options: { ...base.asr.options, debug: 'api-key:secret-value' },
+        },
+      },
+      'asr.options.debug',
+    ],
   ];
 
-  for (const [invalidIdentity, field] of invalidIdentities)
-    assertCoverageError(
+  for (const [invalidIdentity, field] of invalidIdentities) {
+    assert.throws(
       () => buildTranscriptCacheKey(invalidIdentity),
-      'INVALID_CACHE_IDENTITY',
-      field,
+      (error: unknown) => {
+        assert.ok(error instanceof TranscriptCoverageError);
+        assert.equal(error.code, 'INVALID_CACHE_IDENTITY');
+        assert.equal(error.field, field);
+        assert.equal(error.message.includes('secret-value'), false);
+        return true;
+      },
     );
+  }
+});
+
+test('ordinary monkey and tokenizer parameters remain valid', () => {
+  const base = identity();
+  const safeIdentity: TranscriptCacheIdentity = {
+    ...base,
+    audioRef: 'source-track-0?monkey=banana&model=nova-3',
+    asr: {
+      ...base.asr,
+      endpoint:
+        'https://api.deepgram.com/v1/listen?model=nova-3&tokenizer=sentencepiece',
+      options: {
+        ...base.asr.options,
+        monkey: 'banana',
+        monkeyMode: 'curious',
+        tokenizer: 'sentencepiece',
+        debug: 'monkey:value model=nova-3',
+        headers: { 'X-Monkey': 'banana', 'X-Trace-Id': 'trace-1' },
+      },
+    },
+  };
+
+  assert.doesNotThrow(() => buildTranscriptCacheKey(safeIdentity));
 });
 
 test('invalid requested and cached time ranges return structured errors', () => {

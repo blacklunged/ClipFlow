@@ -212,6 +212,25 @@ export class SqlRecognitionOperationRepository
     return rows[0] ? toRecord(rows[0]) : undefined;
   }
 
+  async recoverStaleDispatch(
+    operationId: string,
+    staleBefore: Date,
+  ): Promise<RecognitionOperationRecord | undefined> {
+    const rows = await this.sql<RecognitionOperationRow[]>`
+      update recognition_operations
+      set state = 'uncertain',
+          reconciliation_status = 'pending',
+          error_code = coalesce(error_code, 'DISPATCH_LEASE_EXPIRED'),
+          updated_at = now()
+      where id = ${operationId}
+        and state = 'dispatched'
+        and dispatched_at is not null
+        and dispatched_at <= ${staleBefore}
+      returning ${operationColumns(this.sql)}
+    `;
+    return rows[0] ? toRecord(rows[0]) : undefined;
+  }
+
   async completeDispatch(
     input: CompleteRecognitionDispatchInput,
   ): Promise<RecognitionOperationRecord | undefined> {

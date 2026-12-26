@@ -125,16 +125,22 @@ function requiredString(value: unknown, field: string, prefix: string): string {
   return value;
 }
 
-const dangerousCredentialKeyPrefixes = [
+const dangerousCredentialSegments = new Set([
+  'auth',
   'authorization',
   'authentication',
   'credential',
   'credentials',
-  'password',
+  'key',
   'passwd',
+  'password',
   'secret',
   'token',
+]);
+
+const dangerousCredentialCompounds = new Set([
   'apikey',
+  'authkey',
   'accesskey',
   'privatekey',
   'secretkey',
@@ -143,17 +149,22 @@ const dangerousCredentialKeyPrefixes = [
   'refreshtoken',
   'idtoken',
   'authtoken',
-];
+]);
+
+function credentialKeySegments(key: string): string[] {
+  return key
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((segment) => segment.length > 0);
+}
 
 function isDangerousCredentialKey(key: string): boolean {
-  const compact = key
-    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
-    .toLowerCase()
-    .replace(/[^a-z0-9]/g, '');
-  if (compact === 'key' || compact === 'auth') return true;
-  return dangerousCredentialKeyPrefixes.some(
-    (sensitive) => compact.startsWith(sensitive) || compact.endsWith(sensitive),
-  );
+  const segments = credentialKeySegments(key);
+  if (segments.some((segment) => dangerousCredentialSegments.has(segment)))
+    return true;
+  return dangerousCredentialCompounds.has(segments.join(''));
 }
 
 function rejectSensitiveQueryParameters(value: string, field: string): void {
@@ -180,6 +191,11 @@ function rejectSensitiveQueryParameters(value: string, field: string): void {
 function rejectCredentialLikeValue(value: string, field: string): void {
   if (/(?:^|[\s:="'`])(?:bearer|basic|token)\s+\S+/i.test(value))
     invalid('INVALID_CACHE_IDENTITY', field);
+  const assignments = /(?<![a-z0-9_.-])["'`]?([a-z0-9_.-]+)["'`]?\s*[=:]/gi;
+  for (const match of value.matchAll(assignments)) {
+    if (match[1] && isDangerousCredentialKey(match[1]))
+      invalid('INVALID_CACHE_IDENTITY', field);
+  }
   if (value.includes('://')) {
     let url: URL | undefined;
     try {
