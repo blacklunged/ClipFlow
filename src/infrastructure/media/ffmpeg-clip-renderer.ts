@@ -40,7 +40,7 @@ function buildVideoGraph(
   video: RenderVideoMetadata,
 ): string {
   const { startMs, endMs, layout } = request;
-  if (layout?.kind !== 'contain')
+  if (layout?.kind !== 'contain' && layout?.kind !== 'square')
     return `[0:v:0]${buildVideoFilter(profile, startMs, endMs, video, layout)}`;
   const { x, y, width, height } = resolveLayoutWindow(
     layout,
@@ -59,8 +59,12 @@ function buildVideoGraph(
           `${prefix}[main]`,
           `color=c=0x${background.color.slice(1)}:s=${profile.width}x${profile.height}:r=30[background]`,
         ];
+  const foreground =
+    layout.kind === 'contain'
+      ? `scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1`
+      : buildFocusedVideoFilter(width, height, layout);
   graph.push(
-    `[main]scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1[foreground]`,
+    `[main]${foreground}[foreground]`,
     `[background][foreground]overlay=x='${x}+(${width}-overlay_w)/2':y='${y}+(${height}-overlay_h)/2':eval=init:shortest=1:format=yuv444,format=yuv420p`,
   );
   return graph.join(';');

@@ -602,6 +602,79 @@ test('contain keeps the full frame over a blurred background with one audio stre
   }
 });
 
+test('square keeps its position and changes the visible source with focus', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'clipflow-render-square-'));
+  const source = join(directory, 'pattern.mp4');
+  const executor = new FfmpegExecutor();
+  const renderer = new FfmpegClipRenderer(executor, new FfprobeMediaProbe());
+  try {
+    await executor.run([
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=red:s=640x360:r=30,drawbox=x=320:y=0:w=320:h=360:c=blue:t=fill',
+      '-t',
+      '0.5',
+      '-c:v',
+      'libx264',
+      source,
+    ]);
+    for (const [profile, width, height, x, y, side, focusX] of [
+      ['vertical-360-preview', 360, 640, 30, 120, 300, 0.25],
+      ['vertical-1080-v1', 1080, 1920, 90, 360, 900, 0.75],
+    ] as const) {
+      const output = join(directory, `${profile}.mp4`);
+      await renderer.render({
+        inputPath: source,
+        outputPath: output,
+        startMs: 0,
+        endMs: 500,
+        profile,
+        layout: {
+          kind: 'square',
+          centerX: 0.5,
+          centerY: 0.421875,
+          sizeByWidth: 5 / 6,
+          focusX,
+          focusY: 0.5,
+          zoom: 1,
+          background: { kind: 'solid', color: '#64D200' },
+        },
+      });
+      const frame = await rgbFrame(output, width, height);
+      const pixel = (column: number, row: number) => {
+        const offset = (row * width + column) * 3;
+        return [frame[offset], frame[offset + 1], frame[offset + 2]];
+      };
+      const cx = x + side / 2;
+      const cy = y + side / 2;
+      for (const [column, row] of [
+        [x - 4, cy],
+        [x + side + 4, cy],
+        [cx, y - 4],
+        [cx, y + side + 4],
+      ]) {
+        const [red, green, blue] = pixel(column, row);
+        assert.ok(green > 150 && red < 130 && blue < 60);
+      }
+      for (const [column, row] of [
+        [x + 4, cy],
+        [x + side - 4, cy],
+        [cx, y + 4],
+        [cx, y + side - 4],
+      ]) {
+        assert.ok(pixel(column, row)[1] < 60);
+      }
+      const [red, green, blue] = pixel(cx, cy);
+      assert.ok(green < 60);
+      assert.ok(focusX < 0.5 ? red > 180 && blue < 60 : blue > 180 && red < 60);
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test('adds a silent AAC track when the source has no audio', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'clipflow-render-silent-'));
   const source = join(directory, 'source.mp4');
