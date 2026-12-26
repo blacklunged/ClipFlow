@@ -1,3 +1,5 @@
+import { CompositionLayoutError, validateCompositionLayout } from './layout.js';
+
 export const SUPPORTED_EFFECTS = new Set([
   'blurBackground',
   'crop',
@@ -45,6 +47,23 @@ function cloneAndFreeze(value: unknown): unknown {
 
 export function validateEditSpecSnapshot(value: unknown): EditSpecSnapshot {
   const spec = record(value, 'editSpec');
+  let layout: ReturnType<typeof validateCompositionLayout> | undefined;
+  if (Object.hasOwn(spec, 'layout')) {
+    try {
+      layout = validateCompositionLayout(spec.layout);
+    } catch (error) {
+      if (error instanceof CompositionLayoutError) {
+        const field =
+          error.field === 'layout'
+            ? 'editSpec.layout'
+            : error.field.startsWith('layout.')
+              ? `editSpec.${error.field}`
+              : `editSpec.layout.${error.field}`;
+        return fail(field);
+      }
+      throw error;
+    }
+  }
   const files = spec.inputFiles;
   if (!Array.isArray(files) || files.length === 0)
     return fail('editSpec.inputFiles');
@@ -103,5 +122,7 @@ export function validateEditSpecSnapshot(value: unknown): EditSpecSnapshot {
     if (!SUPPORTED_EFFECTS.has(kind))
       return fail(`editSpec.effects.${index}.kind`);
   }
-  return cloneAndFreeze(spec) as EditSpecSnapshot;
+  const snapshot = { ...spec };
+  if (layout) snapshot.layout = layout;
+  return cloneAndFreeze(snapshot) as EditSpecSnapshot;
 }
