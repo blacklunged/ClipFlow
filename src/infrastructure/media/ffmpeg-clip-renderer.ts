@@ -1,5 +1,5 @@
 import { access, copyFile, mkdir, mkdtemp, rename, rm } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import {
   buildAudioFilter,
   buildVideoFilter,
@@ -20,6 +20,7 @@ import {
   buildBannerOverlay,
   validateBannerLayer,
 } from './ffmpeg-banner-overlay.js';
+import { buildInsertJoinPlan } from './ffmpeg-insert-join.js';
 import {
   type FfmpegExecutionOptions,
   FfmpegExecutor,
@@ -50,6 +51,7 @@ export class FfmpegClipRenderer {
     await access(request.inputPath);
     if (request.subtitlePath) await access(request.subtitlePath);
     if (request.banner) await access(request.banner.inputPath);
+    if (request.insertion) await access(request.insertion.inputPath);
     await this.resources.run(
       async () => {
         const profile =
@@ -59,9 +61,29 @@ export class FfmpegClipRenderer {
           request.signal,
         );
         const video = inputProbe.streams.find(
-          (stream) => stream.kind === 'video',
+          (stream) => stream.kind === 'video' && !stream.attachedPicture,
         );
         if (!video) throw new Error('VIDEO_STREAM_MISSING');
+        let insertionProbe = inputProbe;
+        let insertPlan: ReturnType<typeof buildInsertJoinPlan> | undefined;
+        if (request.insertion) {
+          if (request.insertion.chromaKey)
+            throw new Error('INSERT_CHROMAKEY_UNSUPPORTED');
+          if (
+            resolve(request.insertion.inputPath) !== resolve(request.inputPath)
+          )
+            insertionProbe = await this.probe.probe(
+              request.insertion.inputPath,
+              request.signal,
+            );
+          insertPlan = buildInsertJoinPlan(
+            request,
+            inputProbe,
+            insertionProbe,
+            RENDER_PROFILES[request.profile ?? 'vertical-360-preview'],
+            request.subtitlePath ? 'captions.ass' : undefined,
+          );
+        }
         if (request.banner?.video) {
           const bannerProbe = await this.probe.probe(
             request.banner.inputPath,
@@ -124,6 +146,7 @@ export class FfmpegClipRenderer {
                 subtitleFilename ?? undefined,
               )
             : `[0:v:0]${baseVideoFilter}${subtitleFilename ? `,ass=${subtitleFilename}` : ''}[v]`;
+          const outputVideoFilter = insertPlan?.filterComplex ?? videoFilter;
           const bannerInputArgs = request.banner
             ? [
                 ...(request.banner.video ? [] : ['-framerate', '30']),
@@ -137,11 +160,26 @@ export class FfmpegClipRenderer {
               '-nostdin',
               '-y',
               '-noautorotate',
+              ...(request.insertion ? ['-threads', '2'] : []),
               '-i',
-              request.inputPath,
+              resolve(request.inputPath),
               ...bannerInputArgs,
+              ...(request.insertion && insertPlan && !insertPlan.internal
+                ? [
+                    '-noautorotate',
+                    '-threads',
+                    '2',
+                    '-i',
+                    resolve(request.insertion.inputPath),
+                  ]
+                : []),
+              ...(request.insertion
+                ? ['-filter_threads', '2', '-filter_complex_threads', '2']
+                : []),
               '-filter_complex',
-              `${videoFilter};${hasAudio ? `[0:a:0]${buildAudioFilter(request.startMs, request.endMs)}[a]` : `${buildAudioFilter(request.startMs, request.endMs, false)}[a]`}`,
+              request.insertion
+                ? outputVideoFilter
+                : `${videoFilter};${hasAudio ? `[0:a:0]${buildAudioFilter(request.startMs, request.endMs)}[a]` : `${buildAudioFilter(request.startMs, request.endMs, false)}[a]`}`,
               '-map',
               '[v]',
               '-map',
@@ -150,12 +188,16 @@ export class FfmpegClipRenderer {
               'libx264',
               '-preset',
               'medium',
+              ...(request.insertion ? ['-threads', '2'] : []),
               '-b:v',
               profile.videoBitrate,
               '-pix_fmt',
               'yuv420p',
               '-r',
               '30',
+              ...(insertPlan
+                ? ['-frames:v', String(insertPlan.outputFrames)]
+                : []),
               '-c:a',
               'aac',
               '-ar',

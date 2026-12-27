@@ -32,7 +32,7 @@ test('normalizes an inserted stream with rotation, SAR, contain, even canvas, an
 
   assert.equal(
     filter,
-    '[1:2]setpts=PTS-STARTPTS,scale=iw*sar:ih:flags=lanczos,setsar=1,transpose=cclock,scale=360:640:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos,pad=360:640:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps=30,setpts=PTS-STARTPTS[insert]',
+    '[1:2]setpts=PTS-STARTPTS,fps=30,setpts=PTS-STARTPTS,scale=iw*sar:ih:flags=lanczos,setsar=1,transpose=cclock,scale=360:640:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos,pad=360:640:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1[insert]',
   );
   assert.doesNotMatch(filter, /force_original_aspect_ratio=increase|crop=/);
 });
