@@ -152,10 +152,16 @@ export function buildClipReviewInput({
       ok: false,
       error: 'Одобрение недоступно: файл не прошёл техническую проверку.',
     };
+  const previewId = verifiedReviewPreviewId(version, preview);
+  if (decision === 'approved' && previewId === null)
+    return {
+      ok: false,
+      error:
+        'Сначала загрузите подтверждённый уменьшенный просмотр этой версии.',
+    };
   const normalizedReason = reason.trim() ? reason : null;
   if (decision === 'rejected' && normalizedReason === null)
     return { ok: false, error: 'Для возврата укажите непустую причину.' };
-  const previewId = verifiedReviewPreviewId(version, preview);
   return {
     ok: true,
     input: {

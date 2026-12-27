@@ -1438,7 +1438,36 @@ test('clip version helpers keep newest versions first and show immutable states'
       reason: 'Проверено',
       preview: { ...preview, versionId: 'version-other' },
     }),
-    { ok: true, input: { decision: 'approved', reason: 'Проверено' } },
+    {
+      ok: false,
+      error:
+        'Сначала загрузите подтверждённый уменьшенный просмотр этой версии.',
+    },
+  );
+  assert.deepEqual(
+    buildClipReviewInput({
+      version: waiting,
+      decision: 'approved',
+      reason: '',
+      preview: null,
+    }),
+    {
+      ok: false,
+      error:
+        'Сначала загрузите подтверждённый уменьшенный просмотр этой версии.',
+    },
+  );
+  assert.deepEqual(
+    buildClipReviewInput({
+      version: waiting,
+      decision: 'rejected',
+      reason: 'Исправить титры',
+      preview: null,
+    }),
+    {
+      ok: true,
+      input: { decision: 'rejected', reason: 'Исправить титры' },
+    },
   );
   assert.deepEqual(
     buildClipReviewInput({

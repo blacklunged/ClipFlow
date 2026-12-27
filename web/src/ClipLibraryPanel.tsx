@@ -730,13 +730,15 @@ export function ClipLibraryPanel({
                       <p className="meta">
                         {selectedPreviewId
                           ? 'К решению будет приложен previewId фактически просмотренной версии.'
-                          : 'Подтверждённый просмотр не загружен: решение будет сохранено без previewId.'}
+                          : 'Уменьшенный просмотр этой версии не загружен. Одобрение недоступно до его загрузки; возврат можно сохранить без просмотра.'}
                       </p>
                       <div className="actions">
                         <button
                           type="button"
                           disabled={
-                            reviewBusy || selected.quality.passed !== true
+                            reviewBusy ||
+                            selected.quality.passed !== true ||
+                            selectedPreviewId === null
                           }
                           onClick={() => void submitReview('approved')}
                         >
