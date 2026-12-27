@@ -3,6 +3,7 @@ import { dirname, join, resolve } from 'node:path';
 import {
   buildAudioFilter,
   buildVideoFilter,
+  type InsertRenderTiming,
   RENDER_PROFILES,
   type RenderRequest,
   validateRenderRequest,
@@ -20,11 +21,11 @@ import {
   buildBannerOverlay,
   validateBannerLayer,
 } from './ffmpeg-banner-overlay.js';
-import { buildInsertJoinPlan } from './ffmpeg-insert-join.js';
 import {
   type FfmpegExecutionOptions,
   FfmpegExecutor,
 } from './ffmpeg-executor.js';
+import { buildInsertJoinPlan } from './ffmpeg-insert-join.js';
 import { FfprobeMediaProbe } from './ffprobe-media-probe.js';
 
 export interface FfmpegRunner {
@@ -41,7 +42,9 @@ export class FfmpegClipRenderer {
     private readonly resources: MediaResourceManager = getDefaultMediaResourceManager(),
   ) {}
 
-  async render(request: RenderRequest): Promise<void> {
+  async render(
+    request: RenderRequest,
+  ): Promise<InsertRenderTiming | undefined> {
     validateRenderRequest(request);
     if (request.banner) {
       validateBannerLayer(request.banner);
@@ -52,7 +55,7 @@ export class FfmpegClipRenderer {
     if (request.subtitlePath) await access(request.subtitlePath);
     if (request.banner) await access(request.banner.inputPath);
     if (request.insertion) await access(request.insertion.inputPath);
-    await this.resources.run(
+    return this.resources.run(
       async () => {
         const profile =
           RENDER_PROFILES[request.profile ?? 'vertical-360-preview'];
@@ -80,7 +83,7 @@ export class FfmpegClipRenderer {
             request,
             inputProbe,
             insertionProbe,
-            RENDER_PROFILES[request.profile ?? 'vertical-360-preview'],
+            profile,
             request.subtitlePath ? 'captions.ass' : undefined,
           );
         }
@@ -217,6 +220,14 @@ export class FfmpegClipRenderer {
             },
           );
           await rename(temporaryOutput, request.outputPath);
+          if (insertPlan)
+            return {
+              framesPerSecond: 30,
+              entryFrame: insertPlan.entryFrame,
+              exitFrame: insertPlan.exitFrame,
+              outputFrames: insertPlan.outputFrames,
+            };
+          return undefined;
         } finally {
           releaseActive();
           await rm(outputDirectory, { recursive: true, force: true });
