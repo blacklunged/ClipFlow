@@ -788,7 +788,7 @@ export class WorkRenderService {
               allowedVideoCodecs: ['h264'],
               durationMs,
               ...(insertion
-                ? { durationToleranceMs: Math.ceil(2000 / 30) }
+                ? { durationToleranceMs: Math.ceil(1000 / 30) }
                 : {}),
             },
             signal,
