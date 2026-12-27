@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   type AcceptedMedia,
@@ -12,6 +12,7 @@ import type {
   ArtifactWithLink,
   WorkArtifactRepository,
 } from '../../sources/work-artifacts.js';
+import { TranscriptionError } from '../../transcription/errors.js';
 import type {
   Mp4QualityChecker,
   Mp4QualityReport,
@@ -27,6 +28,12 @@ export interface RenderParameters {
   startMs: number;
   endMs: number;
   profile: RenderProfileName;
+  captions?: RenderCaptionReference;
+}
+
+export interface RenderCaptionReference {
+  transcriptId: string;
+  revision: number;
 }
 
 export interface PreparedRenderRequest {
@@ -87,13 +94,20 @@ function parseRequest(body: unknown) {
           'startMs',
           'endMs',
           'profile',
+          'captions',
           'idempotencyKey',
         ].includes(key),
     )
   )
     throw new WorkRenderError('INVALID_REQUEST');
-  const { sourceArtifactId, startMs, endMs, profile, idempotencyKey } =
-    body as Record<string, unknown>;
+  const {
+    sourceArtifactId,
+    startMs,
+    endMs,
+    profile,
+    captions: rawCaptions,
+    idempotencyKey,
+  } = body as Record<string, unknown>;
   if (typeof sourceArtifactId !== 'string' || !sourceArtifactId.trim())
     throw new WorkRenderError('INVALID_SOURCE');
   if (
@@ -110,6 +124,30 @@ function parseRequest(body: unknown) {
     (typeof profile !== 'string' || !Object.hasOwn(RENDER_PROFILES, profile))
   )
     throw new WorkRenderError('INVALID_PROFILE');
+  let captions: RenderCaptionReference | undefined;
+  if (rawCaptions !== undefined && rawCaptions !== null) {
+    if (
+      typeof rawCaptions !== 'object' ||
+      Array.isArray(rawCaptions) ||
+      Object.keys(rawCaptions).some(
+        (key) => !['transcriptId', 'revision'].includes(key),
+      )
+    )
+      throw new WorkRenderError('INVALID_REQUEST');
+    const reference = rawCaptions as Record<string, unknown>;
+    if (
+      typeof reference.transcriptId !== 'string' ||
+      !reference.transcriptId.trim() ||
+      typeof reference.revision !== 'number' ||
+      !Number.isSafeInteger(reference.revision) ||
+      reference.revision < 1
+    )
+      throw new WorkRenderError('INVALID_REQUEST');
+    captions = {
+      transcriptId: reference.transcriptId.trim(),
+      revision: reference.revision,
+    };
+  }
   if (
     idempotencyKey !== undefined &&
     (typeof idempotencyKey !== 'string' ||
@@ -125,6 +163,7 @@ function parseRequest(body: unknown) {
     startMs,
     endMs,
     profile: (profile as RenderProfileName | undefined) ?? 'vertical-1080-v1',
+    ...(captions ? { captions } : {}),
   };
   return { parameters, idempotencyKey: idempotencyKey?.trim() };
 }
@@ -137,9 +176,34 @@ function assertSameParameters(
     previous.sourceArtifactId !== requested.sourceArtifactId ||
     previous.startMs !== requested.startMs ||
     previous.endMs !== requested.endMs ||
-    previous.profile !== requested.profile
+    previous.profile !== requested.profile ||
+    !sameCaptionReference(previous.captions, requested.captions)
   )
     throw new WorkRenderError('IDEMPOTENCY_CONFLICT');
+}
+
+function sameCaptionReference(
+  previous: unknown,
+  requested: RenderCaptionReference | undefined,
+): boolean {
+  if (previous === undefined || previous === null) return !requested;
+  if (!requested || typeof previous !== 'object' || Array.isArray(previous))
+    return false;
+  const value = previous as Record<string, unknown>;
+  return (
+    value.transcriptId === requested.transcriptId &&
+    value.revision === requested.revision
+  );
+}
+
+export interface RenderCaptionSource {
+  export(
+    workId: string,
+    actorId: string,
+    transcriptId: string,
+    format: 'ass',
+    options: { revision: number; startMs: number; endMs: number },
+  ): Promise<{ content: string; cues: readonly unknown[] }>;
 }
 
 export class WorkRenderService {
@@ -161,6 +225,7 @@ export class WorkRenderService {
     private readonly intake: MediaIntake,
     private readonly stagingDirectory: string,
     private readonly resources: WorkRenderResources,
+    private readonly captions?: RenderCaptionSource,
   ) {}
 
   async prepare(
@@ -291,8 +356,33 @@ export class WorkRenderService {
         const releaseActive = this.resources.markActive(directory);
         const filename = 'render.mp4';
         const outputPath = join(directory, filename);
-        const { startMs, endMs, profile } = parameters;
+        const { startMs, endMs, profile, captions } = parameters;
         try {
+          let subtitlePath: string | undefined;
+          if (captions) {
+            if (!this.captions) throw new WorkRenderError('INVALID_REQUEST');
+            const exported = await this.captions.export(
+              workId,
+              actorId,
+              captions.transcriptId,
+              'ass',
+              {
+                revision: captions.revision,
+                startMs,
+                endMs,
+              },
+            );
+            if (exported.cues.length === 0)
+              throw new TranscriptionError(
+                'CAPTIONS_EMPTY_IN_RANGE',
+                'captions',
+              );
+            subtitlePath = join(directory, 'captions.ass');
+            await writeFile(subtitlePath, exported.content, {
+              encoding: 'utf8',
+              mode: 0o600,
+            });
+          }
           try {
             await this.renderer.render({
               inputPath: source.artifact.storageKey,
@@ -300,6 +390,7 @@ export class WorkRenderService {
               startMs,
               endMs,
               profile,
+              ...(subtitlePath ? { subtitlePath } : {}),
               signal,
             });
           } catch (error) {

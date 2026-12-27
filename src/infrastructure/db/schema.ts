@@ -1,5 +1,6 @@
 import { sql } from 'drizzle-orm';
 import {
+  type AnyPgColumn,
   bigint,
   char,
   check,
@@ -122,7 +123,7 @@ export const workArtifacts = pgTable(
     ),
     check(
       'work_artifacts_origin_valid',
-      sql`${table.origin} IN ('upload', 's3', 'clipyyy', 'render')`,
+      sql`${table.origin} IN ('upload', 's3', 'clipyyy', 'render', 'remoteFile', 'extractedAudio')`,
     ),
     check(
       'work_artifacts_filename_nonempty',
@@ -437,6 +438,315 @@ export const pipelineAttempts = pgTable(
     check(
       'pipeline_attempts_running_lease',
       sql`${table.status} <> 'running' or (${table.workerId} is not null and ${table.leaseUntil} is not null)`,
+    ),
+  ],
+);
+
+export const budgets = pgTable(
+  'budgets',
+  {
+    id: text('id').primaryKey(),
+    scope: text('scope').notNull(),
+    periodStart: timestamp('period_start', { withTimezone: true }).notNull(),
+    periodEnd: timestamp('period_end', { withTimezone: true }).notNull(),
+    currency: char('currency', { length: 3 }).notNull(),
+    limitMicros: bigint('limit_micros', { mode: 'bigint' }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    unique('budgets_scope_period_currency_unique').on(
+      table.scope,
+      table.periodStart,
+      table.periodEnd,
+      table.currency,
+    ),
+    check('budgets_id_length', sql`length(${table.id}) between 1 and 128`),
+    check(
+      'budgets_scope_valid',
+      sql`length(${table.scope}) between 1 and 128 and length(btrim(${table.scope})) > 0 and ${table.scope} !~ '[[:cntrl:]]'`,
+    ),
+    check(
+      'budgets_period_valid',
+      sql`${table.periodStart} < ${table.periodEnd}`,
+    ),
+    check('budgets_currency_valid', sql`${table.currency} ~ '^[A-Z]{3}$'`),
+    check(
+      'budgets_limit_micros_range',
+      sql`${table.limitMicros} between 0 and 9223372036854775807`,
+    ),
+  ],
+);
+
+export const costEntries = pgTable(
+  'cost_entries',
+  {
+    id: text('id').primaryKey(),
+    operationId: text('operation_id').notNull(),
+    kind: text('kind').notNull(),
+    status: text('status').notNull(),
+    actorId: text('actor_id').notNull(),
+    workId: text('work_id').references(() => works.id, {
+      onDelete: 'restrict',
+    }),
+    pipelineAttemptId: text('pipeline_attempt_id').references(
+      () => pipelineAttempts.id,
+      { onDelete: 'restrict' },
+    ),
+    budgetId: text('budget_id').references(() => budgets.id, {
+      onDelete: 'restrict',
+    }),
+    currency: char('currency', { length: 3 }).notNull(),
+    amountMicros: bigint('amount_micros', { mode: 'bigint' }).notNull(),
+    requestFingerprint: char('request_fingerprint', { length: 64 }).notNull(),
+    evidence: jsonb('evidence').notNull().default({}),
+    metadata: jsonb('metadata').notNull().default({}),
+    reserveId: text('reserve_id').references(
+      (): AnyPgColumn => costEntries.id,
+      {
+        onDelete: 'restrict',
+      },
+    ),
+    releaseActorId: text('release_actor_id'),
+    releaseReason: text('release_reason'),
+    releaseFingerprint: char('release_fingerprint', { length: 64 }),
+    releaseEvidence: jsonb('release_evidence'),
+    releaseMetadata: jsonb('release_metadata'),
+    closedAt: timestamp('closed_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    unique('cost_entries_operation_kind_unique').on(
+      table.operationId,
+      table.kind,
+    ),
+    uniqueIndex('cost_entries_one_settlement_per_reserve_idx')
+      .on(table.reserveId)
+      .where(sql`${table.reserveId} is not null`),
+    index('cost_entries_work_created_idx')
+      .on(table.workId, table.createdAt, table.id)
+      .where(sql`${table.workId} is not null`),
+    index('cost_entries_attempt_created_idx')
+      .on(table.pipelineAttemptId, table.createdAt, table.id)
+      .where(sql`${table.pipelineAttemptId} is not null`),
+    index('cost_entries_currency_usage_idx').on(
+      table.currency,
+      table.kind,
+      table.status,
+    ),
+    index('cost_entries_budget_usage_idx')
+      .on(table.budgetId, table.kind, table.status)
+      .where(sql`${table.budgetId} is not null`),
+    check('cost_entries_id_length', sql`length(${table.id}) between 1 and 128`),
+    check(
+      'cost_entries_operation_id_valid',
+      sql`length(${table.operationId}) between 1 and 128 and ${table.operationId} !~ '[[:cntrl:]]'`,
+    ),
+    check(
+      'cost_entries_kind_valid',
+      sql`${table.kind} in ('estimate', 'reserve', 'actual')`,
+    ),
+    check(
+      'cost_entries_actor_id_valid',
+      sql`length(${table.actorId}) between 1 and 128 and ${table.actorId} !~ '[[:cntrl:]]'`,
+    ),
+    check('cost_entries_currency_valid', sql`${table.currency} ~ '^[A-Z]{3}$'`),
+    check(
+      'cost_entries_amount_micros_range',
+      sql`${table.amountMicros} between 0 and 9223372036854775807`,
+    ),
+    check(
+      'cost_entries_request_fingerprint_valid',
+      sql`${table.requestFingerprint} ~ '^[a-f0-9]{64}$'`,
+    ),
+    check(
+      'cost_entries_evidence_object',
+      sql`jsonb_typeof(${table.evidence}) = 'object'`,
+    ),
+    check(
+      'cost_entries_metadata_object',
+      sql`jsonb_typeof(${table.metadata}) = 'object'`,
+    ),
+    check(
+      'cost_entries_kind_status_valid',
+      sql`(${table.kind} in ('estimate', 'actual') and ${table.status} = 'recorded') or (${table.kind} = 'reserve' and ${table.status} in ('active', 'settled', 'released'))`,
+    ),
+    check(
+      'cost_entries_budget_kind_valid',
+      sql`${table.budgetId} is null or ${table.kind} in ('reserve', 'actual')`,
+    ),
+    check(
+      'cost_entries_reserve_link_valid',
+      sql`${table.reserveId} is null or (${table.kind} = 'actual' and ${table.reserveId} <> ${table.id})`,
+    ),
+    check(
+      'cost_entries_release_actor_valid',
+      sql`${table.releaseActorId} is null or (length(${table.releaseActorId}) between 1 and 128 and ${table.releaseActorId} !~ '[[:cntrl:]]')`,
+    ),
+    check(
+      'cost_entries_release_reason_valid',
+      sql`${table.releaseReason} is null or (length(${table.releaseReason}) between 1 and 512 and length(btrim(${table.releaseReason})) > 0)`,
+    ),
+    check(
+      'cost_entries_release_fingerprint_valid',
+      sql`${table.releaseFingerprint} is null or ${table.releaseFingerprint} ~ '^[a-f0-9]{64}$'`,
+    ),
+    check(
+      'cost_entries_release_evidence_object',
+      sql`${table.releaseEvidence} is null or jsonb_typeof(${table.releaseEvidence}) = 'object'`,
+    ),
+    check(
+      'cost_entries_release_metadata_object',
+      sql`${table.releaseMetadata} is null or jsonb_typeof(${table.releaseMetadata}) = 'object'`,
+    ),
+    check(
+      'cost_entries_release_fields_valid',
+      sql`(${table.status} = 'released' and ${table.releaseActorId} is not null and ${table.releaseReason} is not null and ${table.releaseFingerprint} is not null and ${table.releaseEvidence} is not null and ${table.releaseMetadata} is not null) or (${table.status} <> 'released' and ${table.releaseActorId} is null and ${table.releaseReason} is null and ${table.releaseFingerprint} is null and ${table.releaseEvidence} is null and ${table.releaseMetadata} is null)`,
+    ),
+    check(
+      'cost_entries_closed_at_valid',
+      sql`(${table.kind} = 'reserve' and ${table.status} in ('settled', 'released') and ${table.closedAt} is not null) or ((${table.kind} <> 'reserve' or ${table.status} = 'active') and ${table.closedAt} is null)`,
+    ),
+  ],
+);
+
+export const recognitionOperations = pgTable(
+  'recognition_operations',
+  {
+    id: text('id').primaryKey(),
+    actorId: text('actor_id').notNull(),
+    workId: text('work_id').references(() => works.id, {
+      onDelete: 'restrict',
+    }),
+    pipelineStepId: text('pipeline_step_id').references(
+      () => pipelineSteps.id,
+      { onDelete: 'restrict' },
+    ),
+    pipelineAttemptId: text('pipeline_attempt_id').references(
+      () => pipelineAttempts.id,
+      { onDelete: 'restrict' },
+    ),
+    requestKey: text('request_key').notNull(),
+    requestFingerprint: char('request_fingerprint', { length: 64 }).notNull(),
+    budgetId: text('budget_id')
+      .notNull()
+      .references(() => budgets.id, { onDelete: 'restrict' }),
+    requestPayload: jsonb('request_payload').notNull(),
+    currency: char('currency', { length: 3 }).notNull(),
+    estimatedMicros: bigint('estimated_micros', { mode: 'bigint' }).notNull(),
+    state: text('state').notNull(),
+    reconciliationStatus: text('reconciliation_status').notNull(),
+    providerRequestId: text('provider_request_id'),
+    actualMicros: bigint('actual_micros', { mode: 'bigint' }),
+    resultRef: jsonb('result_ref'),
+    errorCode: text('error_code'),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    dispatchedAt: timestamp('dispatched_at', { withTimezone: true }),
+    reconciledAt: timestamp('reconciled_at', { withTimezone: true }),
+  },
+  (table) => [
+    unique('recognition_operations_actor_request_unique').on(
+      table.actorId,
+      table.requestKey,
+    ),
+    index('recognition_operations_actor_created_idx').on(
+      table.actorId,
+      table.createdAt.desc(),
+      table.id,
+    ),
+    index('recognition_operations_state_updated_idx').on(
+      table.state,
+      table.reconciliationStatus,
+      table.updatedAt,
+      table.id,
+    ),
+    index('recognition_operations_attempt_idx')
+      .on(table.pipelineAttemptId, table.createdAt, table.id)
+      .where(sql`${table.pipelineAttemptId} is not null`),
+    index('recognition_operations_step_idx')
+      .on(table.pipelineStepId, table.createdAt, table.id)
+      .where(sql`${table.pipelineStepId} is not null`),
+    check(
+      'recognition_operations_id_valid',
+      sql`length(${table.id}) BETWEEN 1 AND 128 AND ${table.id} !~ '[[:cntrl:]]'`,
+    ),
+    check(
+      'recognition_operations_actor_valid',
+      sql`length(${table.actorId}) BETWEEN 1 AND 128 AND ${table.actorId} !~ '[[:cntrl:]]'`,
+    ),
+    check(
+      'recognition_operations_request_key_valid',
+      sql`length(${table.requestKey}) BETWEEN 1 AND 128 AND ${table.requestKey} !~ '[[:cntrl:]]'`,
+    ),
+    check(
+      'recognition_operations_fingerprint_valid',
+      sql`${table.requestFingerprint} ~ '^[a-f0-9]{64}$'`,
+    ),
+    check(
+      'recognition_operations_budget_id_valid',
+      sql`length(${table.budgetId}) BETWEEN 1 AND 128 AND ${table.budgetId} !~ '[[:cntrl:]]'`,
+    ),
+    check(
+      'recognition_operations_request_object',
+      sql`jsonb_typeof(${table.requestPayload}) = 'object'`,
+    ),
+    check(
+      'recognition_operations_currency_valid',
+      sql`${table.currency} ~ '^[A-Z]{3}$'`,
+    ),
+    check(
+      'recognition_operations_estimate_range',
+      sql`${table.estimatedMicros} between 0 and 9223372036854775807`,
+    ),
+    check(
+      'recognition_operations_state_valid',
+      sql`${table.state} IN ('prepared', 'dispatched', 'uncertain', 'succeeded', 'not_charged', 'failed')`,
+    ),
+    check(
+      'recognition_operations_reconciliation_valid',
+      sql`${table.reconciliationStatus} IN ('not_required', 'pending', 'completed', 'no_charge')`,
+    ),
+    check(
+      'recognition_operations_state_reconciliation_valid',
+      sql`(${table.state} = 'prepared' AND ${table.reconciliationStatus} = 'not_required') OR (${table.state} = 'dispatched' AND ${table.reconciliationStatus} IN ('not_required', 'pending')) OR (${table.state} = 'uncertain' AND ${table.reconciliationStatus} = 'pending') OR (${table.state} = 'succeeded' AND ${table.reconciliationStatus} IN ('pending', 'completed')) OR (${table.state} = 'not_charged' AND ${table.reconciliationStatus} = 'no_charge') OR (${table.state} = 'failed' AND ${table.reconciliationStatus} = 'not_required')`,
+    ),
+    check(
+      'recognition_operations_provider_request_valid',
+      sql`${table.providerRequestId} IS NULL OR (length(${table.providerRequestId}) BETWEEN 1 AND 256 AND ${table.providerRequestId} !~ '[[:cntrl:]]')`,
+    ),
+    check(
+      'recognition_operations_actual_range',
+      sql`${table.actualMicros} is null or ${table.actualMicros} between 0 and 9223372036854775807`,
+    ),
+    check(
+      'recognition_operations_result_ref_object',
+      sql`${table.resultRef} IS NULL OR jsonb_typeof(${table.resultRef}) = 'object'`,
+    ),
+    check(
+      'recognition_operations_error_code_valid',
+      sql`${table.errorCode} IS NULL OR ${table.errorCode} ~ '^[A-Z][A-Z0-9_]{0,63}$'`,
+    ),
+    check(
+      'recognition_operations_dispatch_time_valid',
+      sql`(${table.state} = 'prepared' AND ${table.dispatchedAt} IS NULL) OR (${table.state} <> 'prepared' AND ${table.dispatchedAt} IS NOT NULL)`,
+    ),
+    check(
+      'recognition_operations_reconciled_time_valid',
+      sql`(${table.reconciliationStatus} IN ('completed', 'no_charge') AND ${table.reconciledAt} IS NOT NULL) OR (${table.reconciliationStatus} IN ('not_required', 'pending') AND ${table.reconciledAt} IS NULL)`,
     ),
   ],
 );

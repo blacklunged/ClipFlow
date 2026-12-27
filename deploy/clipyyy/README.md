@@ -85,6 +85,12 @@ env -u OPENROUTER_API_KEY CLIPYYY_HOME=/tmp/clipyyy-home \
 | `/tmp/clipyyy-uv-cache` | 958M, кеш установки, не нужен при работе |
 | `CLIPYYY_HOME` | 76M, из них `models/whisper` 75M для `tiny` |
 
+## Профиль A09 для API и worker
+
+Заранее поместите CTranslate2 snapshot `Systran/faster-whisper-small` ревизии `536b0662742c02347bc0e980a01041f333bce120` в отдельный каталог. ASR читает обязательные файлы `config.json`, `model.bin`, `tokenizer.json` и `vocabulary.txt`. SHA-256 модели проверяется перед запуском. Рабочие попытки используют локальный снимок в offline-режиме.
+
+Укажите в окружении API и worker путь `CLIPFLOW_WHISPER_MODEL_DIR` к этому каталогу и `CLIPFLOW_ASR_PYTHON` к Python закреплённого окружения. В выпускном образе заданы `/data/models/whisper-small` и `/opt/clipyyy/.venv/bin/python`. В обоих процессах должны быть доступны одинаковая модель и подготовленный каталог. Проверку `--check` и одиночный запуск на WAV описывает [контракт ASR](../../docs/contracts/asr-clipyyy.md).
+
 ## Реальный прогон 2026-12-24 (02.09)
 
 Пользователь разрешил платные вызовы OpenRouter и указал файл `/home/ubuntu/Downloads/Telegram Desktop/Funny_vid1.mp4`: 7 418 178 B, 47,48 с, 720×1280 H.264 30 fps и HE-AAC stereo 44,1 kHz. Перед вызовом публичный каталог OpenRouter повторно подтвердил `structured_outputs` и ставки моделей, а локальное распознавание `tiny` и `small` без OpenRouter подтвердило русскую речь (`small` вернул 12 фраз).

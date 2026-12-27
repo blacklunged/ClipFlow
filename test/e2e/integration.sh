@@ -5,6 +5,7 @@ node --test dist/integration/render.integration.test.js
 
 project="clipflow-test-${GITHUB_RUN_ID:-local}-$$"
 fixture_dir="$(mktemp -d)"
+source_url_key="$(printf '5a%.0s' {1..32})"
 api_pid=""
 worker_pid=""
 web_pid=""
@@ -37,12 +38,33 @@ docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d cl
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0006_pipeline_runs.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0007_pipeline_request_payload.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0008_highlights.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0009_sources_and_credentials.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0010_remote_imports_and_origin.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0011_media_previews.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0012_costs.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0013_extracted_audio.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0014_budgets.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0015_recognition_operations.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0016_local_transcription.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0001.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0006.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0008.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0009.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0010.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0011.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0012.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0013.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0014.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0015.sql
 db_host="$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${project}-postgres-1")"
 minio_host="$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${project}-minio-1")"
 database_url="postgres://clipflow:local-example-only-change-me@${db_host}:5432/clipflow"
+
+TEST_PREVIEW_FFMPEG=1 \
+  TEST_DATABASE_URL="$database_url" \
+  node --test \
+    dist/infrastructure/media/source-preview-media.integration.test.js \
+    dist/infrastructure/storage/sql-preview-cache.integration.test.js
 
 ffmpeg -hide_banner -loglevel error -y \
   -f lavfi -i testsrc2=size=640x360:rate=25:duration=5 \
@@ -57,6 +79,14 @@ ffmpeg -hide_banner -loglevel error -y \
 ffmpeg -hide_banner -loglevel error -y \
   -f lavfi -i sine=frequency=440:sample_rate=48000:duration=2 \
   -c:a pcm_s16le "$fixture_dir/audio.wav"
+ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i testsrc2=size=320x180:rate=25:duration=5 \
+  -f lavfi -i sine=frequency=440:sample_rate=48000:duration=5 \
+  -f lavfi -i sine=frequency=880:sample_rate=44100:duration=5 \
+  -map 0:v -map 1:a -map 2:a \
+  -c:v libx264 -preset ultrafast -pix_fmt yuv420p \
+  -c:a aac -metadata:s:a:0 language=rus -metadata:s:a:1 language=eng \
+  -shortest "$fixture_dir/multi-audio.mp4"
 ffmpeg -hide_banner -loglevel error -y \
   -f lavfi -i testsrc2=size=360x640:rate=25:duration=2 \
   -f lavfi -i sine=frequency=440:sample_rate=48000:duration=2 \
@@ -77,6 +107,16 @@ ffmpeg -hide_banner -loglevel error -y \
   -filter_complex '[0:v]setpts=PTS-STARTPTS[a];[1:v]setpts=PTS-STARTPTS+0.4/TB[b];[a][b]concat=n=2:v=1:a=0[v]' \
   -map '[v]' -fps_mode vfr -c:v libx264 -preset ultrafast -pix_fmt yuv420p \
   -movflags +faststart "$fixture_dir/vfr.mp4"
+ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i testsrc2=size=320x180:rate=25:duration=1.2 \
+  -f lavfi -i sine=frequency=440:sample_rate=48000:duration=1.2 \
+  -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -shortest \
+  -fflags +bitexact -flags:v +bitexact -flags:a +bitexact \
+  -movflags +faststart "$fixture_dir/a06.mp4"
+openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 1 \
+  -subj '/CN=fixture.test' \
+  -keyout "$fixture_dir/a06-fixture-key.pem" \
+  -out "$fixture_dir/a06-fixture-cert.pem" >/dev/null 2>&1
 ffmpeg -hide_banner -loglevel error -y \
   -f lavfi -i color=c=red:s=64x64 -frames:v 1 "$fixture_dir/banner.png"
 printf '\x89PNG\r\n\x1a\ninvalid' > "$fixture_dir/broken.png"
@@ -133,6 +173,42 @@ printf '{"run_id":"fake-run-1","status":"completed","clips":[{"id":"clip-1","ran
 SCRIPT
 chmod 755 "$fake_clipyyy_dir/clipyyy"
 
+fake_asr_dir="$fixture_dir/fake-asr"
+mkdir -p "$fake_asr_dir"
+touch "$fake_asr_dir/config.json" "$fake_asr_dir/model.bin" "$fake_asr_dir/tokenizer.json" "$fake_asr_dir/vocabulary.txt"
+cat > "$fake_asr_dir/python" <<'SCRIPT'
+#!/usr/bin/python3
+import json
+import os
+import sys
+import time
+import wave
+from pathlib import Path
+
+assert sys.argv[1] == "-I" and Path(sys.argv[2]).name == "transcribe.py"
+assert Path(os.environ["CLIPYYY_HOME"]).is_absolute()
+assert os.environ["HF_HUB_OFFLINE"] == "1"
+assert not any("OPENROUTER" in key or "CLIPYYY_LLM" in key for key in os.environ)
+with wave.open(sys.argv[3], "rb") as audio:
+    duration_ms = audio.getnframes() * 1000 / audio.getframerate()
+if 600 <= duration_ms < 700:
+    sys.exit(1)
+if 700 <= duration_ms < 800:
+    time.sleep(15)
+silent = 800 <= duration_ms < 900
+print(json.dumps({
+    "language": "ru",
+    "model": "small",
+    "words": [] if silent else [
+        {"word": "Проверка", "start": 0.1, "end": 0.2},
+        {"word": "речи.", "start": 0.3, "end": 0.5},
+    ],
+    "sentences": [] if silent else [{"text": "Проверка речи.", "start": 0.1, "end": 0.5}],
+    "resources": {"wallMs": 12, "cpuMs": 5, "peakRssBytes": 1024, "diskBytes": 512},
+}))
+SCRIPT
+chmod 755 "$fake_asr_dir/python"
+
 TEST_DATABASE_URL="$database_url" \
   node --test dist/modules/pipeline/work.integration.test.js dist/modules/pipeline/exchange.integration.test.js dist/modules/pipeline/step-state.integration.test.js dist/modules/pipeline/attempt-lease.integration.test.js dist/modules/pipeline/step-delivery.integration.test.js dist/modules/pipeline/step-control.integration.test.js dist/modules/pipeline/step-retry.integration.test.js dist/modules/pipeline/worker-runner.integration.test.js dist/integration/background-copy.integration.test.js dist/infrastructure/storage/sql-artifact-registry.integration.test.js
 TEST_DATABASE_URL="$database_url" \
@@ -158,10 +234,13 @@ TEST_MEDIA_FIXTURE="$fixture_dir/full.mp4" \
 api_port="$((31000 + $$ % 10000))"
 start_api() {
   env -u OPENROUTER_API_KEY \
+    CLIPFLOW_ASR_PYTHON="${CLIPFLOW_TEST_ASR_PYTHON:-$fake_asr_dir/python}" \
+    CLIPFLOW_WHISPER_MODEL_DIR="${CLIPFLOW_TEST_WHISPER_MODEL_DIR:-$fake_asr_dir}" \
     DATABASE_URL="$database_url" \
     CLIPFLOW_OPERATOR_ID=operator-1 CLIPFLOW_OPERATOR_TOKEN=local-integration-token \
     CLIPFLOW_ARTIFACT_DIR="$fixture_dir/objects" \
     CLIPFLOW_STAGING_DIR="$fixture_dir/staging" \
+    CLIPFLOW_PREVIEW_DIR="$fixture_dir/previews" \
     CLIPFLOW_UPLOAD_DIR="$fixture_dir/uploads" \
     CLIPFLOW_JOB_DIR="$fixture_dir/jobs" \
     CLIPFLOW_MODEL_CACHE_DIR="$fixture_dir/models" \
@@ -173,6 +252,11 @@ start_api() {
     CLIPFLOW_S3_ACCESS_KEY_ID=local-example-admin \
     CLIPFLOW_S3_SECRET_ACCESS_KEY=local-example-only-change-me \
     CLIPFLOW_S3_FORCE_PATH_STYLE=true \
+    CLIPFLOW_SOURCE_URL_KEY="$source_url_key" \
+    CLIPFLOW_SOURCE_URL_KEY_ID=integration-v1 \
+    CLIPFLOW_REMOTE_MAX_BYTES=4194304 \
+    CLIPFLOW_REMOTE_TIMEOUT_MS=30000 \
+    CLIPFLOW_REMOTE_IDLE_TIMEOUT_MS=10000 \
     CLIPFLOW_CLIPYYY_BIN="$fake_clipyyy_dir/clipyyy" \
     PORT="$api_port" \
     node dist/main.js >> "$fixture_dir/api.log" 2>&1 &
@@ -186,12 +270,17 @@ start_api() {
 
 start_worker() {
   env -u OPENROUTER_API_KEY \
+    CLIPFLOW_ASR_PYTHON="${CLIPFLOW_TEST_ASR_PYTHON:-$fake_asr_dir/python}" \
+    CLIPFLOW_WHISPER_MODEL_DIR="${CLIPFLOW_TEST_WHISPER_MODEL_DIR:-$fake_asr_dir}" \
     DATABASE_URL="$database_url" \
     CLIPFLOW_ARTIFACT_DIR="$fixture_dir/objects" \
+    CLIPFLOW_JOB_DIR="$fixture_dir/jobs" \
     CLIPFLOW_STAGING_DIR="$fixture_dir/staging" \
     CLIPFLOW_UPLOAD_DIR="$fixture_dir/uploads" \
     CLIPFLOW_MAX_UPLOAD_BYTES=4194304 \
     CLIPFLOW_CHUNK_SIZE_BYTES=65536 \
+    CLIPFLOW_SOURCE_URL_KEY="$source_url_key" \
+    CLIPFLOW_SOURCE_URL_KEY_ID=integration-v1 \
     CLIPFLOW_WORKER_LEASE_MS=1000 \
     CLIPFLOW_WORKER_HEARTBEAT_MS=250 \
     CLIPFLOW_WORKER_POLL_MS=50 \
@@ -206,11 +295,47 @@ start_worker() {
 
 start_api
 TEST_API_URL="http://127.0.0.1:${api_port}" \
+  TEST_DATABASE_URL="$database_url" \
+  TEST_OPERATOR_TOKEN=local-integration-token \
+  TEST_A06_FIXTURE="$fixture_dir/a06.mp4" \
+  TEST_A06_CERT_FILE="$fixture_dir/a06-fixture-cert.pem" \
+  TEST_A06_KEY_FILE="$fixture_dir/a06-fixture-key.pem" \
+  TEST_A06_ARTIFACT_DIR="$fixture_dir/objects" \
+  TEST_A06_STAGING_DIR="$fixture_dir/staging" \
+  TEST_A06_WORKER_ENTRY="$PWD/dist/integration/a06-test-worker.js" \
+  TEST_S3_ENDPOINT="http://${minio_host}:9000" \
+  TEST_S3_REGION=us-east-1 \
+  TEST_S3_ACCESS_KEY=local-example-admin \
+  TEST_S3_SECRET_KEY=local-example-only-change-me \
+  CLIPFLOW_SOURCE_URL_KEY="$source_url_key" \
+  CLIPFLOW_SOURCE_URL_KEY_ID=integration-v1 \
+  node --test dist/integration/api-remote-source.integration.test.js
+TEST_API_URL="http://127.0.0.1:${api_port}" \
+  TEST_DATABASE_URL="$database_url" \
+  TEST_OPERATOR_TOKEN=local-integration-token \
+  node --test dist/integration/api-remote.integration.test.js
+TEST_API_URL="http://127.0.0.1:${api_port}" \
+  TEST_DATABASE_URL="$database_url" \
+  TEST_OPERATOR_TOKEN=local-integration-token \
+  node --test dist/integration/api-source-replace.integration.test.js
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow \
+  -c "UPDATE pipeline_steps SET status = 'cancelled', next_attempt_at = NULL, updated_at = now() WHERE stage = 'remoteFetch' AND status = 'queued'"
+TEST_API_URL="http://127.0.0.1:${api_port}" \
   TEST_OPERATOR_TOKEN=local-integration-token \
   TEST_MEDIA_FIXTURE="$fixture_dir/full.mp4" \
   TEST_SHORT_FIXTURE="$fixture_dir/short.mp4" \
   TEST_VFR_FIXTURE="$fixture_dir/vfr.mp4" \
   node --test dist/integration/api-highlights.integration.test.js
+TEST_API_URL="http://127.0.0.1:${api_port}" \
+  TEST_OPERATOR_TOKEN=local-integration-token \
+  TEST_AUDIO_FIXTURE="$fixture_dir/audio.wav" \
+  node --test dist/integration/api-transcripts.integration.test.js
+TEST_API_URL="http://127.0.0.1:${api_port}" \
+  TEST_DATABASE_URL="$database_url" \
+  TEST_OPERATOR_TOKEN=local-integration-token \
+  TEST_MEDIA_FIXTURE="$fixture_dir/full.mp4" \
+  TEST_VFR_FIXTURE="$fixture_dir/vfr.mp4" \
+  node --test dist/integration/api-previews.integration.test.js
 TEST_API_URL="http://127.0.0.1:${api_port}" \
   TEST_DATABASE_URL="$database_url" \
   TEST_OPERATOR_TOKEN=local-integration-token \
@@ -247,6 +372,13 @@ TEST_API_URL="http://127.0.0.1:${api_port}" \
   node --test dist/integration/api-restart.integration.test.js
 
 start_worker
+TEST_API_URL="http://127.0.0.1:${api_port}" \
+  TEST_DATABASE_URL="$database_url" \
+  TEST_OPERATOR_TOKEN=local-integration-token \
+  TEST_MULTI_AUDIO_FIXTURE="$fixture_dir/multi-audio.mp4" \
+  TEST_REAL_ASR_FIXTURE="${TEST_REAL_ASR_FIXTURE:-}" \
+  TEST_ASR_MODE="${TEST_ASR_MODE:-fake}" \
+  node --test dist/integration/api-recognition.integration.test.js
 TEST_API_URL="http://127.0.0.1:${api_port}" \
   TEST_OPERATOR_TOKEN=local-integration-token \
   TEST_MEDIA_FIXTURE="$fixture_dir/full.mp4" \

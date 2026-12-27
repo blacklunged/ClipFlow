@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -7,6 +7,7 @@ import { FfmpegClipRenderer } from '../infrastructure/media/ffmpeg-clip-renderer
 import { FfmpegExecutor } from '../infrastructure/media/ffmpeg-executor.js';
 import { FfprobeMediaProbe } from '../infrastructure/media/ffprobe-media-probe.js';
 import { runBoundedProcess } from '../infrastructure/process/bounded-process.js';
+import { generateAss } from '../modules/clips/captions/ass.js';
 
 async function ffprobeJson(path: string): Promise<Record<string, unknown>> {
   const result = await runBoundedProcess(
@@ -15,6 +16,47 @@ async function ffprobeJson(path: string): Promise<Record<string, unknown>> {
     { maxStdoutBytes: 2 * 1024 * 1024, maxStderrBytes: 64 * 1024 },
   );
   return JSON.parse(result.stdout.toString('utf8')) as Record<string, unknown>;
+}
+
+async function grayFrame(
+  path: string,
+  frameNumber: number,
+  width: number,
+  height: number,
+): Promise<Buffer> {
+  const result = await runBoundedProcess(
+    'ffmpeg',
+    [
+      '-v',
+      'error',
+      '-i',
+      path,
+      '-map',
+      '0:v:0',
+      '-vf',
+      `select=eq(n\\,${frameNumber}),format=gray`,
+      '-frames:v',
+      '1',
+      '-pix_fmt',
+      'gray',
+      '-f',
+      'rawvideo',
+      'pipe:1',
+    ],
+    {
+      maxStdoutBytes: width * height + 1024,
+      maxStderrBytes: 64 * 1024,
+    },
+  );
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stdout.length, width * height);
+  return result.stdout;
+}
+
+function brightPixels(frame: Buffer): number {
+  let count = 0;
+  for (const value of frame) if (value > 100) count += 1;
+  return count;
 }
 
 test('renders preview and final profiles with verified MP4 properties', async () => {
@@ -386,6 +428,72 @@ test('adds a silent AAC track when the source has no audio', async () => {
     );
     assert.equal(audio?.codec, 'aac');
     assert.equal(audio?.sampleRate, 48000);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('burns Cyrillic ASS only inside its interval and leaves disabled render clean', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'clipflow-render-captions-'));
+  const source = join(directory, 'source.mp4');
+  const subtitlePath = join(directory, 'captions.ass');
+  const captioned = join(directory, 'captioned.mp4');
+  const plain = join(directory, 'plain.mp4');
+  const executor = new FfmpegExecutor();
+  const probe = new FfprobeMediaProbe();
+  try {
+    await executor.run([
+      '-hide_banner',
+      '-nostdin',
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=black:size=160x90:rate=30:duration=2',
+      '-c:v',
+      'libx264',
+      '-pix_fmt',
+      'yuv420p',
+      source,
+    ]);
+    await writeFile(
+      subtitlePath,
+      generateAss([{ startMs: 500, endMs: 1_500, text: 'Привет, мир!' }]),
+    );
+    const renderer = new FfmpegClipRenderer(executor, probe);
+    await renderer.render({
+      inputPath: source,
+      outputPath: captioned,
+      startMs: 0,
+      endMs: 2_000,
+      profile: 'vertical-360-preview',
+      subtitlePath,
+    });
+    await renderer.render({
+      inputPath: source,
+      outputPath: plain,
+      startMs: 0,
+      endMs: 2_000,
+      profile: 'vertical-360-preview',
+    });
+
+    const insideCaption = await grayFrame(captioned, 30, 360, 640);
+    const insidePlain = await grayFrame(plain, 30, 360, 640);
+    const beforeCaption = await grayFrame(captioned, 3, 360, 640);
+    const afterCaption = await grayFrame(captioned, 57, 360, 640);
+    assert.ok(
+      brightPixels(insideCaption) > 100,
+      `caption pixels=${brightPixels(insideCaption)}`,
+    );
+    assert.equal(brightPixels(insidePlain), 0);
+    assert.ok(
+      brightPixels(beforeCaption) < 10,
+      `captions visible before cue: ${brightPixels(beforeCaption)}`,
+    );
+    assert.ok(
+      brightPixels(afterCaption) < 10,
+      `captions visible after cue: ${brightPixels(afterCaption)}`,
+    );
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

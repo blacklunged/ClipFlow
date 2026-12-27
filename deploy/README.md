@@ -1,5 +1,62 @@
 # Локальные сервисы A01
 
+## Единый образ API и worker
+
+Корневой `Dockerfile` собирает Node.js-приложение, закреплённый `clipyyy`
+`fb45e2b`, FFmpeg с libass и кириллические шрифты Lato/DejaVu Sans. API и
+worker используют один и тот же образ с командами `node dist/main.js` и
+`node dist/worker.js`; `deploy/compose.release.yml` задаёт основные сервисы,
+общие тома и закрытую сеть для PostgreSQL и Redis.
+
+Подготовка образа и release gate проверены локально. Образ ещё не опубликован
+в registry, а `07.04–07.07` не развёрнуты: для серверного пилота нужны
+отдельное разрешение, доступ к выбранному провайдеру и параметры окружения.
+
+```bash
+commit="$(git rev-parse HEAD)"
+docker build --build-arg "CLIPFLOW_REVISION=${commit}" -t "clipflow:${commit}" .
+bash test/e2e/image-smoke.sh "clipflow:${commit}" "${commit}"
+```
+
+Smoke-проверка запускает роли из одного образа, применяет миграции, проверяет
+шрифты, libass, `clipyyy`, готовность API/worker и выполняет фоновый
+вертикальный рендер через worker. `GET /health` проверяет доступ к таблице
+`works` и возвращает `503` при недоступной БД; `GET /health/live` проверяет
+только процесс API. Worker создаёт `CLIPFLOW_WORKER_READY_FILE` после
+проверки доступности схемы и удаляет его при штатной остановке.
+
+### Проверка выпуска и digest
+
+`tools/release-image.sh` выполняет release gate на чистом checkout текущего
+коммита: собирает образ с точной меткой ревизии, запускает `image-smoke.sh` и
+только после успешного тестового рендера публикует образ, если явно передан
+`--publish`. При ошибке сборки или smoke публикация не запускается.
+
+```bash
+bash tools/release-image.sh
+bash tools/release-image.sh --publish ghcr.io/blacklunged/clipflow
+```
+
+Перед публикацией должны быть выданы отдельное разрешение и доступ к registry.
+Скрипт отправляет неизменяемый тег с полным SHA коммита и печатает адрес для
+развёртывания в формате `repository@sha256:...`. Для Compose используйте
+именно digest, а не тег:
+
+```bash
+export CLIPFLOW_IMAGE='ghcr.io/blacklunged/clipflow@sha256:<digest>'
+docker compose --env-file deploy/.env -f deploy/compose.release.yml up -d --wait
+```
+
+Ручной workflow `.github/workflows/release.yml` проверяет точный `github.sha`
+и по умолчанию только собирает и тестирует образ. Публикация в GHCR включается
+отдельным флажком `publish`; digest и адрес развёртывания записываются в summary
+запуска. Автоматических публикаций из CI нет.
+
+`deploy/compose.release.yml` не публикует PostgreSQL и Redis. API по умолчанию
+привязан к `127.0.0.1`; перед внешним пилотом доступ оператора должен идти
+через TLS-прокси и firewall, а не через прямой порт БД. Секреты задаются в
+защищённом `.env`, а не в Git и не в командной строке.
+
 Создайте `deploy/.env` из `.env.example` и замените демонстрационные пароли. Запуск из корня:
 
 ```bash

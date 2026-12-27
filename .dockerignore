@@ -1,0 +1,13 @@
+.git
+.github
+.agents
+.clipflow
+node_modules
+dist
+dist-web
+coverage
+*.tsbuildinfo
+.env
+.env.*
+!.env.example
+test/fixtures/*.mp4

@@ -4,6 +4,7 @@ export type RenderRequest = Readonly<{
   startMs: number;
   endMs: number;
   profile?: RenderProfileName;
+  subtitlePath?: string;
   timeoutMs?: number;
   signal?: AbortSignal;
 }>;
@@ -52,6 +53,11 @@ export function validateRenderRequest(request: RenderRequest): void {
     throw new RenderValidationError('endMs');
   if (request.profile !== undefined && !(request.profile in RENDER_PROFILES))
     throw new RenderValidationError('profile');
+  if (
+    request.subtitlePath !== undefined &&
+    (!request.subtitlePath.trim() || request.subtitlePath.includes('\0'))
+  )
+    throw new RenderValidationError('subtitlePath');
 }
 
 function rotationFilter(rotation: number | null): string {

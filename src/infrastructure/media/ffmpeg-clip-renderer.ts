@@ -1,4 +1,4 @@
-import { access, mkdir, mkdtemp, rename, rm } from 'node:fs/promises';
+import { access, copyFile, mkdir, mkdtemp, rename, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import {
   buildAudioFilter,
@@ -39,6 +39,7 @@ export class FfmpegClipRenderer {
   async render(request: RenderRequest): Promise<void> {
     validateRenderRequest(request);
     await access(request.inputPath);
+    if (request.subtitlePath) await access(request.subtitlePath);
     await this.resources.run(
       async () => {
         const profile =
@@ -62,6 +63,14 @@ export class FfmpegClipRenderer {
         );
         const releaseActive = markTemporaryPathActive(outputDirectory);
         const temporaryOutput = join(outputDirectory, 'result.mp4');
+        let subtitleFilename: string | null = null;
+        if (request.subtitlePath) {
+          subtitleFilename = 'captions.ass';
+          await copyFile(
+            request.subtitlePath,
+            join(outputDirectory, subtitleFilename),
+          );
+        }
         const hasAudio = inputProbe.streams.some(
           (stream) => stream.kind === 'audio',
         );
@@ -78,7 +87,7 @@ export class FfmpegClipRenderer {
               '-i',
               request.inputPath,
               '-filter_complex',
-              `[0:v:0]${buildVideoFilter(profile, request.startMs, request.endMs, video)}[v];${hasAudio ? `[0:a:0]${buildAudioFilter(request.startMs, request.endMs)}[a]` : `${buildAudioFilter(request.startMs, request.endMs, false)}[a]`}`,
+              `[0:v:0]${buildVideoFilter(profile, request.startMs, request.endMs, video)}${subtitleFilename ? `,ass=${subtitleFilename}` : ''}[v];${hasAudio ? `[0:a:0]${buildAudioFilter(request.startMs, request.endMs)}[a]` : `${buildAudioFilter(request.startMs, request.endMs, false)}[a]`}`,
               '-map',
               '[v]',
               '-map',
@@ -107,6 +116,7 @@ export class FfmpegClipRenderer {
               signal: request.signal,
               timeoutMs,
               resourcePath: outputParent,
+              ...(subtitleFilename ? { cwd: outputDirectory } : {}),
               onProgress: undefined,
             },
           );

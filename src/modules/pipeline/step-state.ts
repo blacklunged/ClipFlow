@@ -321,12 +321,25 @@ export class PipelineStepStateService {
     if (command.type === 'start')
       await this.activateAttempt(tx, row, command.attemptId, now);
 
-    if (command.type === 'succeed') {
-      if (row.accepted_result_ref !== null)
-        throw new PipelineStepTransitionError('RESULT_ALREADY_ACCEPTED');
-      if (!(await this.inputExists(tx, row.work_id, command.resultRef)))
+    const acceptedResult = parseAcceptedResultRef(row.accepted_result_ref);
+    const requestedResult =
+      command.type === 'succeed' ? parseInputRef(command.resultRef) : null;
+    if (command.type === 'succeed' && requestedResult) {
+      if (acceptedResult !== null) {
+        if (
+          acceptedResult.id !== requestedResult.id ||
+          acceptedResult.revision !== requestedResult.revision
+        )
+          throw new PipelineStepTransitionError('RESULT_ALREADY_ACCEPTED');
+      } else if (!(await this.inputExists(tx, row.work_id, requestedResult)))
         throw new PipelineStepTransitionError('RESULT_NOT_AVAILABLE');
-    }
+    } else if (
+      acceptedResult !== null &&
+      command.type !== 'start' &&
+      command.type !== 'expire_lease' &&
+      command.type !== 'retry'
+    )
+      throw new PipelineStepTransitionError('RESULT_ALREADY_ACCEPTED');
 
     if (current.status === 'running' && target !== 'running')
       await this.finishActiveAttempt(tx, row, command, target, now);
@@ -335,9 +348,13 @@ export class PipelineStepStateService {
       command.type === 'queue' && missingInputRefs.length > 0
         ? 'waiting_manual'
         : target;
-    const resultRef =
-      command.type === 'succeed'
-        ? tx.json(parseInputRef(command.resultRef))
+    const resultRef = requestedResult
+      ? tx.json(requestedResult)
+      : acceptedResult !== null &&
+          (command.type === 'start' ||
+            command.type === 'expire_lease' ||
+            command.type === 'retry')
+        ? tx.json(acceptedResult)
         : null;
     const nextAttemptAt =
       command.type === 'retry' ? command.nextAttemptAt : null;

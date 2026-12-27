@@ -36,7 +36,13 @@ export interface HighlightFrameExtractor {
     positionMs: number,
     direction: HighlightFrameDirection,
     signal?: AbortSignal,
+    context?: HighlightFrameContext,
   ): Promise<ExtractedHighlightFrame>;
+}
+
+export interface HighlightFrameContext {
+  readonly workId: string;
+  readonly actorId: string;
 }
 
 export function selectFrameIndex(
@@ -99,6 +105,9 @@ export class HighlightFrameService {
     if (!source) throw new HighlightFrameError('SOURCE_NOT_FOUND');
     if (source.durationMs !== null && positionMs > source.durationMs)
       throw new HighlightFrameError('INVALID_FRAME_REQUEST', 'positionMs');
-    return this.extractor.extract(source, positionMs, direction, signal);
+    return this.extractor.extract(source, positionMs, direction, signal, {
+      workId,
+      actorId,
+    });
   }
 }

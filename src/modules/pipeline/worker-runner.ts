@@ -1,4 +1,4 @@
-import type { Sql } from 'postgres';
+import type { Sql, TransactionSql } from 'postgres';
 import { PipelineAttemptLeaseService } from './attempt-lease.js';
 import {
   type PipelineFailureReport,
@@ -16,13 +16,19 @@ import {
 export interface PipelineStepExecutionContext {
   stepId: string;
   attemptId: string;
+  attemptNo: number;
   workerId: string;
   signal: AbortSignal;
 }
 
+export interface PipelineStepOutput {
+  resultRef: PipelineInputRef;
+  persist: (tx: TransactionSql) => Promise<void>;
+}
+
 export type PipelineStepHandler = (
   context: PipelineStepExecutionContext,
-) => Promise<PipelineInputRef>;
+) => Promise<PipelineInputRef | PipelineStepOutput>;
 
 export class PipelineExecutionError extends Error {
   readonly failure: PipelineFailureReport;
@@ -227,7 +233,13 @@ export class PipelineWorkerRunner {
     );
     if (!lease) return idleResult();
 
-    return this.execute(lease.stepId, lease.attemptId, handler, signal);
+    return this.execute(
+      lease.stepId,
+      lease.attemptId,
+      lease.attemptNo,
+      handler,
+      signal,
+    );
   }
 
   async run(signal: AbortSignal): Promise<void> {
@@ -248,6 +260,7 @@ export class PipelineWorkerRunner {
   private async execute(
     stepId: string,
     attemptId: string,
+    attemptNo: number,
     handler: PipelineStepHandler,
     externalSignal?: AbortSignal,
   ): Promise<PipelineWorkerRunOnceResult> {
@@ -288,14 +301,15 @@ export class PipelineWorkerRunner {
       }
     })();
 
-    let resultRef: PipelineInputRef | undefined;
+    let output: PipelineInputRef | PipelineStepOutput | undefined;
     let handlerError: unknown;
     let handlerThrew = false;
     try {
       if (!externallyInterrupted)
-        resultRef = await handler({
+        output = await handler({
           stepId,
           attemptId,
+          attemptNo,
           workerId: this.options.workerId,
           signal: handlerAbort.signal,
         });
@@ -328,10 +342,11 @@ export class PipelineWorkerRunner {
       );
 
     try {
+      if (!output) throw new Error('MISSING_PIPELINE_RESULT');
       await this.leases.complete(stepId, {
         attemptId,
         workerId: this.options.workerId,
-        resultRef: resultRef as PipelineInputRef,
+        ...('resultRef' in output ? output : { resultRef: output }),
       });
       return {
         processed: true,
