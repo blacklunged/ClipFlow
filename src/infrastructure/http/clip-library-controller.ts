@@ -1,9 +1,7 @@
 import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
-import { pipeline } from 'node:stream/promises';
-import type { ReviewMedia } from '../../modules/clips/library/review-media.js';
-import { PreviewError } from '../../modules/sources/previews/preview-error.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { pipeline } from 'node:stream/promises';
 import {
   BadRequestException,
   Body,
@@ -14,11 +12,11 @@ import {
   NotFoundException,
   Param,
   Post,
-  Req,
   Query,
-  UnprocessableEntityException,
+  Req,
   Res,
   ServiceUnavailableException,
+  UnprocessableEntityException,
 } from '@nestjs/common';
 import type { OperatorSession } from '../../modules/access/session.js';
 import { ClipBytesError } from '../../modules/clips/library/external.js';
@@ -26,6 +24,8 @@ import {
   type ClipLibrary,
   LibraryError,
 } from '../../modules/clips/library/library.js';
+import type { ReviewMedia } from '../../modules/clips/library/review-media.js';
+import { PreviewError } from '../../modules/sources/previews/preview-error.js';
 
 function failure(error: unknown): never {
   if (error instanceof PreviewError)
@@ -35,9 +35,11 @@ function failure(error: unknown): never {
   if (error instanceof LibraryError) {
     if (error.code === 'CLIP_NOT_FOUND')
       throw new NotFoundException(error.code);
+    if (error.code === 'REVIEW_PREVIEW_NOT_FOUND')
+      throw new NotFoundException(error.code);
     if (error.code === 'QC_FAILED' || error.code === 'FRAME_OUT_OF_RANGE')
       throw new UnprocessableEntityException(error.code);
-    if (error.code === 'IMPORT_CONFLICT')
+    if (error.code === 'IMPORT_CONFLICT' || error.code === 'REVIEW_CONFLICT')
       throw new ConflictException(error.code);
     throw new BadRequestException(error.code);
   }
@@ -123,6 +125,27 @@ export class ClipLibraryController {
     } finally {
       res.off('close', close);
     }
+  }
+
+  @Post('clip-versions/:id/reviews')
+  async review(
+    @Req() req: IncomingMessage,
+    @Param('workId') workId: string,
+    @Param('id') id: string,
+    @Body() body: unknown,
+  ) {
+    const { actorId } = this.session.require(req, true);
+    return this.library.review(workId, actorId, id, body).catch(failure);
+  }
+
+  @Get('clip-versions')
+  async list(
+    @Req() req: IncomingMessage,
+    @Param('workId') workId: string,
+    @Query('query') query?: unknown,
+  ) {
+    const { actorId } = this.session.require(req);
+    return this.library.list(workId, actorId, query).catch(failure);
   }
 
   @Get('clip-versions/:id')
