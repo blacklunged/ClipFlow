@@ -282,7 +282,7 @@ TEST_MEDIA_FIXTURE="$fixture_dir/full.mp4" \
 api_port="$((31000 + $$ % 10000))"
 start_api() {
   env -u OPENROUTER_API_KEY \
-    CLIPFLOW_ASR_PYTHON="${CLIPFLOW_TEST_ASR_PYTHON:-$fake_asr_dir/python}" \
+    CLIPFLOW_ASR_PYTHON="${1:-${CLIPFLOW_TEST_ASR_PYTHON:-$fake_asr_dir/python}}" \
     CLIPFLOW_WHISPER_MODEL_DIR="${CLIPFLOW_TEST_WHISPER_MODEL_DIR:-$fake_asr_dir}" \
     DATABASE_URL="$database_url" \
     CLIPFLOW_OPERATOR_ID=operator-1 CLIPFLOW_OPERATOR_TOKEN=local-integration-token \
@@ -341,7 +341,7 @@ start_worker() {
   grep -q 'ClipFlow worker .* started' "$fixture_dir/worker.log"
 }
 
-start_api
+start_api "$fixture_dir/unavailable-asr-python"
 TEST_API_URL="http://127.0.0.1:${api_port}" \
   TEST_DATABASE_URL="$database_url" \
   TEST_OPERATOR_TOKEN=local-integration-token \

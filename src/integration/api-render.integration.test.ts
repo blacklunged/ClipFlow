@@ -365,6 +365,47 @@ test('exports a 30-second MP4, preserves QC and rejects invalid or failed render
       null,
     );
 
+    const recognition = await expectStatus(
+      await fetch(
+        `${base}/api/v1/works/${workId}/recognition/plan?sourceArtifactId=${shortAudioId}&mode=full`,
+        { headers },
+      ),
+      200,
+    );
+    const plan = (await recognition.json()) as {
+      provider: { available: boolean };
+      manualImportAvailable: boolean;
+    };
+    assert.equal(plan.provider.available, false);
+    assert.equal(plan.manualImportAvailable, true);
+    const imported = await expectStatus(
+      await post(`/works/${workId}/transcripts/import`, {
+        format: 'srt',
+        content: '1\n00:00:00,100 --> 00:00:00,800\nРучные титры.\n',
+        timeBase: 'source',
+        audioArtifactId: shortAudioId,
+      }),
+      201,
+    );
+    const { id: transcriptId, revision } = (await imported.json()) as {
+      id: string;
+      revision: number;
+    };
+    const captions = { transcriptId, revision };
+    const manualRender = await expectStatus(
+      await post(renderPath, {
+        sourceArtifactId: shortAudioId,
+        startMs: 0,
+        endMs: 1000,
+        profile: 'vertical-360-preview',
+        captions,
+      }),
+      201,
+    );
+    const manual = (await manualRender.json()) as Result;
+    assert.equal(manual.quality.passed, true);
+    assert.deepEqual(manual.version.snapshot.captions, captions);
+
     const downloadPath = `${base}/api/v1/artifacts/${result.artifact.id}/content?download=1`;
     await expectStatus(await fetch(downloadPath), 401);
     const download = await expectStatus(
