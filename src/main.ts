@@ -48,6 +48,7 @@ import {
   SourceRequestError,
 } from './contracts/source.js';
 import { ClipLibraryController } from './infrastructure/http/clip-library-controller.js';
+import { ReviewMedia } from './modules/clips/library/review-media.js';
 import { ClipLibrary } from './modules/clips/library/library.js';
 import { sendPreviewBytes } from './infrastructure/http/range-stream.js';
 import { HttpsSourceUrlNormalizer } from './infrastructure/http/source-url.js';
@@ -1998,31 +1999,33 @@ async function bootstrap(): Promise<void> {
   const previewCache = new SqlPreviewCache(db);
   const previewSources = new SqlPreviewSourceCatalog(db);
   const previewStorage = new FilePreviewBlobStore(previewDir);
+  const frameMedia = new FfmpegSourcePreview({
+    ffmpegBinary: ffmpegBin,
+    ffprobeBinary: env.CLIPFLOW_FFPROBE_BIN ?? 'ffprobe',
+    ffmpegTimeoutMs,
+    ffprobeTimeoutMs,
+    resources: mediaResources,
+  });
+  const windowMedia = new FfmpegSourceWindow({
+    ffmpegBinary: ffmpegBin,
+    ffprobeBinary: env.CLIPFLOW_FFPROBE_BIN ?? 'ffprobe',
+    ffmpegTimeoutMs,
+    ffprobeTimeoutMs,
+    resources: mediaResources,
+  });
   const previews = new SourcePreviewService({
     workAccess: works,
     sources: previewSources,
     cache: previewCache,
     storage: previewStorage,
-    media: new FfmpegSourcePreview({
-      ffmpegBinary: ffmpegBin,
-      ffprobeBinary: env.CLIPFLOW_FFPROBE_BIN ?? 'ffprobe',
-      ffmpegTimeoutMs,
-      ffprobeTimeoutMs,
-      resources: mediaResources,
-    }),
+    media: frameMedia,
   });
   const sourceWindows = new SourceWindowService({
     workAccess: works,
     sources: previewSources,
     cache: previewCache,
     storage: previewStorage,
-    media: new FfmpegSourceWindow({
-      ffmpegBinary: ffmpegBin,
-      ffprobeBinary: env.CLIPFLOW_FFPROBE_BIN ?? 'ffprobe',
-      ffmpegTimeoutMs,
-      ffprobeTimeoutMs,
-      resources: mediaResources,
-    }),
+    media: windowMedia,
   });
   const highlightFrames = new HighlightFrameService(
     new PreviewBackedHighlightFrameExtractor(
@@ -2173,6 +2176,10 @@ async function bootstrap(): Promise<void> {
       { provide: 'EXCHANGE', useValue: exchange },
       { provide: 'LINKS', useValue: links },
       { provide: 'UPLOADS', useValue: uploads },
+      {
+        provide: 'REVIEW_MEDIA',
+        useValue: new ReviewMedia(db, library, frameMedia, windowMedia),
+      },
       { provide: 'LIBRARY', useValue: library },
       { provide: 'CLIPS', useValue: clips },
       { provide: 'RENDERS', useValue: renders },

@@ -9,11 +9,16 @@ import type {
   Mp4QualityChecker,
   Mp4QualityReport,
 } from '../quality/mp4-quality.js';
-import { inspectExternal } from './external.js';
+import { inspectExternal, verifyClipBytes } from './external.js';
 
 export class LibraryError extends Error {
   constructor(
-    readonly code: 'CLIP_NOT_FOUND' | 'INVALID_IMPORT' | 'IMPORT_CONFLICT',
+    readonly code:
+      | 'CLIP_NOT_FOUND'
+      | 'INVALID_IMPORT'
+      | 'IMPORT_CONFLICT'
+      | 'QC_FAILED'
+      | 'FRAME_OUT_OF_RANGE',
   ) {
     super(code);
   }
@@ -124,6 +129,26 @@ export class ClipLibrary {
       where v.work_id=${workId} and w.owner_id=${actorId} and v.id=${id}`;
     if (!version) throw new LibraryError('CLIP_NOT_FOUND');
     return version;
+  }
+
+  async verified(
+    workId: string,
+    actorId: string,
+    id: string,
+    signal?: AbortSignal,
+  ) {
+    const version = await this.get(workId, actorId, id);
+    if (!version.quality.passed) throw new LibraryError('QC_FAILED');
+    const media = await this.links.get(workId, version.linkId, actorId);
+    if (
+      !media ||
+      media.artifact.id !== version.artifactId ||
+      media.artifact.sha256 !== version.sha256 ||
+      media.artifact.sizeBytes !== version.sizeBytes
+    )
+      throw new LibraryError('CLIP_NOT_FOUND');
+    await verifyClipBytes(media.artifact, signal);
+    return { version, ...media };
   }
 
   async importExternal(

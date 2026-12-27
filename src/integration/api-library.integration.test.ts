@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import type { ClipVersion } from '../modules/clips/library/library.js';
@@ -115,4 +116,49 @@ test('external MP4 is checked independently of source editing and ASR', async ()
   });
   assert.equal(failed.quality.passed, false);
   assert.ok(failed.quality.findings.some((f) => f.severity === 'error'));
+
+  const preview = async (version: ClipVersion, query = '', status = 200) => {
+    const res = await fetch(
+      `${work}/clip-versions/${version.id}/preview${query}`,
+      { method: 'POST', headers, body: '{}' },
+    );
+    assert.equal(res.status, status);
+    if (status === 200) {
+      assert.equal(res.headers.get('x-clip-version'), version.id);
+      assert.equal(res.headers.get('x-clip-sha256'), version.sha256);
+    }
+    return res;
+  };
+  const streams = async (res: Response) => {
+    const input = Buffer.from(await res.arrayBuffer());
+    return JSON.parse(
+      execFileSync(
+        'ffprobe',
+        [
+          '-v',
+          'error',
+          '-show_entries',
+          'stream=codec_name,width,height',
+          '-of',
+          'json',
+          'pipe:0',
+        ],
+        { input, encoding: 'utf8' },
+      ),
+    ).streams;
+  };
+  const movie = await preview(first);
+  const previewId = movie.headers.get('x-review-preview');
+  assert.ok(previewId);
+  const movieStreams = await streams(movie);
+  assert.equal(movieStreams[0].codec_name, 'h264');
+  assert.ok(movieStreams[0].height < 640);
+  assert.equal(movieStreams[1].codec_name, 'aac');
+  const frame = await preview(first, '?positionMs=200');
+  assert.equal(frame.headers.get('x-frame-time-ms'), '200');
+  assert.deepEqual(await streams(frame), [
+    { codec_name: 'mjpeg', width: 360, height: 640 },
+  ]);
+  await preview(first, '?positionMs=2000', 422);
+  await preview(failed, '', 422);
 });
