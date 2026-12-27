@@ -172,6 +172,7 @@ K публикует общую схему внутри проекта. Кажд
 | 11.03 | принята | c72ce00428e7494a82d9d5d856b9eab4a2471a11; реальные 360p и 1080p, прозрачность, граница, звук и длина проверены |
 | 11.04 | назначена | luna-editor, /tmp/ClipFlow-a11-editor, ed042f2 |
 | 11.05 | на проверке | luna-captions, /tmp/ClipFlow-a11-captions, ed042f2 |
+| 11.07 | назначена | luna-chromakey, /tmp/ClipFlow-a11-chromakey, 1cd3dd8 |
 
 ## A01 Основа и ручной обмен
 
