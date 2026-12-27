@@ -62,3 +62,39 @@ test('rejects unsupported effects and incoherent maps by field', () => {
       error.field === 'editSpec.timeMap.0',
   );
 });
+
+test('binds the banner effect to a fixed input and recomputes its output interval', () => {
+  const input = {
+    ...spec(),
+    inputFiles: [
+      ...spec().inputFiles,
+      { id: 'banner-1', sha256, sizeBytes: 8 },
+    ],
+    effects: [
+      {
+        kind: 'banner',
+        settings: {
+          material: { kind: 'png', artifactId: 'banner-1' },
+          rect: { x: 0, y: 0, width: 120, height: 80 },
+          timing: { mode: 'beforePunchline', durationMs: 200 },
+          punchlineMs: 600,
+        },
+        interval: { startMs: 350, endMs: 550 },
+      },
+    ],
+  };
+  assert.deepEqual(validateEditSpecSnapshot(input).effects, input.effects);
+  assert.throws(
+    () => validateEditSpecSnapshot({ ...input, inputFiles: spec().inputFiles }),
+    (error: unknown) =>
+      error instanceof EditSpecValidationError &&
+      error.field === 'editSpec.effects.0.settings.material.artifactId',
+  );
+  input.effects[0].interval.endMs = 551;
+  assert.throws(
+    () => validateEditSpecSnapshot(input),
+    (error: unknown) =>
+      error instanceof EditSpecValidationError &&
+      error.field === 'editSpec.effects.0.interval',
+  );
+});

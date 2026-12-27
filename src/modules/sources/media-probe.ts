@@ -33,6 +33,30 @@ export interface MediaProbe {
   probe(filePath: string, signal?: AbortSignal): Promise<NormalizedMediaProbe>;
 }
 
+export function primaryVideo(probe: NormalizedMediaProbe | undefined) {
+  return probe?.streams?.find(
+    (stream) => stream.kind === 'video' && !stream.attachedPicture,
+  );
+}
+
+export function displayVideoGeometry(stream: MediaStreamSummary) {
+  const rotation = stream.rotationDegrees ?? 0;
+  if (rotation % 90 !== 0 || !stream.width || !stream.height) return undefined;
+  const [numerator, denominator] =
+    stream.sampleAspectRatio?.split(/[:/]/).map(Number) ?? [];
+  const sar = numerator > 0 && denominator > 0 ? numerator / denominator : 1;
+  const squarePixelWidth = Math.ceil(stream.width * sar);
+  if (!Number.isSafeInteger(squarePixelWidth) || squarePixelWidth < 1)
+    return undefined;
+  const quarterTurn = rotation === 90 || rotation === 270;
+  return {
+    width: quarterTurn ? stream.height : squarePixelWidth,
+    height: quarterTurn ? squarePixelWidth : stream.height,
+    squarePixelWidth,
+    rotation,
+  };
+}
+
 export type MediaProbeErrorCode =
   | 'FFPROBE_UNAVAILABLE'
   | 'CORRUPT_MEDIA'

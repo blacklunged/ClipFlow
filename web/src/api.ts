@@ -1,6 +1,12 @@
+/// <reference types="node" />
 import type { RenderProfileName } from '../../src/modules/clips/render/clip-renderer.js';
+import type {
+  BannerRect,
+  BannerSettings,
+} from '../../src/modules/clips/composition/banner-settings.js';
+import type { BannerFrameInput } from '../../src/modules/clips/composition/banner-frame.js';
 
-export type { RenderProfileName };
+export type { BannerFrameInput, BannerRect, BannerSettings, RenderProfileName };
 
 export interface SessionView {
   actorId: string;
@@ -178,6 +184,7 @@ export interface RenderInput {
   endMs: number;
   profile?: RenderProfileName;
   captions?: RenderCaptionReference | null;
+  banner?: BannerSettings;
   idempotencyKey?: string;
 }
 
@@ -1545,6 +1552,20 @@ export class ClipFlowApi {
   ): Promise<RenderResultView> {
     return this.json(
       `/works/${encodeURIComponent(workId)}/renders`,
+      'POST',
+      input,
+      csrfToken,
+      signal,
+    );
+  }
+  createBannerFrame(
+    workId: string,
+    input: BannerFrameInput,
+    csrfToken: string,
+    signal?: AbortSignal,
+  ): Promise<AcceptedMediaView> {
+    return this.json(
+      `/works/${encodeURIComponent(workId)}/banner-frames`,
       'POST',
       input,
       csrfToken,

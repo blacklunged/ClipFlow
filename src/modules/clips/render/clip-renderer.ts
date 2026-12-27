@@ -1,3 +1,13 @@
+import type { BannerKey, BannerRect } from '../composition/banner-settings.js';
+
+export interface BannerRenderLayer {
+  inputPath: string;
+  streamIndex: number;
+  interval: { startMs: number; endMs: number };
+  rect: BannerRect;
+  video?: { startMs: number; key: BannerKey };
+}
+
 export type RenderRequest = Readonly<{
   inputPath: string;
   outputPath: string;
@@ -5,6 +15,7 @@ export type RenderRequest = Readonly<{
   endMs: number;
   profile?: RenderProfileName;
   subtitlePath?: string;
+  banner?: BannerRenderLayer;
   timeoutMs?: number;
   signal?: AbortSignal;
 }>;
@@ -60,7 +71,7 @@ export function validateRenderRequest(request: RenderRequest): void {
     throw new RenderValidationError('subtitlePath');
 }
 
-function rotationFilter(rotation: number | null): string {
+export function rotationFilter(rotation: number | null): string {
   const degrees = (((rotation ?? 0) % 360) + 360) % 360;
   if (degrees === 90) return 'transpose=cclock';
   if (degrees === 180) return 'hflip,vflip';

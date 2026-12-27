@@ -51,6 +51,7 @@ import { sendPreviewBytes } from './infrastructure/http/range-stream.js';
 import { HttpsSourceUrlNormalizer } from './infrastructure/http/source-url.js';
 import { ClipyyyAdapter } from './infrastructure/media/clipyyy-adapter.js';
 import { ClipyyyAsrAdapter } from './infrastructure/media/clipyyy-asr-adapter.js';
+import { FfmpegBannerFrameExtractor } from './infrastructure/media/ffmpeg-banner-frame.js';
 import { FfmpegClipRenderer } from './infrastructure/media/ffmpeg-clip-renderer.js';
 import { FfmpegDecoder } from './infrastructure/media/ffmpeg-decoder.js';
 import {
@@ -85,8 +86,14 @@ import { SqlUploadSessionRepository } from './infrastructure/storage/sql-upload-
 import { SqlWorkArtifactRepository } from './infrastructure/storage/sql-work-artifact-repository.js';
 import { OperatorSession } from './modules/access/session.js';
 import { verifyManualResult } from './modules/access/verify-result.js';
+import {
+  BannerFrameNotFound,
+  BannerFrameService,
+} from './modules/clips/composition/banner-frame.js';
+import { BannerSettingsError } from './modules/clips/composition/banner-settings.js';
 import { Mp4QualityChecker } from './modules/clips/quality/mp4-quality.js';
 import {
+  BannerCaptionOverlapError,
   WorkRenderError,
   WorkRenderService,
 } from './modules/clips/render/work-render.js';
@@ -180,6 +187,20 @@ import { RecognitionError } from './modules/transcription/recognition-types.js';
 import { TranscriptionService } from './modules/transcription/service.js';
 
 function mapDomainError(error: unknown): never {
+  if (error instanceof BannerSettingsError)
+    throw new BadRequestException({
+      message: error.code,
+      code: error.code,
+      field: error.field,
+    });
+  if (error instanceof BannerFrameNotFound)
+    throw new NotFoundException(error.message);
+  if (error instanceof BannerCaptionOverlapError)
+    throw new UnprocessableEntityException({
+      message: error.code,
+      code: error.code,
+      conflict: error.conflict,
+    });
   if (error instanceof PreviewError) {
     const payload: Record<string, unknown> = {
       message: error.code,
@@ -768,6 +789,7 @@ class WorksController {
     @Inject('UPLOADS') private readonly uploads: ChunkedUploadService,
     @Inject('CLIPS') private readonly clips: ClipProductionService,
     @Inject('RENDERS') private readonly renders: WorkRenderService,
+    @Inject('BANNER_FRAMES') private readonly bannerFrames: BannerFrameService,
     @Inject('COPY') private readonly copy: BackgroundCopyService,
     @Inject('BACKGROUND_RENDERS')
     private readonly backgroundRenders: BackgroundRenderService,
@@ -1471,6 +1493,30 @@ class WorksController {
     }
   }
 
+  @Post(':id/banner-frames')
+  async createBannerFrame(
+    @Req() request: IncomingMessage,
+    @Res({ passthrough: true }) response: ServerResponse,
+    @Param('id') id: string,
+    @Body() body: unknown,
+  ) {
+    const { actorId } = this.session.require(request, true);
+    const abort = new AbortController();
+    const onClose = () => {
+      if (!response.writableEnded) abort.abort();
+    };
+    response.once('close', onClose);
+    try {
+      return mediaView(
+        await this.bannerFrames.create(id, actorId, body, abort.signal),
+      );
+    } catch (error) {
+      mapDomainError(error);
+    } finally {
+      response.off('close', onClose);
+    }
+  }
+
   @Post(':id/renders')
   async createRender(
     @Req() request: IncomingMessage,
@@ -1991,6 +2037,19 @@ async function bootstrap(): Promise<void> {
     links,
     recognition,
   });
+  const renderResources = {
+    run: mediaResources.run.bind(mediaResources),
+    cleanup: (rootDirectory: string) =>
+      cleanupOrphanedTemporaryDirectories({ rootDirectory, kind: 'render' }),
+    markActive: markTemporaryPathActive,
+  };
+  const bannerFrames = new BannerFrameService(
+    links,
+    intake,
+    new FfmpegBannerFrameExtractor({ resources: mediaResources }),
+    stagingDir,
+    renderResources,
+  );
   const renders = new WorkRenderService(
     new FfmpegClipRenderer(executor, probe),
     new Mp4QualityChecker(
@@ -2002,15 +2061,7 @@ async function bootstrap(): Promise<void> {
     links,
     intake,
     stagingDir,
-    {
-      run: (operation, options) => mediaResources.run(operation, options),
-      cleanup: (rootDirectory) =>
-        cleanupOrphanedTemporaryDirectories({
-          rootDirectory,
-          kind: 'render',
-        }),
-      markActive: markTemporaryPathActive,
-    },
+    renderResources,
     transcripts,
   );
   const uploads = new ChunkedUploadService(
@@ -2102,6 +2153,7 @@ async function bootstrap(): Promise<void> {
       { provide: 'UPLOADS', useValue: uploads },
       { provide: 'CLIPS', useValue: clips },
       { provide: 'RENDERS', useValue: renders },
+      { provide: 'BANNER_FRAMES', useValue: bannerFrames },
       { provide: 'RUNS', useValue: runs },
       { provide: 'COPY', useValue: copy },
       { provide: 'BACKGROUND_RENDERS', useValue: backgroundRenders },

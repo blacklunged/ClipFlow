@@ -1,10 +1,16 @@
 import { createHash } from 'node:crypto';
 import type { Sql } from 'postgres';
 import {
+  type BannerSettings,
+  BannerSettingsError,
+  parseBannerSettings,
+} from '../clips/composition/banner-settings.js';
+import {
   RENDER_PROFILES,
   type RenderProfileName,
 } from '../clips/render/clip-renderer.js';
 import {
+  BannerCaptionOverlapError,
   WorkRenderError,
   type WorkRenderService,
 } from '../clips/render/work-render.js';
@@ -35,6 +41,7 @@ interface BackgroundRenderPayload {
   endMs: number;
   profile: RenderProfileName;
   captions?: { transcriptId: string; revision: number };
+  banner?: BannerSettings;
   idempotencyKey: string | null;
 }
 
@@ -99,6 +106,18 @@ function parseRenderPayload(value: unknown): BackgroundRenderPayload {
       category: 'permanent',
       code: 'INVALID_RENDER_REQUEST',
     });
+  let banner: BannerSettings | undefined;
+  if (payload.banner != null) {
+    try {
+      banner = parseBannerSettings(payload.banner);
+    } catch (error) {
+      if (!(error instanceof BannerSettingsError)) throw error;
+      throw new PipelineExecutionError({
+        category: 'permanent',
+        code: 'INVALID_RENDER_REQUEST',
+      });
+    }
+  }
   return {
     kind: 'render',
     sourceArtifactId: payload.sourceArtifactId.trim(),
@@ -106,6 +125,7 @@ function parseRenderPayload(value: unknown): BackgroundRenderPayload {
     endMs: payload.endMs,
     profile: payload.profile as RenderProfileName,
     ...(captions ? { captions } : {}),
+    ...(banner ? { banner } : {}),
     idempotencyKey: payload.idempotencyKey as string | null,
   };
 }
@@ -130,6 +150,11 @@ function readErrorCode(error: unknown): string | null {
 
 function classifyRenderFailure(error: unknown): PipelineFailureReport {
   for (const current of errorCauseChain(error)) {
+    if (
+      current instanceof BannerSettingsError ||
+      current instanceof BannerCaptionOverlapError
+    )
+      return { category: 'validation', code: `RENDER_${current.code}` };
     if (current instanceof WorkRenderError) {
       if (current.code === 'NOT_FOUND')
         return { category: 'permanent', code: 'RENDER_NOT_FOUND' };
@@ -237,6 +262,7 @@ export class BackgroundRenderService {
       endMs: parameters.endMs,
       profile: parameters.profile,
       ...(parameters.captions ? { captions: parameters.captions } : {}),
+      ...(parameters.banner ? { banner: parameters.banner } : {}),
       idempotencyKey,
     } satisfies BackgroundRenderPayload;
     const requestFingerprint = createHash('sha256')
@@ -250,7 +276,12 @@ export class BackgroundRenderService {
       requestKey: idempotencyKey ? `render:${idempotencyKey}` : null,
       requestFingerprint,
       requestPayload,
-      inputRefs: [{ id: parameters.sourceArtifactId, revision: 1 }],
+      inputRefs: [
+        ...new Set([
+          parameters.sourceArtifactId,
+          ...(parameters.banner ? [parameters.banner.material.artifactId] : []),
+        ]),
+      ].map((id) => ({ id, revision: 1 })),
     });
     return {
       runId: created.run.id,
@@ -295,6 +326,7 @@ export class BackgroundRenderHandler {
           endMs: request.endMs,
           profile: request.profile,
           ...(request.captions ? { captions: request.captions } : {}),
+          ...(request.banner ? { banner: request.banner } : {}),
           idempotencyKey,
         },
         context.signal,

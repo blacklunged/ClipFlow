@@ -17,6 +17,10 @@ import {
   markTemporaryPathActive,
 } from '../process/temporary-artifacts.js';
 import {
+  buildBannerOverlay,
+  validateBannerLayer,
+} from './ffmpeg-banner-overlay.js';
+import {
   type FfmpegExecutionOptions,
   FfmpegExecutor,
 } from './ffmpeg-executor.js';
@@ -38,8 +42,14 @@ export class FfmpegClipRenderer {
 
   async render(request: RenderRequest): Promise<void> {
     validateRenderRequest(request);
+    if (request.banner) {
+      validateBannerLayer(request.banner);
+      if (request.banner.interval.endMs > request.endMs - request.startMs)
+        throw new Error('INVALID_BANNER: interval');
+    }
     await access(request.inputPath);
     if (request.subtitlePath) await access(request.subtitlePath);
+    if (request.banner) await access(request.banner.inputPath);
     await this.resources.run(
       async () => {
         const profile =
@@ -52,6 +62,28 @@ export class FfmpegClipRenderer {
           (stream) => stream.kind === 'video',
         );
         if (!video) throw new Error('VIDEO_STREAM_MISSING');
+        if (request.banner?.video) {
+          const bannerProbe = await this.probe.probe(
+            request.banner.inputPath,
+            request.signal,
+          );
+          const bannerVideo = bannerProbe.streams.find(
+            (stream) =>
+              stream.kind === 'video' &&
+              stream.index === request.banner?.streamIndex &&
+              !stream.attachedPicture,
+          );
+          if (!bannerVideo) throw new Error('BANNER_VIDEO_STREAM_MISSING');
+          const requiredDurationMs =
+            request.banner.video.startMs +
+            request.banner.interval.endMs -
+            request.banner.interval.startMs;
+          if (
+            bannerVideo.durationMs === null ||
+            bannerVideo.durationMs < requiredDurationMs
+          )
+            throw new Error('BANNER_VIDEO_TOO_SHORT');
+        }
         const outputParent = dirname(request.outputPath);
         await mkdir(outputParent, { recursive: true });
         await cleanupOrphanedTemporaryDirectories({
@@ -63,21 +95,42 @@ export class FfmpegClipRenderer {
         );
         const releaseActive = markTemporaryPathActive(outputDirectory);
         const temporaryOutput = join(outputDirectory, 'result.mp4');
-        let subtitleFilename: string | null = null;
-        if (request.subtitlePath) {
-          subtitleFilename = 'captions.ass';
-          await copyFile(
-            request.subtitlePath,
-            join(outputDirectory, subtitleFilename),
-          );
-        }
-        const hasAudio = inputProbe.streams.some(
-          (stream) => stream.kind === 'audio',
-        );
-        const timeoutMs =
-          request.timeoutMs ??
-          (profile.name === 'vertical-1080-v1' ? 600000 : 120000);
         try {
+          let subtitleFilename: string | null = null;
+          if (request.subtitlePath) {
+            subtitleFilename = 'captions.ass';
+            await copyFile(
+              request.subtitlePath,
+              join(outputDirectory, subtitleFilename),
+            );
+          }
+          const hasAudio = inputProbe.streams.some(
+            (stream) => stream.kind === 'audio',
+          );
+          const timeoutMs =
+            request.timeoutMs ??
+            (profile.name === 'vertical-1080-v1' ? 600000 : 120000);
+          const baseVideoFilter = buildVideoFilter(
+            profile,
+            request.startMs,
+            request.endMs,
+            video,
+          );
+          const videoFilter = request.banner
+            ? buildBannerOverlay(
+                baseVideoFilter,
+                request.banner,
+                profile,
+                subtitleFilename ?? undefined,
+              )
+            : `[0:v:0]${baseVideoFilter}${subtitleFilename ? `,ass=${subtitleFilename}` : ''}[v]`;
+          const bannerInputArgs = request.banner
+            ? [
+                ...(request.banner.video ? [] : ['-framerate', '30']),
+                '-i',
+                request.banner.inputPath,
+              ]
+            : [];
           await this.executor.run(
             [
               '-hide_banner',
@@ -86,8 +139,9 @@ export class FfmpegClipRenderer {
               '-noautorotate',
               '-i',
               request.inputPath,
+              ...bannerInputArgs,
               '-filter_complex',
-              `[0:v:0]${buildVideoFilter(profile, request.startMs, request.endMs, video)}${subtitleFilename ? `,ass=${subtitleFilename}` : ''}[v];${hasAudio ? `[0:a:0]${buildAudioFilter(request.startMs, request.endMs)}[a]` : `${buildAudioFilter(request.startMs, request.endMs, false)}[a]`}`,
+              `${videoFilter};${hasAudio ? `[0:a:0]${buildAudioFilter(request.startMs, request.endMs)}[a]` : `${buildAudioFilter(request.startMs, request.endMs, false)}[a]`}`,
               '-map',
               '[v]',
               '-map',

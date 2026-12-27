@@ -2,22 +2,43 @@ import { randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import {
   type AcceptedMedia,
   type MediaIntake,
   MediaIntakeError,
 } from '../../sources/media-intake.js';
+import {
+  type NormalizedMediaProbe,
+  primaryVideo,
+} from '../../sources/media-probe.js';
 import { stageObject } from '../../sources/stage-object.js';
 import type {
   ArtifactWithLink,
   WorkArtifactRepository,
 } from '../../sources/work-artifacts.js';
 import { TranscriptionError } from '../../transcription/errors.js';
+import type { TranscriptSegment } from '../../transcription/importers.js';
+import {
+  type BannerCaptionConflict,
+  findBannerCaptionOverlap,
+} from '../captions/banner-overlap.js';
+import {
+  type BannerSettings,
+  BannerSettingsError,
+  parseBannerSettings,
+} from '../composition/banner-settings.js';
+import { resolveBannerInterval } from '../composition/banner-timing.js';
+import {
+  EditSpecValidationError,
+  validateEditSpecSnapshot,
+} from '../composition/edit-spec.js';
 import type {
   Mp4QualityChecker,
   Mp4QualityReport,
 } from '../quality/mp4-quality.js';
 import {
+  type BannerRenderLayer,
   type ClipRenderAdapter,
   RENDER_PROFILES,
   type RenderProfileName,
@@ -29,6 +50,7 @@ export interface RenderParameters {
   endMs: number;
   profile: RenderProfileName;
   captions?: RenderCaptionReference;
+  banner?: BannerSettings;
 }
 
 export interface RenderCaptionReference {
@@ -44,6 +66,8 @@ export interface PreparedRenderRequest {
 interface ResolvedRenderRequest extends PreparedRenderRequest {
   source: ArtifactWithLink | null;
   prior: ArtifactWithLink | null;
+  banner?: { layer: BannerRenderLayer; asset: ArtifactWithLink };
+  checkedCaptions?: string;
 }
 
 interface WorkRenderResult extends AcceptedMedia {
@@ -73,6 +97,14 @@ export class WorkRenderError extends Error {
   }
 }
 
+export class BannerCaptionOverlapError extends Error {
+  readonly code = 'CAPTION_BANNER_OVERLAP';
+
+  constructor(readonly conflict: BannerCaptionConflict) {
+    super('CAPTION_BANNER_OVERLAP');
+  }
+}
+
 export interface WorkRenderResources {
   run<T>(
     operation: () => Promise<T>,
@@ -83,6 +115,15 @@ export interface WorkRenderResources {
 }
 
 function parseRequest(body: unknown) {
+  if (
+    body &&
+    typeof body === 'object' &&
+    'banner' in body &&
+    body.banner != null &&
+    'insertion' in body &&
+    body.insertion != null
+  )
+    throw new BannerSettingsError('banner', 'BANNER_INSERTION_CONFLICT');
   if (
     !body ||
     typeof body !== 'object' ||
@@ -95,6 +136,7 @@ function parseRequest(body: unknown) {
           'endMs',
           'profile',
           'captions',
+          'banner',
           'idempotencyKey',
         ].includes(key),
     )
@@ -106,6 +148,7 @@ function parseRequest(body: unknown) {
     endMs,
     profile,
     captions: rawCaptions,
+    banner: rawBanner,
     idempotencyKey,
   } = body as Record<string, unknown>;
   if (typeof sourceArtifactId !== 'string' || !sourceArtifactId.trim())
@@ -164,6 +207,7 @@ function parseRequest(body: unknown) {
     endMs,
     profile: (profile as RenderProfileName | undefined) ?? 'vertical-1080-v1',
     ...(captions ? { captions } : {}),
+    ...(rawBanner != null ? { banner: parseBannerSettings(rawBanner) } : {}),
   };
   return { parameters, idempotencyKey: idempotencyKey?.trim() };
 }
@@ -177,7 +221,8 @@ function assertSameParameters(
     previous.startMs !== requested.startMs ||
     previous.endMs !== requested.endMs ||
     previous.profile !== requested.profile ||
-    !sameCaptionReference(previous.captions, requested.captions)
+    !sameCaptionReference(previous.captions, requested.captions) ||
+    !isDeepStrictEqual(previous.banner ?? undefined, requested.banner)
   )
     throw new WorkRenderError('IDEMPOTENCY_CONFLICT');
 }
@@ -203,7 +248,104 @@ export interface RenderCaptionSource {
     transcriptId: string,
     format: 'ass',
     options: { revision: number; startMs: number; endMs: number },
-  ): Promise<{ content: string; cues: readonly unknown[] }>;
+  ): Promise<{ content: string; cues: readonly TranscriptSegment[] }>;
+}
+
+function resolveBanner(
+  settings: BannerSettings,
+  parameters: RenderParameters,
+  links: readonly ArtifactWithLink[],
+): NonNullable<ResolvedRenderRequest['banner']> {
+  const { material, rect } = settings;
+  const asset = links.find(({ artifact, link }) => {
+    if (artifact.id !== material.artifactId) return false;
+    if (material.kind === 'video')
+      return link.role === 'video' && artifact.mediaType?.startsWith('video/');
+    return (
+      link.role === 'image' &&
+      artifact.mediaType === 'image/png' &&
+      (material.kind === 'png' ||
+        (link.origin === 'render' && Boolean(link.metadata.bannerFrame)))
+    );
+  });
+  if (!asset) throw new WorkRenderError('NOT_FOUND');
+  const video = primaryVideo(
+    asset.link.metadata.probe as NormalizedMediaProbe | undefined,
+  );
+  if (!video) throw new BannerSettingsError('banner.material.artifactId');
+  let interval: BannerRenderLayer['interval'];
+  try {
+    interval = resolveBannerInterval(settings.timing, {
+      startMs: parameters.startMs,
+      endMs: parameters.endMs,
+      punchlineMs: settings.punchlineMs,
+    });
+  } catch (error) {
+    if (error instanceof EditSpecValidationError)
+      throw new BannerSettingsError(
+        `banner.${error.field.replace(/^scene\./, '')}`,
+      );
+    throw error;
+  }
+  const layer: BannerRenderLayer = {
+    inputPath: asset.artifact.storageKey,
+    streamIndex: video.index,
+    rect,
+    interval,
+  };
+  if (material.kind === 'video') {
+    const length = interval.endMs - interval.startMs;
+    if (!video.durationMs || length > video.durationMs - material.startMs)
+      throw new BannerSettingsError(
+        'banner.material.startMs',
+        'BANNER_VIDEO_TOO_SHORT',
+      );
+    layer.video = { startMs: material.startMs, key: material.key };
+  }
+  return { layer, asset };
+}
+
+function bannerEditSpec(
+  parameters: RenderParameters,
+  source: ArtifactWithLink,
+  banner: NonNullable<ResolvedRenderRequest['banner']>,
+) {
+  const { startMs, endMs, profile, captions } = parameters;
+  const outputDurationMs = endMs - startMs;
+  const sourceArtifactId = source.artifact.id;
+  const files =
+    sourceArtifactId === banner.asset.artifact.id
+      ? [source]
+      : [source, banner.asset];
+  return validateEditSpecSnapshot({
+    schemaVersion: 1,
+    kind: 'editSpec',
+    sourceArtifactId,
+    outputDurationMs,
+    profileRef: profile,
+    inputFiles: files.map(({ artifact: { id, sha256, sizeBytes } }) => ({
+      id,
+      sha256,
+      sizeBytes,
+    })),
+    timeMap: [
+      {
+        inputFileId: sourceArtifactId,
+        sourceStartMs: startMs,
+        sourceEndMs: endMs,
+        outputStartMs: 0,
+        outputEndMs: outputDurationMs,
+      },
+    ],
+    effects: [
+      {
+        kind: 'banner',
+        settings: parameters.banner,
+        interval: banner.layer.interval,
+      },
+      ...(captions ? [{ kind: 'captions', ...captions }] : []),
+    ],
+  });
 }
 
 export class WorkRenderService {
@@ -247,8 +389,14 @@ export class WorkRenderService {
     body: unknown,
     signal?: AbortSignal,
   ): Promise<WorkRenderResult> {
-    const { source, parameters, idempotencyKey, prior } =
-      await this.resolveRequest(workId, actorId, body);
+    const {
+      source,
+      parameters,
+      idempotencyKey,
+      prior,
+      banner,
+      checkedCaptions,
+    } = await this.resolveRequest(workId, actorId, body);
     if (prior) return this.reuse(prior, parameters);
     if (!source) throw new WorkRenderError('NOT_FOUND');
 
@@ -267,6 +415,8 @@ export class WorkRenderService {
       source,
       originRef,
       parameters,
+      banner,
+      checkedCaptions,
       signal,
     );
     this.active.set(activeKey, { parameters, result });
@@ -297,7 +447,8 @@ export class WorkRenderService {
       }
     }
 
-    const linked = (await this.links.list(workId, actorId)).filter(
+    const links = await this.links.list(workId, actorId);
+    const linked = links.filter(
       (item) => item.artifact.id === parameters.sourceArtifactId,
     );
     if (!linked.length) throw new WorkRenderError('NOT_FOUND');
@@ -322,7 +473,33 @@ export class WorkRenderService {
         return { parameters, idempotencyKey, source: null, prior };
       }
     }
-    return { parameters, idempotencyKey, source, prior: null };
+    const banner = parameters.banner
+      ? resolveBanner(parameters.banner, parameters, links)
+      : undefined;
+    let checkedCaptions: string | undefined;
+    if (banner && parameters.captions) {
+      const exported = await this.exportCaptions(
+        workId,
+        actorId,
+        parameters,
+        parameters.captions,
+      );
+      const conflict = findBannerCaptionOverlap(
+        banner.layer.rect,
+        banner.layer.interval,
+        exported.cues,
+      );
+      if (conflict) throw new BannerCaptionOverlapError(conflict);
+      checkedCaptions = exported.content;
+    }
+    return {
+      parameters,
+      idempotencyKey,
+      source,
+      prior: null,
+      banner,
+      checkedCaptions,
+    };
   }
 
   private reuse(
@@ -340,12 +517,37 @@ export class WorkRenderService {
     };
   }
 
+  private async exportCaptions(
+    workId: string,
+    actorId: string,
+    parameters: RenderParameters,
+    captions: RenderCaptionReference,
+  ) {
+    if (!this.captions) throw new WorkRenderError('INVALID_REQUEST');
+    const exported = await this.captions.export(
+      workId,
+      actorId,
+      captions.transcriptId,
+      'ass',
+      {
+        revision: captions.revision,
+        startMs: parameters.startMs,
+        endMs: parameters.endMs,
+      },
+    );
+    if (exported.cues.length === 0)
+      throw new TranscriptionError('CAPTIONS_EMPTY_IN_RANGE', 'captions');
+    return exported;
+  }
+
   private async renderAndAccept(
     workId: string,
     actorId: string,
     source: ArtifactWithLink,
     originRef: string,
     parameters: RenderParameters,
+    banner: ResolvedRenderRequest['banner'],
+    checkedCaptions: string | undefined,
     signal?: AbortSignal,
   ): Promise<WorkRenderResult> {
     return this.resources.run(
@@ -360,29 +562,19 @@ export class WorkRenderService {
         try {
           let subtitlePath: string | undefined;
           if (captions) {
-            if (!this.captions) throw new WorkRenderError('INVALID_REQUEST');
-            const exported = await this.captions.export(
-              workId,
-              actorId,
-              captions.transcriptId,
-              'ass',
-              {
-                revision: captions.revision,
-                startMs,
-                endMs,
-              },
-            );
-            if (exported.cues.length === 0)
-              throw new TranscriptionError(
-                'CAPTIONS_EMPTY_IN_RANGE',
-                'captions',
-              );
+            const content =
+              checkedCaptions ??
+              (await this.exportCaptions(workId, actorId, parameters, captions))
+                .content;
             subtitlePath = join(directory, 'captions.ass');
-            await writeFile(subtitlePath, exported.content, {
+            await writeFile(subtitlePath, content, {
               encoding: 'utf8',
               mode: 0o600,
             });
           }
+          const editSpec = banner
+            ? bannerEditSpec(parameters, source, banner)
+            : undefined;
           try {
             await this.renderer.render({
               inputPath: source.artifact.storageKey,
@@ -391,6 +583,7 @@ export class WorkRenderService {
               endMs,
               profile,
               ...(subtitlePath ? { subtitlePath } : {}),
+              ...(banner ? { banner: banner.layer } : {}),
               signal,
             });
           } catch (error) {
@@ -434,6 +627,9 @@ export class WorkRenderService {
               staged,
               metadata: {
                 ...parameters,
+                ...(banner
+                  ? { editSpec, bannerInterval: banner.layer.interval }
+                  : {}),
                 sourceSha256: source.artifact.sha256,
                 boundaries: { startMs, endMs, durationMs },
                 quality,

@@ -1,14 +1,15 @@
+import { BannerSettingsError, parseBannerSettings } from './banner-settings.js';
+import { resolveBannerInterval } from './banner-timing.js';
+import { EditSpecValidationError } from './edit-spec-error.js';
+
+export { EditSpecValidationError } from './edit-spec-error.js';
+
 export const SUPPORTED_EFFECTS = new Set([
   'blurBackground',
   'crop',
   'captions',
+  'banner',
 ]);
-
-export class EditSpecValidationError extends Error {
-  constructor(readonly field: string) {
-    super(`INVALID_EDIT_SPEC: ${field}`);
-  }
-}
 
 export type EditSpecSnapshot = Readonly<Record<string, unknown>>;
 
@@ -95,13 +96,43 @@ export function validateEditSpecSnapshot(value: unknown): EditSpecSnapshot {
   }
   if (output !== duration) return fail('editSpec.timeMap');
   if (!Array.isArray(spec.effects)) return fail('editSpec.effects');
-  for (const [index, effect] of spec.effects.entries()) {
-    const kind = text(
-      record(effect, `editSpec.effects.${index}`).kind,
-      `editSpec.effects.${index}.kind`,
-    );
-    if (!SUPPORTED_EFFECTS.has(kind))
-      return fail(`editSpec.effects.${index}.kind`);
+  let hasBanner = false;
+  for (const [index, item] of spec.effects.entries()) {
+    const field = `editSpec.effects.${index}`;
+    const effect = record(item, field);
+    const kind = text(effect.kind, `${field}.kind`);
+    if (!SUPPORTED_EFFECTS.has(kind)) return fail(`${field}.kind`);
+    if (kind !== 'banner') continue;
+    if (hasBanner || map.length !== 1) return fail(field);
+    hasBanner = true;
+    const segment = record(map[0], 'editSpec.timeMap.0');
+    if (segment.inputFileId !== spec.sourceArtifactId)
+      return fail('editSpec.timeMap.0.inputFileId');
+    try {
+      const settings = parseBannerSettings(effect.settings);
+      if (!ids.has(settings.material.artifactId))
+        return fail(`${field}.settings.material.artifactId`);
+      const expected = resolveBannerInterval(settings.timing, {
+        startMs: segment.sourceStartMs as number,
+        endMs: segment.sourceEndMs as number,
+        punchlineMs: settings.punchlineMs,
+      });
+      const interval = record(effect.interval, `${field}.interval`);
+      if (
+        interval.startMs !== expected.startMs ||
+        interval.endMs !== expected.endMs
+      )
+        return fail(`${field}.interval`);
+    } catch (error) {
+      if (error instanceof BannerSettingsError)
+        return fail(`${field}.settings.${error.field}`);
+      if (
+        error instanceof EditSpecValidationError &&
+        !error.field.startsWith('editSpec.')
+      )
+        return fail(`${field}.settings.${error.field}`);
+      throw error;
+    }
   }
   return cloneAndFreeze(spec) as EditSpecSnapshot;
 }
