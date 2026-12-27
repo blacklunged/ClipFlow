@@ -8,11 +8,11 @@ import type {
   MediaStreamSummary,
   NormalizedMediaProbe,
 } from '../../modules/sources/media-probe.js';
+import { buildInsertKeyLayerFilter } from './ffmpeg-insert-key.js';
 import {
   buildInsertSegmentCfrFilter,
   buildInsertSegmentSpatialFilter,
 } from './ffmpeg-insert-segment.js';
-import { buildInsertKeyLayerFilter } from './ffmpeg-insert-key.js';
 
 const FPS = 30;
 const SAMPLE_RATE = 48_000;
@@ -20,7 +20,6 @@ const SAMPLES_PER_MS = SAMPLE_RATE / 1000;
 
 export interface InsertJoinPlan {
   filterComplex: string;
-  internal: boolean;
   outputFrames: number;
   entryFrame: number;
   exitFrame: number;
@@ -193,9 +192,9 @@ function silence(samples: number, label: string): string {
 
 /**
  * Creates one continuous-CFR graph. Main media is normalized once, then split
- * at absolute source-frame boundaries; each part is trimmed by frame number.
- * Audio is joined in a separate concat with durations tied to those same frame
- * boundaries, so an inserted audio tail cannot move the resumed main audio.
+ * at absolute source-frame boundaries. The insert reads independently so a
+ * range earlier in the same file cannot queue frames while the main scene is decoded.
+ * Audio is joined at exact sample boundaries on the source timeline.
  */
 export function buildInsertJoinPlan(
   request: RenderRequest,
@@ -225,9 +224,6 @@ export function buildInsertJoinPlan(
     inserted.sourceEndMs,
     'insertRange',
   );
-  const sameArtifactPath =
-    resolve(request.inputPath) === resolve(insertion.inputPath);
-  const internal = sameArtifactPath && insertVideo.index === mainVideo.index;
   const mainBefore = range(
     before.sourceStartMs,
     before.sourceEndMs,
@@ -280,15 +276,8 @@ export function buildInsertJoinPlan(
     : undefined;
   const graph = [
     buildInsertSegmentCfrFilter(0, mainVideo, 'mainNormalized'),
-    internal
-      ? '[mainNormalized]split=3[mainBeforeSource][insertSource][mainAfterSource]'
-      : '[mainNormalized]split=2[mainBeforeSource][mainAfterSource]',
-    ...(!internal
-      ? [
-          buildInsertSegmentCfrFilter(1, insertVideo, 'insertNormalized'),
-          '[insertNormalized]null[insertSource]',
-        ]
-      : []),
+    '[mainNormalized]split=2[mainBeforeSource][mainAfterSource]',
+    buildInsertSegmentCfrFilter(1, insertVideo, 'insertSource'),
     videoTrim('mainBeforeSource', mainBefore, 'mainBeforeCfr'),
     videoTrim('insertSource', insertFrames, 'insertSourceCfr'),
     `[insertSourceCfr]${insertVideoAlignment},setpts=N/(30*TB)[insertCfr]`,
@@ -359,9 +348,7 @@ export function buildInsertJoinPlan(
         mainEndSample,
         'mainAudioTimeline',
       ),
-      internal && insertion.audio === 'source'
-        ? '[mainAudioTimeline]asplit=3[mainBeforeAudioSource][insertAudioSource][mainAfterAudioSource]'
-        : '[mainAudioTimeline]asplit=2[mainBeforeAudioSource][mainAfterAudioSource]',
+      '[mainAudioTimeline]asplit=2[mainBeforeAudioSource][mainAfterAudioSource]',
       `[mainBeforeAudioSource]atrim=start_sample=${mainStartSample}:end_sample=${mainCutSample},asetpts=PTS-STARTPTS[mainBeforeAudio]`,
       `[mainAfterAudioSource]atrim=start_sample=${mainCutSample}:end_sample=${mainEndSample},asetpts=PTS-STARTPTS[mainAfterAudio]`,
     );
@@ -376,23 +363,17 @@ export function buildInsertJoinPlan(
     graph.push(silence(insertOutputSamples, 'insertAudio'));
   } else {
     if (!insertAudio) invalid('insertAudioMissing');
-    if (internal) {
-      graph.push(
-        `[insertAudioSource]atrim=start_sample=${insertStartSample}:end_sample=${insertEndSample},asetpts=PTS-STARTPTS,apad=whole_len=${insertOutputSamples},atrim=end_sample=${insertOutputSamples}[insertAudio]`,
-      );
-    } else {
-      graph.push(
-        audioBase(
-          1,
-          insertionProbe,
-          insertAudio,
-          insertTimelineOriginMs,
-          insertEndSample,
-          'insertAudioTimeline',
-        ),
-        `[insertAudioTimeline]atrim=start_sample=${insertStartSample}:end_sample=${insertEndSample},asetpts=PTS-STARTPTS,apad=whole_len=${insertOutputSamples},atrim=end_sample=${insertOutputSamples}[insertAudio]`,
-      );
-    }
+    graph.push(
+      audioBase(
+        1,
+        insertionProbe,
+        insertAudio,
+        insertTimelineOriginMs,
+        insertEndSample,
+        'insertAudioTimeline',
+      ),
+      `[insertAudioTimeline]atrim=start_sample=${insertStartSample}:end_sample=${insertEndSample},asetpts=PTS-STARTPTS,apad=whole_len=${insertOutputSamples},atrim=end_sample=${insertOutputSamples}[insertAudio]`,
+    );
   }
   graph.push(
     '[mainBeforeAudio][insertAudio][mainAfterAudio]concat=n=3:v=0:a=1[a]',
@@ -401,7 +382,6 @@ export function buildInsertJoinPlan(
 
   return {
     filterComplex: graph.join(';'),
-    internal,
     outputFrames,
     entryFrame: outputBoundaries[1],
     exitFrame: outputBoundaries[2],

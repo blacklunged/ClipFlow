@@ -70,8 +70,6 @@ export class FfmpegClipRenderer {
         let insertionProbe = inputProbe;
         let insertPlan: ReturnType<typeof buildInsertJoinPlan> | undefined;
         if (request.insertion) {
-          if (request.insertion.chromaKey)
-            throw new Error('INSERT_CHROMAKEY_UNSUPPORTED');
           if (
             resolve(request.insertion.inputPath) !== resolve(request.inputPath)
           )
@@ -167,7 +165,7 @@ export class FfmpegClipRenderer {
               '-i',
               resolve(request.inputPath),
               ...bannerInputArgs,
-              ...(request.insertion && insertPlan && !insertPlan.internal
+              ...(request.insertion
                 ? [
                     '-noautorotate',
                     '-threads',

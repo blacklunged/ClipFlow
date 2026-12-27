@@ -12,8 +12,8 @@ import type {
   MediaStreamSummary,
   NormalizedMediaProbe,
 } from '../../modules/sources/media-probe.js';
-import { FfmpegExecutor } from './ffmpeg-executor.js';
 import { FfmpegClipRenderer } from './ffmpeg-clip-renderer.js';
+import { FfmpegExecutor } from './ffmpeg-executor.js';
 import { buildInsertJoinPlan } from './ffmpeg-insert-join.js';
 import { FfprobeMediaProbe } from './ffprobe-media-probe.js';
 
@@ -137,7 +137,7 @@ test('builds one global frame target and separate exact-sample audio joins', () 
   );
 });
 
-test('shares one decode for an internal same-stream insertion and rejects a zero-frame span', () => {
+test('decodes an earlier range independently and rejects a zero-frame span', () => {
   const internal = renderRequest('/tmp/main.mp4', '/tmp/main.mp4', {
     startMs: 0,
     endMs: 3000,
@@ -151,15 +151,14 @@ test('shares one decode for an internal same-stream insertion and rejects a zero
     probe,
     RENDER_PROFILES['vertical-360-preview'],
   );
-  assert.equal(plan.internal, true);
-  assert.equal((plan.filterComplex.match(/fps=30/g) ?? []).length, 1);
+  assert.match(plan.filterComplex, /\[1:0\]setpts=PTS-STARTPTS,fps=30/);
   assert.match(
     plan.filterComplex,
-    /split=3\[mainBeforeSource\]\[insertSource\]\[mainAfterSource\]/,
+    /split=2\[mainBeforeSource\]\[mainAfterSource\]/,
   );
   assert.match(
     plan.filterComplex,
-    /asplit=3\[mainBeforeAudioSource\]\[insertAudioSource\]\[mainAfterAudioSource\]/,
+    /asplit=2\[mainBeforeAudioSource\]\[mainAfterAudioSource\]/,
   );
 
   const muted = renderRequest('/tmp/main.mp4', '/tmp/ad.mp4', {
