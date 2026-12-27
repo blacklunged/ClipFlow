@@ -12,6 +12,7 @@ import {
   buildInsertSegmentCfrFilter,
   buildInsertSegmentSpatialFilter,
 } from './ffmpeg-insert-segment.js';
+import { buildInsertKeyLayerFilter } from './ffmpeg-insert-key.js';
 
 const FPS = 30;
 const SAMPLE_RATE = 48_000;
@@ -269,6 +270,14 @@ export function buildInsertJoinPlan(
       : insertOutputFrames < insertFrames.count
         ? `trim=end_frame=${insertOutputFrames}`
         : 'null';
+  const keyedInsertion = insertion.chromaKey
+    ? buildInsertKeyLayerFilter(
+        'insertCfr',
+        insertVideo,
+        profile,
+        insertion.chromaKey,
+      )
+    : undefined;
   const graph = [
     buildInsertSegmentCfrFilter(0, mainVideo, 'mainNormalized'),
     internal
@@ -291,18 +300,28 @@ export function buildInsertJoinPlan(
       'mainBefore',
     ),
     buildInsertSegmentSpatialFilter(
-      'insertCfr',
-      insertVideo,
-      profile,
-      'insertVideo',
-    ),
-    buildInsertSegmentSpatialFilter(
       'mainAfterCfr',
       mainVideo,
       profile,
       'mainAfter',
     ),
-    '[mainBefore][insertVideo][mainAfter]concat=n=3:v=1:a=0[videoConcat]',
+    ...(keyedInsertion
+      ? [
+          '[mainBefore]split=2[mainBeforeConcat][pauseSource]',
+          `[pauseSource]trim=start_frame=${mainBefore.count - 1}:end_frame=${mainBefore.count},setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop=${insertOutputFrames - 1},setpts=N/(30*TB),format=yuv444p[pause]`,
+          keyedInsertion.filter,
+          `[pause][insertKey]overlay=x=${keyedInsertion.rect.x}:y=${keyedInsertion.rect.y}:format=yuv444:alpha=straight:shortest=1:eof_action=pass[insertComposite]`,
+          '[mainBeforeConcat][insertComposite][mainAfter]concat=n=3:v=1:a=0[videoConcat]',
+        ]
+      : [
+          buildInsertSegmentSpatialFilter(
+            'insertCfr',
+            insertVideo,
+            profile,
+            'insertVideo',
+          ),
+          '[mainBefore][insertVideo][mainAfter]concat=n=3:v=1:a=0[videoConcat]',
+        ]),
     '[videoConcat]setpts=N/(30*TB)[videoJoined]',
   ];
 
