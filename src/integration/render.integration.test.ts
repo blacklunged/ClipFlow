@@ -871,6 +871,15 @@ test('renders all composition shapes with plain, banner, and insertion layers', 
             (media.durationMs ?? 0) - (variant === 'insertion' ? 3100 : 2400),
           ) <= 100,
         );
+        if (variant === 'insertion') {
+          const video = media.streams.find((stream) => stream.kind === 'video');
+          assert.equal(video?.frameRate, 30);
+          assert.equal(
+            video.durationMs,
+            3100,
+            `${shape.kind} insertion frames`,
+          );
+        }
 
         const decode = await runBoundedProcess(
           'ffmpeg',
