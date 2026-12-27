@@ -628,6 +628,8 @@ export class WorkRenderService {
         actorId,
         parameters.captions,
         insertion,
+        source,
+        links,
       );
     }
     return {
@@ -684,6 +686,8 @@ export class WorkRenderService {
     actorId: string,
     captions: RenderCaptionReference,
     insertion: NonNullable<ResolvedRenderRequest['insertion']>,
+    source: ArtifactWithLink,
+    links: readonly ArtifactWithLink[],
   ): Promise<string> {
     if (!this.captions?.loadInsertCaptionSource)
       throw new WorkRenderError('INVALID_REQUEST');
@@ -694,16 +698,20 @@ export class WorkRenderService {
         captions.transcriptId,
         captions.revision,
       );
-    const useInsertCaptions = insertion.captions === 'source';
-    if (
-      useInsertCaptions &&
-      transcript.audioArtifactId !== insertion.asset.artifact.id
-    )
-      throw new InsertSettingsError('insertion.captions');
+    const sameSource =
+      transcript.audioArtifactId === source.artifact.id ||
+      links.some(
+        ({ artifact, link }) =>
+          artifact.id === transcript.audioArtifactId &&
+          link.origin === 'extractedAudio' &&
+          link.metadata.sourceArtifactId === source.artifact.id &&
+          link.metadata.sourceSha256 === source.artifact.sha256,
+      );
+    if (!sameSource) throw new InsertSettingsError('captions.transcriptId');
     const { cues, conflicts } = projectInsertCaptions(
       transcript.segments,
       insertion.layer.map,
-      useInsertCaptions,
+      insertion.captions === 'source',
       trustedWords,
     );
     const conflict = conflicts[0];

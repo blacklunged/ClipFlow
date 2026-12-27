@@ -120,6 +120,8 @@ function insertionFieldError(field: unknown): string {
       return 'Уменьшите опережение, чтобы до вставки оставалась часть сцены.';
     case 'insertion.audio':
       return 'Выберите звук вставки или тишину.';
+    case 'captions.transcriptId':
+      return 'Выберите редакцию титров, привязанную к исходнику сцены.';
     case 'insertion.captions':
       return 'Титры вставки доступны для диапазона исходного файла с выбранной редакцией титров.';
     default:
