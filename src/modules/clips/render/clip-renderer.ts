@@ -1,5 +1,16 @@
 import type { BannerKey, BannerRect } from '../composition/banner-settings.js';
 
+import type { InsertSettings } from '../composition/insert-settings.js';
+import type { InsertMap } from '../composition/insert-timing.js';
+
+export interface InsertRenderLayer {
+  inputPath: string;
+  streamIndex: number;
+  audio: InsertSettings['audio'];
+  map: InsertMap;
+  chromaKey?: InsertSettings['chromaKey'];
+}
+
 export interface BannerRenderLayer {
   inputPath: string;
   streamIndex: number;
@@ -16,6 +27,7 @@ export type RenderRequest = Readonly<{
   profile?: RenderProfileName;
   subtitlePath?: string;
   banner?: BannerRenderLayer;
+  insertion?: InsertRenderLayer;
   timeoutMs?: number;
   signal?: AbortSignal;
 }>;
@@ -58,6 +70,8 @@ export class RenderValidationError extends Error {
 export function validateRenderRequest(request: RenderRequest): void {
   if (!request.inputPath) throw new RenderValidationError('inputPath');
   if (!request.outputPath) throw new RenderValidationError('outputPath');
+  if (request.banner && request.insertion)
+    throw new RenderValidationError('insertion');
   if (!Number.isSafeInteger(request.startMs) || request.startMs < 0)
     throw new RenderValidationError('startMs');
   if (!Number.isSafeInteger(request.endMs) || request.endMs <= request.startMs)

@@ -1,6 +1,8 @@
 import { BannerSettingsError, parseBannerSettings } from './banner-settings.js';
 import { resolveBannerInterval } from './banner-timing.js';
 import { EditSpecValidationError } from './edit-spec-error.js';
+import { InsertSettingsError, parseInsertSettings } from './insert-settings.js';
+import { buildInsertMap } from './insert-timing.js';
 
 export { EditSpecValidationError } from './edit-spec-error.js';
 
@@ -9,6 +11,7 @@ export const SUPPORTED_EFFECTS = new Set([
   'crop',
   'captions',
   'banner',
+  'insert',
 ]);
 
 export type EditSpecSnapshot = Readonly<Record<string, unknown>>;
@@ -97,11 +100,58 @@ export function validateEditSpecSnapshot(value: unknown): EditSpecSnapshot {
   if (output !== duration) return fail('editSpec.timeMap');
   if (!Array.isArray(spec.effects)) return fail('editSpec.effects');
   let hasBanner = false;
+  let hasInsert = false;
   for (const [index, item] of spec.effects.entries()) {
     const field = `editSpec.effects.${index}`;
     const effect = record(item, field);
     const kind = text(effect.kind, `${field}.kind`);
     if (!SUPPORTED_EFFECTS.has(kind)) return fail(`${field}.kind`);
+    if (kind === 'insert') {
+      if (hasInsert || hasBanner || map.length !== 3) return fail(field);
+      hasInsert = true;
+      const first = record(map[0], 'editSpec.timeMap.0');
+      const last = record(map[2], 'editSpec.timeMap.2');
+      try {
+        const settings = parseInsertSettings(effect.settings);
+        if (!ids.has(settings.artifactId))
+          return fail(`${field}.settings.artifactId`);
+        if (
+          settings.captions === 'source' &&
+          settings.artifactId !== spec.sourceArtifactId
+        )
+          return fail(`${field}.settings.captions`);
+        const expected = buildInsertMap(
+          {
+            artifactId: spec.sourceArtifactId,
+            startMs: first.sourceStartMs as number,
+            endMs: last.sourceEndMs as number,
+            punchlineMs: settings.punchlineMs,
+          },
+          settings,
+        );
+        if (expected.cutSourceMs !== effect.cutSourceMs)
+          return fail(`${field}.cutSourceMs`);
+        if (expected.punchlineOutputMs !== effect.punchlineOutputMs)
+          return fail(`${field}.punchlineOutputMs`);
+        for (const [index, span] of expected.spans.entries()) {
+          const actual = record(map[index], `editSpec.timeMap.${index}`);
+          if (
+            Object.entries(span).some(([key, value]) => actual[key] !== value)
+          )
+            return fail(`editSpec.timeMap.${index}`);
+        }
+      } catch (error) {
+        if (
+          error instanceof InsertSettingsError ||
+          (error instanceof EditSpecValidationError &&
+            !error.field.startsWith('editSpec.'))
+        )
+          return fail(
+            `${field}.settings.${error.field.split('.').slice(1).join('.')}`,
+          );
+        throw error;
+      }
+    }
     if (kind !== 'banner') continue;
     if (hasBanner || map.length !== 1) return fail(field);
     hasBanner = true;
