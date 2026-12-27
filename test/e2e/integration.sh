@@ -131,6 +131,12 @@ ffmpeg -hide_banner -loglevel error -y \
   -vf 'drawbox=x=16:y=16:w=32:h=32:color=magenta:t=fill' \
   -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -shortest \
   "$fixture_dir/banner-key.mp4"
+ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i color=c=blue:s=160x90:r=30:d=166 \
+  -f lavfi -i sine=frequency=440:sample_rate=48000:duration=166 \
+  -vf "drawbox=x=0:y=0:w=iw:h=ih:color=red:t=fill:enable='gte(t,30)*lt(t,35)',drawbox=x=0:y=0:w=iw:h=ih:color=yellow:t=fill:enable='gte(t,140)'" \
+  -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -b:a 32k -shortest \
+  "$fixture_dir/insert-base.mp4"
 printf '\x89PNG\r\n\x1a\ninvalid' > "$fixture_dir/broken.png"
 vertical_size="$(stat -c %s "$fixture_dir/vertical.mp4")"
 head -c "$((vertical_size * 2 / 3))" "$fixture_dir/vertical.mp4" > "$fixture_dir/broken-clip.mp4"
@@ -402,6 +408,10 @@ TEST_API_URL="http://127.0.0.1:${api_port}" \
   TEST_BANNER_BASE_FIXTURE="$fixture_dir/banner-base.mp4" \
   TEST_BANNER_VIDEO_FIXTURE="$fixture_dir/banner-key.mp4" \
   TEST_REAL_BANNER_VIDEO="${TEST_REAL_BANNER_VIDEO:-}" \
+  TEST_INSERT_BASE_FIXTURE="$fixture_dir/insert-base.mp4" \
+  TEST_SILENT_INSERT_FIXTURE="$fixture_dir/silent.mp4" \
+  TEST_REAL_INSERT_VIDEO="${TEST_REAL_INSERT_VIDEO:-}" \
+  TEST_ASR_MODE="${TEST_ASR_MODE:-fake}" \
   node --test dist/integration/api-background-render.integration.test.js
 
 web_port="$((41000 + $$ % 10000))"

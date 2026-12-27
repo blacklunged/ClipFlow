@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { runBoundedProcess } from '../infrastructure/process/bounded-process.js';
 import type { BannerSettings } from '../modules/clips/composition/banner-settings.js';
+import type { InsertSettings } from '../modules/clips/composition/insert-settings.js';
+import type { InsertSpan } from '../modules/clips/composition/insert-timing.js';
 
 const base = process.env.TEST_API_URL;
 const token = process.env.TEST_OPERATOR_TOKEN;
@@ -396,7 +398,7 @@ interface BannerRun {
   }>;
 }
 
-type BannerScenario = (context: {
+type WorkRenderScenario = (context: {
   post: (
     route: string,
     body: unknown,
@@ -410,20 +412,23 @@ type BannerScenario = (context: {
   session: Awaited<ReturnType<typeof login>>;
 }) => Promise<void>;
 
-async function withBannerWork(visit: BannerScenario): Promise<void> {
-  if (!base || !bannerBase) throw new Error('banner test settings required');
+async function withRenderWork(
+  source: string | undefined,
+  visit: WorkRenderScenario,
+): Promise<void> {
+  if (!base || !source) throw new Error('render test settings required');
   const session = await login();
   const root = `${base}/api/v1`;
-  const directory = await mkdtemp(join(tmpdir(), 'clipflow-test-banner-'));
+  const directory = await mkdtemp(join(tmpdir(), 'clipflow-test-render-'));
   try {
     const workResponse = await fetch(`${root}/works`, {
       method: 'POST',
       headers: session.jsonHeaders,
-      body: JSON.stringify({ title: 'Banner render API' }),
+      body: JSON.stringify({ title: 'Background composition render' }),
     });
-    await expectStatus(workResponse, 201, 'create banner work');
+    await expectStatus(workResponse, 201, 'create work');
     const { id: workId } = (await workResponse.json()) as { id: string };
-    const sourceId = await upload(session, workId, await readFile(bannerBase));
+    const sourceId = await upload(session, workId, await readFile(source));
     const post = (route: string, body: unknown, background = false) =>
       fetch(`${root}/works/${workId}/${route}`, {
         method: 'POST',
@@ -436,18 +441,18 @@ async function withBannerWork(visit: BannerScenario): Promise<void> {
       const accepted = await expectStatus(
         await post('renders', body, true),
         202,
-        'enqueue banner render',
+        'enqueue render',
       );
       const { statusUrl } = (await accepted.json()) as { statusUrl: string };
       let run: BannerRun | undefined;
-      const deadline = Date.now() + timeoutMs;
+      const deadline = Date.now() + Math.max(timeoutMs, 90_000);
       while (Date.now() < deadline) {
         const response = await expectStatus(
           await fetch(`${base}${statusUrl}`, {
             headers: session.cookieHeaders,
           }),
           200,
-          'read banner render status',
+          'read render status',
         );
         run = (await response.json()) as BannerRun;
         if (['succeeded', 'failed', 'cancelled'].includes(run.status)) break;
@@ -461,7 +466,7 @@ async function withBannerWork(visit: BannerScenario): Promise<void> {
           headers: session.cookieHeaders,
         }),
         200,
-        'read banner artifact',
+        'read artifact',
       );
       const {
         link: { metadata },
@@ -473,7 +478,7 @@ async function withBannerWork(visit: BannerScenario): Promise<void> {
           headers: session.cookieHeaders,
         }),
         200,
-        'read banner render bytes',
+        'read render bytes',
       );
       const file = join(directory, `${result.id}.mp4`);
       await writeFile(file, Buffer.from(await content.arrayBuffer()));
@@ -543,6 +548,10 @@ const red = ([r, g, b]: number[]) => r > 150 && g < 100 && b < 100;
 const blue = ([r, g, b]: number[]) => b > 145 && r < 100 && g < 100;
 const green = ([r, g, b]: number[]) => g > 90 && r < 100 && b < 100;
 const magenta = ([r, g, b]: number[]) => r > 130 && b > 130 && g < 90;
+
+function withBannerWork(visit: WorkRenderScenario): Promise<void> {
+  return withRenderWork(bannerBase, visit);
+}
 
 test('renders all banner materials from the durable work-card path', {
   skip: !base || !token || !bannerBase || !pngFixture || !videoFixture,
@@ -846,4 +855,586 @@ test('keys the uploaded v3 video at two placements while preserving the main pic
     );
   });
   assert.ok(original.equals(await readFile(realBanner)));
+});
+
+const insertBase = process.env.TEST_INSERT_BASE_FIXTURE;
+const silentInsert = process.env.TEST_SILENT_INSERT_FIXTURE;
+const realInsert = process.env.TEST_REAL_INSERT_VIDEO;
+
+test('renders the same 50-second insert map in preview and final without ASR', {
+  skip: !base || !token || !insertBase || !silentInsert,
+  timeout: 240_000,
+}, async () => {
+  if (!silentInsert) throw new Error('missing silent insert');
+  await withRenderWork(
+    insertBase,
+    async ({ render, post, sourceId, session, workId }) => {
+      const insertion = {
+        artifactId: sourceId,
+        startMs: 30000,
+        endMs: 35000,
+        punchlineMs: 140000,
+        leadMs: 0,
+        captions: 'off',
+        audio: 'source',
+      } satisfies InsertSettings;
+      const input = {
+        sourceArtifactId: sourceId,
+        startMs: 120000,
+        endMs: 165000,
+        insertion,
+      };
+      const preview = await render({
+        ...input,
+        profile: 'vertical-360-preview',
+      });
+      const final = await render({
+        ...input,
+        profile: 'vertical-1080-v1',
+        idempotencyKey: 'midroll-final',
+      });
+      for (const [result, factor] of [
+        [preview, 1],
+        [final, 3],
+      ] as const) {
+        const spec = result.metadata.editSpec as {
+          outputDurationMs: number;
+          timeMap: InsertSpan[];
+          effects: { punchlineOutputMs: number }[];
+        };
+        assert.equal(spec.outputDurationMs, 50000);
+        assert.equal(spec.effects[0]?.punchlineOutputMs, 25000);
+        assert.deepEqual(result.metadata.insertionInterval, {
+          startMs: 20000,
+          endMs: 25000,
+        });
+        assert.deepEqual(result.metadata.insertionVideoTiming, {
+          framesPerSecond: 30,
+          entryFrame: 600,
+          exitFrame: 750,
+          outputFrames: 1500,
+        });
+        assert.deepEqual(
+          spec.timeMap.map(({ role, sourceStartMs, sourceEndMs }) => [
+            role,
+            sourceStartMs,
+            sourceEndMs,
+          ]),
+          [
+            ['main', 120000, 140000],
+            ['insert', 30000, 35000],
+            ['main', 140000, 165000],
+          ],
+        );
+        const { observed } = result.metadata.quality as {
+          observed: { durationMs: number };
+        };
+        assert.equal(observed.durationMs, 50000);
+        assert.ok(
+          blue(
+            await readBannerPixel(
+              result.file,
+              19950,
+              180 * factor,
+              300 * factor,
+            ),
+          ),
+        );
+        assert.ok(
+          red(
+            await readBannerPixel(
+              result.file,
+              20000,
+              180 * factor,
+              300 * factor,
+            ),
+          ),
+        );
+        assert.ok(
+          red(
+            await readBannerPixel(
+              result.file,
+              24950,
+              180 * factor,
+              300 * factor,
+            ),
+          ),
+        );
+        const [r, g, b] = await readBannerPixel(
+          result.file,
+          25000,
+          180 * factor,
+          300 * factor,
+        );
+        assert.ok(r > 140 && g > 140 && b < 100);
+      }
+      const retry = await render({
+        ...input,
+        profile: 'vertical-1080-v1',
+        idempotencyKey: 'midroll-final',
+      });
+      assert.equal(retry.id, final.id);
+      const changed = await expectStatus(
+        await post(
+          'renders',
+          {
+            ...input,
+            profile: 'vertical-1080-v1',
+            idempotencyKey: 'midroll-final',
+            insertion: { ...insertion, leadMs: 500 },
+          },
+          true,
+        ),
+        409,
+        'reject changed insert under an existing key',
+      );
+      assert.equal(
+        ((await changed.json()) as { code: string }).code,
+        'IDEMPOTENCY_CONFLICT',
+      );
+
+      const silentId = await upload(
+        session,
+        workId,
+        await readFile(silentInsert),
+        'silent.mp4',
+      );
+      const silentSettings = {
+        ...insertion,
+        artifactId: silentId,
+        startMs: 0,
+        endMs: 1000,
+        leadMs: 500,
+      };
+      const missingAudio = await expectStatus(
+        await post(
+          'renders',
+          {
+            ...input,
+            insertion: silentSettings,
+          },
+          true,
+        ),
+        422,
+        'require an explicit silence policy',
+      );
+      assert.equal(
+        ((await missingAudio.json()) as { code: string }).code,
+        'INSERT_AUDIO_MISSING',
+      );
+      const silent = await render({
+        ...input,
+        startMs: 138000,
+        endMs: 142000,
+        profile: 'vertical-360-preview',
+        insertion: { ...silentSettings, audio: 'silence' },
+      });
+      assert.deepEqual(silent.metadata.insertionInterval, {
+        startMs: 1500,
+        endMs: 2500,
+      });
+      assert.ok((await audioRms(silent.file, 500)) > 500);
+      assert.ok((await audioRms(silent.file, 1800)) < 20);
+      assert.ok((await audioRms(silent.file, 3000)) > 500);
+    },
+  );
+});
+
+test('projects an explicitly selected caption revision and blocks an unverified cut', {
+  skip: !base || !token || !insertBase || !silentInsert,
+  timeout: 120_000,
+}, async () => {
+  if (!silentInsert)
+    throw new Error('missing independent caption source fixture');
+  await withRenderWork(
+    insertBase,
+    async ({ render, post, sourceId, session, workId }) => {
+      const captionsFrom = async (
+        content: string,
+        audioArtifactId = sourceId,
+      ) => {
+        const response = await expectStatus(
+          await post('transcripts/import', {
+            format: 'srt',
+            content,
+            timeBase: 'source',
+            audioArtifactId,
+          }),
+          201,
+          'import captions',
+        );
+        const { id, revision } = (await response.json()) as {
+          id: string;
+          revision: number;
+        };
+        return { transcriptId: id, revision };
+      };
+      const clips = {
+        sourceArtifactId: sourceId,
+        startMs: 137000,
+        endMs: 148000,
+        profile: 'vertical-360-preview',
+        insertion: {
+          artifactId: sourceId,
+          startMs: 30000,
+          endMs: 35000,
+          punchlineMs: 140000,
+          leadMs: 0,
+          captions: 'off',
+          audio: 'source',
+        } satisfies InsertSettings,
+      };
+      const ready = await captionsFrom(
+        '1\n00:00:31,000 --> 00:00:32,000\nВставка\n\n2\n00:02:25,000 --> 00:02:27,000\nПосле вставки\n',
+      );
+      const otherId = await upload(
+        session,
+        workId,
+        await readFile(silentInsert),
+        'unrelated.mp4',
+      );
+      const unrelatedCaptions = await captionsFrom(
+        '1\n00:00:00,100 --> 00:00:00,500\nДругой исходник\n',
+        otherId,
+      );
+      const rejectedSource = await expectStatus(
+        await post('renders', { ...clips, captions: unrelatedCaptions }, true),
+        422,
+        'require captions for the main source',
+      );
+      assert.equal(
+        ((await rejectedSource.json()) as { field: string }).field,
+        'captions.transcriptId',
+      );
+      const plain = await render(clips);
+      const mainOnly = await render({ ...clips, captions: ready });
+      const withInsert = await render({
+        ...clips,
+        captions: ready,
+        insertion: { ...clips.insertion, captions: 'source' },
+      });
+      assert.equal(await captionPixels(mainOnly.file, 4500), 0);
+      assert.ok((await captionPixels(withInsert.file, 4500)) > 20);
+      assert.equal(await captionPixels(plain.file, 13500), 0);
+      assert.ok((await captionPixels(mainOnly.file, 13500)) > 20);
+      assert.deepEqual(mainOnly.metadata.captions, ready);
+
+      const straddles = await captionsFrom(
+        '1\n00:02:19,700 --> 00:02:20,400\nРеплика попала на стык\n',
+      );
+      const invalid = await expectStatus(
+        await post('renders', { ...clips, captions: straddles }, true),
+        422,
+        'require a safe caption boundary',
+      );
+      const failure = (await invalid.json()) as {
+        code: string;
+        conflict: { cueIndex: number; boundarySourceMs: number };
+      };
+      assert.equal(failure.code, 'CAPTION_INSERT_BOUNDARY');
+      assert.equal(failure.conflict.cueIndex, 0);
+      assert.equal(failure.conflict.boundarySourceMs, 140000);
+      const moved = await render({
+        ...clips,
+        captions: straddles,
+        insertion: { ...clips.insertion, leadMs: 500 },
+      });
+      assert.deepEqual(moved.metadata.insertionInterval, {
+        startMs: 2500,
+        endMs: 7500,
+      });
+      assert.equal(
+        (moved.metadata.insertion as InsertSettings).punchlineMs,
+        140000,
+      );
+    },
+  );
+});
+
+async function captionPixels(file: string, startMs: number) {
+  const size = 240 * 100;
+  const result = await runBoundedProcess(
+    process.env.CLIPFLOW_FFMPEG_BIN ?? 'ffmpeg',
+    [
+      '-v',
+      'error',
+      '-ss',
+      String(startMs / 1000),
+      '-i',
+      file,
+      '-vf',
+      'format=rgb24,crop=240:100:60:500',
+      '-frames:v',
+      '1',
+      '-f',
+      'rawvideo',
+      'pipe:1',
+    ],
+    { timeoutMs: 10_000, maxStdoutBytes: size * 3, maxStderrBytes: 8192 },
+  );
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stdout.length, size * 3);
+  let count = 0;
+  for (let offset = 0; offset < result.stdout.length; offset += 3)
+    if (
+      result.stdout[offset] > 170 &&
+      result.stdout[offset + 1] > 170 &&
+      result.stdout[offset + 2] > 170
+    )
+      count++;
+  return count;
+}
+
+async function audioRms(file: string, startMs: number) {
+  const result = await runBoundedProcess(
+    process.env.CLIPFLOW_FFMPEG_BIN ?? 'ffmpeg',
+    [
+      '-v',
+      'error',
+      '-ss',
+      String(startMs / 1000),
+      '-i',
+      file,
+      '-vn',
+      '-t',
+      '0.2',
+      '-ac',
+      '1',
+      '-ar',
+      '8000',
+      '-f',
+      's16le',
+      'pipe:1',
+    ],
+    { timeoutMs: 10_000, maxStdoutBytes: 3300, maxStderrBytes: 8192 },
+  );
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stdout.length, 3200);
+  let squares = 0;
+  for (let offset = 0; offset < result.stdout.length; offset += 2)
+    squares += result.stdout.readInt16LE(offset) ** 2;
+  return Math.sqrt(squares / (result.stdout.length / 2));
+}
+
+test('plays the uploaded midroll over the paused scene and resumes it after six seconds', {
+  skip: !base || !token || !insertBase || !realInsert,
+  timeout: 120_000,
+}, async () => {
+  if (!realInsert) throw new Error('missing real midroll');
+  await withRenderWork(
+    insertBase,
+    async ({ render, sourceId, session, workId }) => {
+      const bytes = await readFile(realInsert);
+      const artifactId = await upload(
+        session,
+        workId,
+        bytes,
+        'vee-midroll-chromakey-final.mp4',
+      );
+      const configuration = {
+        sourceArtifactId: sourceId,
+        startMs: 138000,
+        endMs: 142000,
+        insertion: {
+          artifactId,
+          startMs: 0,
+          endMs: 6000,
+          punchlineMs: 140000,
+          leadMs: 0,
+          audio: 'source',
+          captions: 'off',
+          chromaKey: {
+            rect: { x: 0, y: 420, width: 1080, height: 1080 },
+            key: { color: 'db00dd', similarity: 0.14, blend: 0 },
+          },
+        } satisfies InsertSettings,
+      };
+      for (const [profile, scale] of [
+        ['vertical-360-preview', 1],
+        ['vertical-1080-v1', 3],
+      ] as const) {
+        const result = await render({ ...configuration, profile });
+        const spec = result.metadata.editSpec as {
+          outputDurationMs: number;
+          inputFiles: { id: string; sha256: string }[];
+        };
+        assert.equal(spec.outputDurationMs, 10000);
+        assert.equal(
+          (result.metadata.quality as { observed: { durationMs: number } })
+            .observed.durationMs,
+          10000,
+        );
+        assert.deepEqual(result.metadata.insertionVideoTiming, {
+          framesPerSecond: 30,
+          entryFrame: 60,
+          exitFrame: 240,
+          outputFrames: 300,
+        });
+        assert.equal(
+          spec.inputFiles.find(({ id }) => id === artifactId)?.sha256,
+          createHash('sha256').update(bytes).digest('hex'),
+        );
+        assert.deepEqual(result.metadata.insertionInterval, {
+          startMs: 2000,
+          endMs: 8000,
+        });
+        assert.ok(
+          blue(
+            await readBannerPixel(result.file, 1950, 16 * scale, 280 * scale),
+          ),
+        );
+        assert.ok(
+          blue(
+            await readBannerPixel(result.file, 3000, 16 * scale, 280 * scale),
+          ),
+        );
+        assert.ok(
+          blue(
+            await readBannerPixel(result.file, 7500, 16 * scale, 280 * scale),
+          ),
+        );
+        assert.ok(
+          !blue(
+            await readBannerPixel(result.file, 3000, 180 * scale, 320 * scale),
+          ),
+        );
+        const [r, g, b] = await readBannerPixel(
+          result.file,
+          8000,
+          16 * scale,
+          280 * scale,
+        );
+        assert.ok(r > 140 && g > 140 && b < 100);
+        assert.ok((await audioRms(result.file, 2500)) > 50);
+        assert.ok((await audioRms(result.file, 7400)) < 20);
+        assert.ok((await audioRms(result.file, 8300)) > 500);
+      }
+    },
+  );
+});
+
+test('uses cached A09 words only for the unchanged accepted caption revision', {
+  skip: !base || !token || !insertBase || process.env.TEST_ASR_MODE !== 'fake',
+  timeout: 120_000,
+}, async () => {
+  await withRenderWork(
+    insertBase,
+    async ({ render, post, sourceId, session, workId }) => {
+      const workUrl = `${base}/api/v1/works/${workId}`;
+      const dispatched = await expectStatus(
+        await fetch(`${workUrl}/recognition/execute`, {
+          method: 'POST',
+          headers: {
+            ...session.jsonHeaders,
+            'Idempotency-Key': 'a12-verified-words',
+          },
+          body: JSON.stringify({
+            sourceArtifactId: sourceId,
+            mode: 'selection',
+            trackIndex: 0,
+            startMs: 1000,
+            endMs: 2000,
+          }),
+        }),
+        202,
+        'run isolated fake ASR for trusted timings',
+      );
+      const { operation } = (await dispatched.json()) as {
+        operation: { id: string };
+      };
+      let recognized:
+        | {
+            status: string;
+            resultRef: { transcriptId: string; revision: number } | null;
+          }
+        | undefined;
+      const deadline = Date.now() + 20000;
+      while (Date.now() < deadline) {
+        const current = await expectStatus(
+          await fetch(`${workUrl}/recognition/operations/${operation.id}`, {
+            headers: session.cookieHeaders,
+          }),
+          200,
+          'poll fake ASR operation',
+        );
+        recognized = (await current.json()) as NonNullable<typeof recognized>;
+        if (['succeeded', 'failed', 'cancelled'].includes(recognized.status))
+          break;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      assert.equal(recognized?.status, 'succeeded');
+      const captions = recognized.resultRef;
+      assert.ok(captions);
+      const insertion = {
+        artifactId: sourceId,
+        startMs: 30000,
+        endMs: 31000,
+        punchlineMs: 1250,
+        leadMs: 0,
+        audio: 'source',
+        captions: 'off',
+      } satisfies InsertSettings;
+      const input = {
+        sourceArtifactId: sourceId,
+        startMs: 500,
+        endMs: 2000,
+        profile: 'vertical-360-preview',
+        insertion,
+        captions,
+      };
+      const accepted = await render(input);
+      assert.ok((await captionPixels(accepted.file, 650)) > 20);
+      assert.equal(await captionPixels(accepted.file, 1000), 0);
+      assert.ok((await captionPixels(accepted.file, 1850)) > 20);
+
+      const withinWord = await expectStatus(
+        await post(
+          'renders',
+          {
+            ...input,
+            insertion: { ...insertion, punchlineMs: 1400 },
+          },
+          true,
+        ),
+        422,
+        'reject a cut inside a recognized word',
+      );
+      assert.equal(
+        ((await withinWord.json()) as { code: string }).code,
+        'CAPTION_INSERT_BOUNDARY',
+      );
+
+      const updated = await expectStatus(
+        await fetch(`${workUrl}/transcripts/${captions.transcriptId}`, {
+          method: 'PATCH',
+          headers: session.jsonHeaders,
+          body: JSON.stringify({
+            expectedRevision: captions.revision,
+            segments: [
+              { startMs: 1100, endMs: 1500, text: 'Изменённая реплика.' },
+            ],
+          }),
+        }),
+        200,
+        'save a new caption revision',
+      );
+      const { revision } = (await updated.json()) as { revision: number };
+      const untrusted = await expectStatus(
+        await post(
+          'renders',
+          {
+            ...input,
+            captions: { ...captions, revision },
+          },
+          true,
+        ),
+        422,
+        'reject use of old words with changed text',
+      );
+      assert.equal(
+        ((await untrusted.json()) as { code: string }).code,
+        'CAPTION_INSERT_BOUNDARY',
+      );
+    },
+  );
 });
