@@ -193,16 +193,26 @@ function sameAsScene(
   );
 }
 
+export interface SceneRenderSelection {
+  sourceArtifactId: string;
+  startMs: number;
+  endMs: number;
+  punchlineMs: number;
+  leadMs: number;
+}
+
 export function HighlightEditor({
   workId,
   csrfToken,
   videos,
   seekRequest,
+  onRenderSelection,
 }: {
   workId: string;
   csrfToken: string;
   videos: WorkArtifactView[];
   seekRequest?: CaptionSceneSeek | null;
+  onRenderSelection?: (scene: SceneRenderSelection) => void;
 }) {
   const [initialVideos] = useState(() => videos);
   const [stored] = useState(() => readStoredDraft(workId));
@@ -282,6 +292,23 @@ export function HighlightEditor({
           endMs: parsedEnd,
         }
       : selectedScene;
+  const renderSelection: SceneRenderSelection | null =
+    sourceVideo?.link.role === 'video' &&
+    parsedStart !== null &&
+    parsedEnd !== null &&
+    parsedPunchline !== null &&
+    parsedLead !== null &&
+    parsedStart < parsedPunchline &&
+    parsedPunchline < parsedEnd &&
+    parsedLead < parsedPunchline - parsedStart
+      ? {
+          sourceArtifactId: sourceVideo.artifact.id,
+          startMs: parsedStart,
+          endMs: parsedEnd,
+          punchlineMs: parsedPunchline,
+          leadMs: parsedLead,
+        }
+      : null;
   const currentWindow =
     effectiveScene == null
       ? null
@@ -1147,6 +1174,14 @@ export function HighlightEditor({
                   ? 'вставка недоступна без M'
                   : 'вставка заблокирована: P ≤ 0'}
             </p>
+          )}
+          {onRenderSelection && renderSelection && (
+            <button
+              type="button"
+              onClick={() => onRenderSelection(renderSelection)}
+            >
+              Перенести границы и M во вставку
+            </button>
           )}
           <p className="meta">
             Клавиши вне полей: I — начало, M — шутка, O — конец. Значения

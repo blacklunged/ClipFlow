@@ -1,10 +1,20 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  InsertSettingsError,
+  parseInsertSettings,
+  resolveInsertTiming,
+} from '../../src/modules/clips/composition/insert-settings.js';
+import {
+  type NormalizedMediaProbe,
+  primaryVideo,
+} from '../../src/modules/sources/media-probe.js';
+import {
   ApiError,
   type BannerSettings,
   ClipFlowApi,
   type ClipResultView,
   formatBytes,
+  type InsertSettings,
   type Mp4QualityReport,
   manualStep,
   type RenderProfileName,
@@ -21,7 +31,11 @@ import {
 } from './api.js';
 import { BannerEditor } from './BannerEditor.js';
 import { type CaptionMatch, captionSceneSeek } from './captions.js';
-import { HighlightEditor } from './HighlightEditor.js';
+import {
+  HighlightEditor,
+  type SceneRenderSelection,
+} from './HighlightEditor.js';
+import { InsertEditor } from './InsertEditor.js';
 import { RemoteSourcePanel } from './RemoteSourcePanel.js';
 import { TranscriptEditor } from './TranscriptEditor.js';
 
@@ -43,6 +57,10 @@ function renderErrorText(error: unknown): string {
         field?: unknown;
         conflict?: {
           startMs?: unknown;
+          boundarySourceMs?: unknown;
+          cueIndex?: unknown;
+          role?: unknown;
+          suggestedLeadMs?: unknown;
           endMs?: unknown;
           suggestedRect?: {
             x?: unknown;
@@ -65,9 +83,48 @@ function renderErrorText(error: unknown): string {
     error.code === 'BANNER_VIDEO_TOO_SHORT'
   )
     return `${error.code}: поле ${typeof payload?.field === 'string' ? payload.field : 'баннера'}.`;
+  if (error.code === 'CAPTION_INSERT_BOUNDARY' && payload?.conflict) {
+    const { cueIndex, role, boundarySourceMs, suggestedLeadMs } =
+      payload.conflict;
+    const cue =
+      typeof cueIndex === 'number' ? `реплика ${cueIndex + 1}` : 'реплика';
+    const point =
+      typeof boundarySourceMs === 'number' ? ` на ${boundarySourceMs} мс` : '';
+    const action =
+      role === 'insert'
+        ? 'Перенесите границу диапазона вставки в паузу или поправьте реплику вручную.'
+        : typeof suggestedLeadMs === 'number'
+          ? `Попробуйте G = ${suggestedLeadMs} мс или поправьте реплику вручную. M сохранится.`
+          : 'Подберите G, чтобы стык пришёлся на паузу, или поправьте реплику вручную. M сохранится.';
+    return `Стык${point} разрывает титры (${cue}). ${action}`;
+  }
+  if (error.code === 'INSERT_AUDIO_MISSING')
+    return 'Во вставке нет звуковой дорожки. Выберите тишину явно.';
+  if (error.code === 'INVALID_INSERTION')
+    return insertionFieldError(payload?.field);
   if (error.code === 'BANNER_INSERTION_CONFLICT')
     return 'Баннер несовместим с рекламной вставкой в этой композиции.';
   return errorText(error);
+}
+
+function insertionFieldError(field: unknown): string {
+  switch (field) {
+    case 'insertion.artifactId':
+      return 'Выберите принятое видео для вставки.';
+    case 'insertion.startMs':
+    case 'insertion.endMs':
+      return 'Укажите непустой диапазон внутри видео вставки.';
+    case 'insertion.punchlineMs':
+      return 'Укажите абсолютное время шутки M внутри сцены.';
+    case 'insertion.leadMs':
+      return 'Уменьшите опережение, чтобы до вставки оставалась часть сцены.';
+    case 'insertion.audio':
+      return 'Выберите звук вставки или тишину.';
+    case 'insertion.captions':
+      return 'Титры вставки доступны для диапазона исходного файла с выбранной редакцией титров.';
+    default:
+      return 'Проверьте параметры вставки и хромакея.';
+  }
 }
 
 function clipMetadataText(metadata: Record<string, unknown>): string {
@@ -131,6 +188,7 @@ function RenderForm({
   videos,
   artifacts,
   transcriptRefreshToken,
+  sceneSelection,
   onAccepted,
 }: {
   workId: string;
@@ -138,6 +196,7 @@ function RenderForm({
   videos: WorkArtifactView[];
   artifacts: WorkArtifactView[];
   transcriptRefreshToken: number;
+  sceneSelection?: SceneRenderSelection;
   onAccepted: (result: WorkArtifactView) => void;
 }) {
   const [source, setSource] = useState('');
@@ -152,6 +211,7 @@ function RenderForm({
   const [error, setError] = useState('');
   const [result, setResult] = useState<RenderResultView | null>(null);
   const [banner, setBanner] = useState<BannerSettings | null>(null);
+  const [insertion, setInsertion] = useState<InsertSettings | null>(null);
   const [preview, setPreview] = useState<RenderResultView | null>(null);
   const [previewPending, setPreviewPending] = useState(false);
   const [previewError, setPreviewError] = useState('');
@@ -160,6 +220,33 @@ function RenderForm({
   const attempts = useRef<
     Partial<Record<'preview' | 'final', { parameters: string; key: string }>>
   >({});
+  const handledScene = useRef<SceneRenderSelection | undefined>(undefined);
+  useEffect(() => {
+    if (
+      !sceneSelection ||
+      handledScene.current === sceneSelection ||
+      pending ||
+      previewPending
+    )
+      return;
+    handledScene.current = sceneSelection;
+    setSource(sceneSelection.sourceArtifactId);
+    setStart(String(sceneSelection.startMs / 1000));
+    setEnd(String(sceneSelection.endMs / 1000));
+    setInsertion(
+      (current) =>
+        current && {
+          ...current,
+          punchlineMs: sceneSelection.punchlineMs,
+          leadMs: sceneSelection.leadMs,
+          ...(current.artifactId === sceneSelection.sourceArtifactId
+            ? {}
+            : { captions: 'off' as const }),
+        },
+    );
+    setPreview(null);
+    setPreviewError('');
+  }, [sceneSelection, pending, previewPending]);
   const rendering = pending || previewPending;
   const sourceArtifactId = videos.some(({ artifact }) => artifact.id === source)
     ? source
@@ -175,7 +262,13 @@ function RenderForm({
   const previewInterval = preview?.metadata.bannerInterval as
     | { startMs: number; endMs: number }
     | undefined;
+  const previewInsertion = preview?.metadata.insertionInterval as
+    | { startMs: number; endMs: number }
+    | undefined;
   const previewDuration = preview?.quality.observed.durationMs ?? 0;
+  const savedInsertions = artifacts.filter(
+    ({ link }) => link.role === 'clip' && link.metadata.insertion,
+  );
 
   function invalidatePreview(): void {
     setPreview(null);
@@ -298,6 +391,38 @@ function RenderForm({
         return;
       }
     }
+    if (insertion) {
+      try {
+        const settings = parseInsertSettings(insertion);
+        const item = videos.find(
+          ({ artifact }) => artifact.id === settings.artifactId,
+        );
+        const probe = item?.link.metadata.probe as
+          | NormalizedMediaProbe
+          | undefined;
+        const video = primaryVideo(probe);
+        if (!video || !probe)
+          throw new InsertSettingsError('insertion.artifactId');
+        if (settings.captions === 'source' && !burnCaptions)
+          throw new InsertSettingsError('insertion.captions');
+        resolveInsertTiming(
+          settings,
+          { artifactId: sourceArtifactId, startMs, endMs },
+          {
+            durationMs: probe.durationMs ?? video.durationMs ?? 0,
+            hasAudio: probe.streams.some(({ kind }) => kind === 'audio'),
+          },
+        );
+      } catch (validation) {
+        if (!(validation instanceof InsertSettingsError)) throw validation;
+        reportError(
+          validation.code === 'INSERT_AUDIO_MISSING'
+            ? 'Во вставке нет звуковой дорожки. Выберите тишину явно.'
+            : insertionFieldError(validation.field),
+        );
+        return;
+      }
+    }
     const captions =
       burnCaptions && selectedTranscript
         ? {
@@ -312,6 +437,7 @@ function RenderForm({
       profile: asPreview ? ('vertical-360-preview' as const) : profile,
       ...(captions ? { captions } : {}),
       ...(banner ? { banner } : {}),
+      ...(insertion ? { insertion } : {}),
     };
     const parameters = JSON.stringify(input);
     const previous = attempts.current[mode];
@@ -375,7 +501,7 @@ function RenderForm({
 
   return (
     <>
-      <h3>Экспорт MP4 по границам</h3>
+      <h3 id="render-editor">Экспорт MP4 по границам</h3>
       <form
         onSubmit={(event) => {
           event.preventDefault();
@@ -485,7 +611,7 @@ function RenderForm({
           csrfToken={csrfToken}
           artifacts={artifacts}
           onAccepted={onAccepted}
-          disabled={rendering}
+          disabled={rendering || insertion !== null}
           sceneStartMs={Math.round(Number(start) * 1000)}
           durationMs={Math.max(
             1,
@@ -504,7 +630,7 @@ function RenderForm({
             Восстановить баннер из сохранённого варианта
             <select
               value=""
-              disabled={rendering}
+              disabled={rendering || insertion !== null}
               onChange={(event) => {
                 const saved = artifacts.find(
                   ({ artifact }) => artifact.id === event.target.value,
@@ -529,6 +655,63 @@ function RenderForm({
                     {new Date(link.createdAt).toLocaleTimeString('ru-RU')}
                   </option>
                 ))}
+            </select>
+          </label>
+        )}
+        <InsertEditor
+          artifacts={videos}
+          sourceArtifactId={sourceArtifactId}
+          sceneStartMs={Math.round(Number(start) * 1000)}
+          sceneEndMs={Math.round(Number(end) * 1000)}
+          punchlineMs={
+            sceneSelection?.sourceArtifactId === sourceArtifactId
+              ? sceneSelection.punchlineMs
+              : null
+          }
+          leadMs={
+            sceneSelection?.sourceArtifactId === sourceArtifactId
+              ? sceneSelection.leadMs
+              : 0
+          }
+          captionsEnabled={burnCaptions && Boolean(selectedTranscript)}
+          disabled={rendering || banner !== null}
+          value={insertion}
+          onChange={(next) => {
+            invalidatePreview();
+            setInsertion(next);
+          }}
+          onPreview={() => void render(true)}
+          previewBusy={previewPending}
+        />
+        {savedInsertions.length > 0 && (
+          <label>
+            Восстановить сохранённую вставку
+            <select
+              value=""
+              disabled={rendering || banner !== null}
+              onChange={(event) => {
+                const saved = savedInsertions.find(
+                  ({ artifact }) => artifact.id === event.target.value,
+                )?.link.metadata;
+                if (!saved) return;
+                const settings = parseInsertSettings(saved.insertion);
+                setInsertion(settings);
+                setSource(String(saved.sourceArtifactId));
+                setStart(String(Number(saved.startMs) / 1000));
+                setEnd(String(Number(saved.endMs) / 1000));
+                if (saved.profile === 'vertical-1080-v1')
+                  setProfile(saved.profile);
+                invalidatePreview();
+              }}
+            >
+              <option value="">Выберите вариант…</option>
+              {savedInsertions.map(({ artifact, link }) => (
+                <option key={link.id} value={artifact.id}>
+                  {Number(link.metadata.startMs) / 1000}–
+                  {Number(link.metadata.endMs) / 1000} с ·{' '}
+                  {new Date(link.createdAt).toLocaleTimeString('ru-RU')}
+                </option>
+              ))}
             </select>
           </label>
         )}
@@ -609,6 +792,27 @@ function RenderForm({
               )}
             </div>
           )}
+          {previewInsertion && (
+            <div className="actions">
+              {[
+                ['Прослушать вход во вставку', previewInsertion.startMs],
+                ['Прослушать возврат к сцене', previewInsertion.endMs],
+              ].map(([label, point]) => (
+                <button
+                  key={label}
+                  type="button"
+                  onClick={() => {
+                    const player = previewVideo.current;
+                    if (!player) return;
+                    player.currentTime = Math.max(0, Number(point) / 1000 - 1);
+                    void player.play().catch(() => undefined);
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
           <a
             className="button-link"
             href={api.artifactContentUrl(preview.artifact.id, true)}
@@ -676,6 +880,10 @@ export function App() {
   const [clipResult, setClipResult] = useState<ClipResultView | null>(null);
   const uploadFileInputRef = useRef<HTMLInputElement | null>(null);
   const [transcriptRefreshToken, setTranscriptRefreshToken] = useState(0);
+  const [sceneRenderSelection, setSceneRenderSelection] = useState<{
+    workId: string;
+    scene: SceneRenderSelection;
+  }>();
   const [sceneSeekRequest, setSceneSeekRequest] = useState<ReturnType<
     typeof captionSceneSeek
   > | null>(null);
@@ -1327,6 +1535,11 @@ export function App() {
               videos={videoArtifacts}
               artifacts={artifacts}
               transcriptRefreshToken={transcriptRefreshToken}
+              sceneSelection={
+                sceneRenderSelection?.workId === work.id
+                  ? sceneRenderSelection.scene
+                  : undefined
+              }
               onAccepted={(result) =>
                 setArtifacts((current) =>
                   current.some(({ link }) => link.id === result.link.id)
@@ -1479,6 +1692,12 @@ export function App() {
             csrfToken={session.csrfToken}
             videos={markupArtifacts}
             seekRequest={sceneSeekRequest}
+            onRenderSelection={(scene) => {
+              setSceneRenderSelection({ workId: work.id, scene });
+              document
+                .getElementById('render-editor')
+                ?.scrollIntoView({ block: 'start' });
+            }}
           />
         </section>
       )}

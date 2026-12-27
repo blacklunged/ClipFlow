@@ -5,10 +5,10 @@ import {
   type BannerRect,
 } from '../../src/modules/clips/composition/banner-settings.js';
 import {
+  type InsertSettings,
   InsertSettingsError,
   parseInsertSettings,
   resolveInsertTiming,
-  type InsertSettings,
 } from '../../src/modules/clips/composition/insert-settings.js';
 import type { NormalizedMediaProbe } from '../../src/modules/sources/media-probe.js';
 import type { WorkArtifactView } from './api.js';
@@ -20,6 +20,7 @@ type Props = {
   sceneStartMs: number;
   sceneEndMs: number;
   punchlineMs: number | null;
+  leadMs?: number;
   captionsEnabled: boolean;
   disabled?: boolean;
   value: InsertSettings | null;
@@ -60,18 +61,16 @@ function name(item: WorkArtifactView): string {
 function createDefault(
   artifactId: string,
   duration: number | null,
-  sceneStartMs: number,
-  sceneEndMs: number,
   punchlineMs: number | null,
-  audio: InsertSettings['audio'],
+  leadMs: number,
 ): InsertSettings {
   return {
     artifactId,
     startMs: 0,
     endMs: Math.min(duration ?? 5_000, 5_000),
-    punchlineMs: punchlineMs ?? Math.floor((sceneStartMs + sceneEndMs) / 2),
-    leadMs: 0,
-    audio,
+    punchlineMs: punchlineMs ?? 0,
+    leadMs,
+    audio: 'source',
     captions: 'off',
   };
 }
@@ -116,6 +115,7 @@ export function InsertEditor({
   sceneStartMs,
   sceneEndMs,
   punchlineMs,
+  leadMs = 0,
   captionsEnabled,
   disabled = false,
   value,
@@ -178,24 +178,12 @@ export function InsertEditor({
   const selectMaterial = (artifactId: string) => {
     const item = videos.find(({ artifact }) => artifact.id === artifactId);
     if (!item) return;
-    const next = value
-      ? {
-          ...value,
-          artifactId,
-          audio: hasAudio(item) ? value.audio : 'silence',
-          ...(artifactId === sourceArtifactId
-            ? {}
-            : { captions: 'off' as const }),
-        }
-      : createDefault(
-          artifactId,
-          durationMs(item),
-          sceneStartMs,
-          sceneEndMs,
-          punchlineMs,
-          hasAudio(item) ? 'source' : 'silence',
-        );
-    onChange(next);
+    if (!value) return;
+    onChange({
+      ...value,
+      artifactId,
+      ...(artifactId === sourceArtifactId ? {} : { captions: 'off' as const }),
+    });
   };
   const toggle = (next: boolean) => {
     if (!next) {
@@ -207,14 +195,7 @@ export function InsertEditor({
       videos[0];
     if (!item) return;
     onChange(
-      createDefault(
-        item.artifact.id,
-        durationMs(item),
-        sceneStartMs,
-        sceneEndMs,
-        punchlineMs ?? 0,
-        hasAudio(item) ? 'source' : 'silence',
-      ),
+      createDefault(item.artifact.id, durationMs(item), punchlineMs, leadMs),
     );
   };
   const error =
@@ -235,7 +216,8 @@ export function InsertEditor({
       !error &&
       !disabled &&
       !previewBusy &&
-      mIsSet,
+      mIsSet &&
+      (value.captions === 'off' || captionsEnabled),
   );
 
   return (
@@ -250,7 +232,7 @@ export function InsertEditor({
         />
         Добавить вставку перед панчлайном
       </label>
-      {!mIsSet && (
+      {enabled && !mIsSet && (
         <p className="warning">
           Укажите M — точку перед панчлайном, где основная сцена продолжится
           после вставки.
@@ -283,7 +265,7 @@ export function InsertEditor({
                 ? 'Длительность не указана в медиапробе.'
                 : `Длительность файла: ${materialDurationMs} мс.`}
               {selected.artifact.id === sourceArtifactId &&
-                ' Можно выбрать диапазон исходной сцены; такое вхождение будет повторено.'}
+                ' Можно выбрать любой диапазон в исходном файле.'}
             </p>
           )}
           <div className="time-fields">
@@ -343,7 +325,7 @@ export function InsertEditor({
                   value="source"
                   disabled={selected ? !hasAudio(selected) : false}
                 >
-                  Звук исходного видео
+                  Звук файла вставки
                 </option>
                 <option value="silence">Тишина</option>
               </select>
@@ -485,10 +467,6 @@ export function InsertEditor({
               {previewBusy ? 'Готовим предпросмотр…' : 'Предпросмотр стыка'}
             </button>
           </div>
-          <p className="meta">
-            Предпросмотр использует тот же рендер и настройки, что и итоговый
-            вариант.
-          </p>
         </fieldset>
       )}
     </section>
