@@ -1067,13 +1067,13 @@ const insertBase = process.env.TEST_INSERT_BASE_FIXTURE;
 const silentInsert = process.env.TEST_SILENT_INSERT_FIXTURE;
 const realInsert = process.env.TEST_REAL_INSERT_VIDEO;
 
-test('renders the same 50-second edit in preview and final without ASR', {
-  skip: !base || !token || !insertBase || !silentInsert || !pngFixture,
-  timeout: 240_000,
+test('keeps the original and selected caption revision for preview and final', {
+  skip: !base || !token || !bannerBase || !pngFixture,
+  timeout: 120_000,
 }, async () => {
-  if (!silentInsert || !pngFixture) throw new Error('missing edit fixtures');
+  if (!bannerBase || !pngFixture) throw new Error('missing edit fixtures');
   await withRenderWork(
-    insertBase,
+    bannerBase,
     async ({ render, post, sourceId, session, workId }) => {
       const background = await readFile(pngFixture);
       const backgroundId = await upload(
@@ -1089,7 +1089,7 @@ test('renders the same 50-second edit in preview and final without ASR', {
       const imported = await expectStatus(
         await post('transcripts/import', {
           format: 'srt',
-          content: '1\n00:02:25,000 --> 00:02:27,000\nПосле вставки.\n',
+          content: '1\n00:00:01,400 --> 00:00:02,100\nПосле вставки.\n',
           timeBase: 'source',
           audioArtifactId: sourceId,
         }),
@@ -1102,17 +1102,17 @@ test('renders the same 50-second edit in preview and final without ASR', {
       };
       const insertion = {
         artifactId: sourceId,
-        startMs: 30000,
-        endMs: 35000,
-        punchlineMs: 140000,
+        startMs: 0,
+        endMs: 400,
+        punchlineMs: 1000,
         leadMs: 0,
         captions: 'off',
         audio: 'source',
       } satisfies InsertSettings;
       const input = {
         sourceArtifactId: sourceId,
-        startMs: 120000,
-        endMs: 165000,
+        startMs: 0,
+        endMs: 2400,
         insertion,
         captions: { transcriptId, revision },
         layout: {
@@ -1140,7 +1140,7 @@ test('renders the same 50-second edit in preview and final without ASR', {
             body: JSON.stringify({
               expectedRevision: revision,
               segments: [
-                { startMs: 145000, endMs: 147000, text: 'Новая редакция.' },
+                { startMs: 1400, endMs: 2100, text: 'Новая редакция.' },
               ],
             }),
           },
@@ -1151,7 +1151,7 @@ test('renders the same 50-second edit in preview and final without ASR', {
       const final = await render({
         ...input,
         profile: 'vertical-1080-v1',
-        idempotencyKey: 'midroll-final',
+        idempotencyKey: 'pinned-edit-final',
       });
       const { profileRef: previewProfile, ...previewEdit } = preview.metadata
         .editSpec as Record<string, unknown>;
@@ -1163,6 +1163,8 @@ test('renders the same 50-second edit in preview and final without ASR', {
       assert.equal(finalEdit.sourceArtifactId, sourceId);
       assert.deepEqual(finalEdit.layout, input.layout);
       assert.deepEqual(final.metadata.captions, { transcriptId, revision });
+      assert.match(String(preview.metadata.assSha256), /^[a-f0-9]{64}$/);
+      assert.equal(final.metadata.assSha256, preview.metadata.assSha256);
       const inputs = finalEdit.inputFiles as { id: string; sha256: string }[];
       assert.deepEqual(
         inputs.map(({ id }) => id),
@@ -1171,10 +1173,46 @@ test('renders the same 50-second edit in preview and final without ASR', {
       assert.equal(
         inputs[0]?.sha256,
         createHash('sha256')
-          .update(await readFile(insertBase ?? ''))
+          .update(await readFile(bannerBase))
           .digest('hex'),
       );
       assert.equal(inputs[1]?.sha256, backgroundHash);
+    },
+  );
+});
+
+test('renders the same 50-second insert map in preview and final without ASR', {
+  skip: !base || !token || !insertBase || !silentInsert,
+  timeout: 240_000,
+}, async () => {
+  if (!silentInsert) throw new Error('missing silent insert');
+  await withRenderWork(
+    insertBase,
+    async ({ render, post, sourceId, session, workId }) => {
+      const insertion = {
+        artifactId: sourceId,
+        startMs: 30000,
+        endMs: 35000,
+        punchlineMs: 140000,
+        leadMs: 0,
+        captions: 'off',
+        audio: 'source',
+      } satisfies InsertSettings;
+      const input = {
+        sourceArtifactId: sourceId,
+        startMs: 120000,
+        endMs: 165000,
+        insertion,
+      };
+      const preview = await render({
+        ...input,
+        profile: 'vertical-360-preview',
+      });
+      const final = await render({
+        ...input,
+        profile: 'vertical-1080-v1',
+        idempotencyKey: 'midroll-final',
+      });
       for (const [result, factor] of [
         [preview, 1],
         [final, 3],
