@@ -101,8 +101,11 @@ async function hasMp4FileType(
   if (length < 12) return false;
   const bytes = Buffer.concat(header, length);
   if (bytes.toString('ascii', 4, 8) !== 'ftyp') return false;
-  const brands = [bytes.toString('ascii', 8, 12)];
-  for (let offset = 16; offset + 4 <= length; offset += 4)
+  const boxSize = bytes.readUInt32BE(0);
+  const major = bytes.toString('ascii', 8, 12);
+  if (boxSize < 16 || major === 'qt  ') return false;
+  const brands = [major];
+  for (let offset = 16; offset + 4 <= Math.min(length, boxSize); offset += 4)
     brands.push(bytes.toString('ascii', offset, offset + 4));
   return brands.some((brand) =>
     /^(?:iso[m2-9]|mp4[12]|avc1|M4V )$/.test(brand),
@@ -111,7 +114,7 @@ async function hasMp4FileType(
 
 export async function inspectExternal(
   media: ArtifactWithLink,
-  checker: Mp4QualityChecker,
+  checker: Pick<Mp4QualityChecker, 'inspect'>,
   signal?: AbortSignal,
 ): Promise<Mp4QualityReport> {
   await verifyClipBytes(media.artifact, signal);
@@ -157,7 +160,7 @@ export async function inspectExternal(
     (stream) => stream.kind === 'video' && !stream.attachedPicture,
   );
   const audio = probe?.streams.find((stream) => stream.kind === 'audio');
-  if (!probe) {
+  if (!probe || !video) {
     findings.push(
       finding('PROBE_FAILED', 'error', 'Media probe metadata is missing.'),
     );
@@ -170,17 +173,15 @@ export async function inspectExternal(
           'Clip duration must be positive.',
         ),
       );
-    if (video) {
-      const geometry = displayVideoGeometry(video);
-      if (!geometry || geometry.width * 16 !== geometry.height * 9)
-        findings.push(
-          finding(
-            'UNSUPPORTED_VIDEO_PROFILE',
-            'error',
-            'Video must use vertical 9:16 geometry.',
-          ),
-        );
-    }
+    const geometry = displayVideoGeometry(video);
+    if (!geometry || geometry.width * 16 !== geometry.height * 9)
+      findings.push(
+        finding(
+          'UNSUPPORTED_VIDEO_PROFILE',
+          'error',
+          'Video must use vertical 9:16 geometry.',
+        ),
+      );
     if (!audio || report.observed.audioCodec !== 'aac') {
       findings.push(
         finding(

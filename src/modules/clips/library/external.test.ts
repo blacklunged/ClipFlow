@@ -12,7 +12,7 @@ import type {
 } from '../quality/mp4-quality.js';
 import { inspectExternal, verifyClipBytes } from './external.js';
 
-const bytes = Buffer.from('0000ftypisom0000external mp4 fixture');
+const bytes = Buffer.from('\x00\x00\x00\x10ftypisom0000external mp4 fixture');
 const digest = createHash('sha256').update(bytes).digest('hex');
 const probe = {
   formatName: 'mov,mp4,m4a,3gp,3g2,mj2',
@@ -75,8 +75,8 @@ const passingReport: Mp4QualityReport = {
   findings: [],
 };
 
-function checker(report = passingReport): Mp4QualityChecker {
-  return { inspect: async () => report } as unknown as Mp4QualityChecker;
+function checker(report = passingReport): Pick<Mp4QualityChecker, 'inspect'> {
+  return { inspect: async () => report };
 }
 
 describe('external clip verification', () => {
@@ -114,7 +114,7 @@ describe('external clip verification', () => {
           invoked = true;
           return quality;
         },
-      } as unknown as Mp4QualityChecker;
+      };
       const result = await inspectExternal(media, testedChecker);
       assert.equal(result.passed, true);
       assert.equal(invoked, true);

@@ -47,6 +47,8 @@ import {
   parseReplaceRemoteSourceRequest,
   SourceRequestError,
 } from './contracts/source.js';
+import { ClipLibraryController } from './infrastructure/http/clip-library-controller.js';
+import { ClipLibrary } from './modules/clips/library/library.js';
 import { sendPreviewBytes } from './infrastructure/http/range-stream.js';
 import { HttpsSourceUrlNormalizer } from './infrastructure/http/source-url.js';
 import { ClipyyyAdapter } from './infrastructure/media/clipyyy-adapter.js';
@@ -2067,13 +2069,15 @@ async function bootstrap(): Promise<void> {
     stagingDir,
     renderResources,
   );
+  const checker = new Mp4QualityChecker(
+    probe,
+    decoder,
+    new FfmpegSilenceDetector(executor, { timeoutMs: ffmpegTimeoutMs }),
+  );
+  const library = new ClipLibrary(db, links, checker, renderResources.run);
   const renders = new WorkRenderService(
     new FfmpegClipRenderer(executor, probe),
-    new Mp4QualityChecker(
-      probe,
-      decoder,
-      new FfmpegSilenceDetector(executor, { timeoutMs: ffmpegTimeoutMs }),
-    ),
+    checker,
     works,
     links,
     intake,
@@ -2155,6 +2159,7 @@ async function bootstrap(): Promise<void> {
       HealthController,
       SessionController,
       WorksController,
+      ClipLibraryController,
       PreviewController,
       ArtifactsController,
       RunsController,
@@ -2168,6 +2173,7 @@ async function bootstrap(): Promise<void> {
       { provide: 'EXCHANGE', useValue: exchange },
       { provide: 'LINKS', useValue: links },
       { provide: 'UPLOADS', useValue: uploads },
+      { provide: 'LIBRARY', useValue: library },
       { provide: 'CLIPS', useValue: clips },
       { provide: 'RENDERS', useValue: renders },
       { provide: 'BANNER_FRAMES', useValue: bannerFrames },

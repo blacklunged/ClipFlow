@@ -46,6 +46,7 @@ docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d cl
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0014_budgets.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0015_recognition_operations.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0016_local_transcription.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0017_clip_versions.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0001.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0006.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0008.sql
@@ -401,6 +402,13 @@ TEST_API_URL="http://127.0.0.1:${api_port}" \
   TEST_OPERATOR_TOKEN=local-integration-token \
   TEST_MEDIA_FIXTURE="$fixture_dir/full.mp4" \
   node --test dist/integration/api-background-copy.integration.test.js
+TEST_API_URL="http://127.0.0.1:${api_port}" \
+  TEST_DATABASE_URL="$database_url" \
+  TEST_OPERATOR_TOKEN=local-integration-token \
+  TEST_MEDIA_FIXTURE="$fixture_dir/full.mp4" \
+  TEST_VERTICAL_FIXTURE="$fixture_dir/vertical.mp4" \
+  TEST_BANNER_BASE_FIXTURE="$fixture_dir/banner-base.mp4" \
+  node --test dist/integration/api-library.integration.test.js
 TEST_API_URL="http://127.0.0.1:${api_port}" \
   TEST_OPERATOR_TOKEN=local-integration-token \
   TEST_VERTICAL_FIXTURE="$fixture_dir/vertical.mp4" \

@@ -1,0 +1,77 @@
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import {
+  BadRequestException,
+  Body,
+  ConflictException,
+  Controller,
+  Get,
+  Inject,
+  NotFoundException,
+  Param,
+  Post,
+  Req,
+  Res,
+  ServiceUnavailableException,
+} from '@nestjs/common';
+import type { OperatorSession } from '../../modules/access/session.js';
+import { ClipBytesError } from '../../modules/clips/library/external.js';
+import {
+  type ClipLibrary,
+  LibraryError,
+} from '../../modules/clips/library/library.js';
+
+function failure(error: unknown): never {
+  if (error instanceof ClipBytesError)
+    throw new ServiceUnavailableException('CLIP_UNAVAILABLE');
+  if (error instanceof LibraryError) {
+    if (error.code === 'CLIP_NOT_FOUND')
+      throw new NotFoundException(error.code);
+    if (error.code === 'IMPORT_CONFLICT')
+      throw new ConflictException(error.code);
+    throw new BadRequestException(error.code);
+  }
+  throw error;
+}
+
+@Controller('api/v1/works/:workId')
+export class ClipLibraryController {
+  constructor(
+    @Inject('SESSION') private readonly session: OperatorSession,
+    @Inject('LIBRARY') private readonly library: ClipLibrary,
+  ) {}
+
+  @Post('imports/external-clip')
+  async importExternal(
+    @Req() req: IncomingMessage,
+    @Res({ passthrough: true }) res: ServerResponse,
+    @Param('workId') workId: string,
+    @Body() body: unknown,
+  ) {
+    const { actorId } = this.session.require(req, true);
+    const controller = new AbortController();
+    const close = () => controller.abort();
+    res.once('close', close);
+    try {
+      return await this.library.importExternal(
+        workId,
+        actorId,
+        body,
+        controller.signal,
+      );
+    } catch (error) {
+      failure(error);
+    } finally {
+      res.off('close', close);
+    }
+  }
+
+  @Get('clip-versions/:id')
+  async get(
+    @Req() req: IncomingMessage,
+    @Param('workId') workId: string,
+    @Param('id') id: string,
+  ) {
+    const { actorId } = this.session.require(req);
+    return this.library.get(workId, actorId, id).catch(failure);
+  }
+}
