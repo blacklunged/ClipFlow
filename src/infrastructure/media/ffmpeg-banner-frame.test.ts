@@ -109,6 +109,36 @@ test('extracts an SAR-corrected display-space crop to a transparent PNG', async 
       255,
       'cropped image should be opaque',
     );
+
+    const rotatedPath = join(directory, 'rotated.mp4');
+    const rotated = await runBoundedProcess(
+      ffmpeg,
+      [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-display_rotation:v:0',
+        '90',
+        '-i',
+        inputPath,
+        '-c',
+        'copy',
+        rotatedPath,
+      ],
+      { timeoutMs: 10_000, maxStdoutBytes: 1024, maxStderrBytes: 4096 },
+    );
+    assert.equal(rotated.code, 0, rotated.stderr);
+    await new FfmpegBannerFrameExtractor().extract({
+      inputPath: rotatedPath,
+      outputPath,
+      positionMs: 0,
+      crop: { x: 0, y: 16, width: 8, height: 16 },
+      width: 8,
+      height: 16,
+    });
+    const rotatedPng = await readFile(outputPath);
+    assert.equal(rotatedPng.readUInt32BE(16), 8);
+    assert.equal(rotatedPng.readUInt32BE(20), 16);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
