@@ -446,7 +446,16 @@ function mapDomainError(error: unknown): never {
   if (error instanceof ClipProductionError) {
     if (error.code === 'NOT_FOUND') throw new NotFoundException(error.code);
     if (error.code === 'IDEMPOTENCY_CONFLICT')
-      throw new ConflictException(error.code);
+      throw new ConflictException({
+        message: error.code,
+        code: error.code,
+      });
+    if (error.code === 'QUALITY_CHECK_FAILED')
+      throw new UnprocessableEntityException({
+        message: error.code,
+        code: error.code,
+        quality: error.quality,
+      });
     if (error.code === 'CLIP_ENGINE_FAILED')
       throw new BadGatewayException('clipyyy failed to produce a clip');
     throw new BadRequestException(error.code);
@@ -1569,6 +1578,7 @@ class WorksController {
         ...mediaView(result),
         profile: result.profile,
         quality: result.quality,
+        version: result.version,
       };
     } catch (error) {
       mapDomainError(error);
@@ -1631,6 +1641,8 @@ class WorksController {
       });
       return {
         ...mediaView(result),
+        ...(result.quality ? { quality: result.quality } : {}),
+        version: result.version,
         engine: result.engine,
         runId: result.runId,
         requestedModel: result.requestedModel,
@@ -2087,6 +2099,7 @@ async function bootstrap(): Promise<void> {
     stagingDir,
     renderResources,
     transcripts,
+    library,
   );
   const uploads = new ChunkedUploadService(
     new SqlUploadSessionRepository(db),
@@ -2135,6 +2148,8 @@ async function bootstrap(): Promise<void> {
     stagingDir,
     jobsDir,
     modelCacheDir,
+    checker,
+    library,
   );
   const copy = new BackgroundCopyService(uploads, runs);
   const backgroundRenders = new BackgroundRenderService(renders, runs);

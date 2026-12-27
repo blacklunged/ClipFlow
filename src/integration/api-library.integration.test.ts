@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import postgres, { type Sql } from 'postgres';
+import { FfprobeMediaProbe } from '../infrastructure/media/ffprobe-media-probe.js';
 import { SqlWorkArtifactRepository } from '../infrastructure/storage/sql-work-artifact-repository.js';
 import {
   type ClipReview,
@@ -39,12 +40,13 @@ async function withLibraryDatabase<T>(
     links: SqlWorkArtifactRepository,
     library: ClipLibrary,
   ) => Promise<T>,
+  checker: Pick<Mp4QualityChecker, 'inspect'> = unusedChecker,
 ): Promise<T> {
   const databaseUrl = process.env.TEST_DATABASE_URL;
   assert.ok(databaseUrl);
   const db = postgres(databaseUrl, { max: 1 });
   const links = new SqlWorkArtifactRepository(db);
-  const library = new ClipLibrary(db, links, unusedChecker, noMediaRun);
+  const library = new ClipLibrary(db, links, checker, noMediaRun);
   try {
     return await run(db, links, library);
   } finally {
@@ -845,6 +847,74 @@ test('clip versions preserve review decisions, search and restart recovery', asy
       assert.equal(foreignReview.status, 404);
     },
   );
+});
+
+test('external import runs the shared QC once and repeats the same version', async () => {
+  const operatorToken = process.env.TEST_OPERATOR_TOKEN;
+  assert.ok(operatorToken && fixture && process.env.TEST_DATABASE_URL);
+  const primary = await loginAt(base, operatorToken);
+  const workId = `import-quality-${randomUUID()}`;
+  const artifactId = `artifact-${randomUUID()}`;
+  const linkId = `link-${randomUUID()}`;
+  const bytes = await readFile(fixture);
+  const probe = await new FfprobeMediaProbe().probe(fixture);
+  let checks = 0;
+  const checker: Pick<Mp4QualityChecker, 'inspect'> = {
+    async inspect() {
+      checks += 1;
+      return {
+        passed: true,
+        observed: {
+          formatName: probe.formatName,
+          durationMs: probe.durationMs,
+          videoDurationMs: probe.durationMs,
+          audioDurationMs: probe.durationMs,
+          hasVideo: true,
+          hasAudio: true,
+          videoCodec: 'h264',
+          audioCodec: 'aac',
+          audioSilent: false,
+        },
+        findings: [],
+      };
+    },
+  };
+  const result = await withLibraryDatabase(async (db, _links, library) => {
+    await db`
+        INSERT INTO works (id, owner_id, title)
+        VALUES (${workId}, ${primary.actorId}, 'Import QC')`;
+    await db`
+        INSERT INTO artifacts
+          (id, kind, schema_version, storage_key, sha256, size_bytes,
+           media_type, validation_status)
+        VALUES
+          (${artifactId}, 'video', 1, ${fixture},
+           ${createHash('sha256').update(bytes).digest('hex')}, ${bytes.length},
+           'video/mp4', 'accepted')`;
+    await db`
+        INSERT INTO work_artifacts
+          (id, work_id, artifact_id, role, origin, origin_ref, filename,
+           actor_id, metadata)
+        VALUES
+          (${linkId}, ${workId}, ${artifactId}, 'video', 'upload', NULL,
+           'vertical.mp4', ${primary.actorId}, ${db.json({ probe })})`;
+    const first = await library.importExternal(workId, primary.actorId, {
+      linkId,
+      author: 'Author',
+      source: 'Source',
+    });
+    const repeated = await library.importExternal(workId, primary.actorId, {
+      linkId,
+      author: 'Author',
+      source: 'Source',
+    });
+    assert.equal(repeated.id, first.id);
+    return first;
+  }, checker);
+  assert.equal(checks, 1);
+  assert.equal(result.review, null);
+  assert.equal(result.provenance.kind, 'external');
+  assert.equal(JSON.stringify(result).includes(fixture as string), false);
 });
 
 test('legacy clip version snapshots remain readable and idempotent', async () => {

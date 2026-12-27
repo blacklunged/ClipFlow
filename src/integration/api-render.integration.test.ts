@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import postgres from 'postgres';
 import { FfmpegExecutor } from '../infrastructure/media/ffmpeg-executor.js';
 import { FfprobeMediaProbe } from '../infrastructure/media/ffprobe-media-probe.js';
+import type { ClipVersion } from '../modules/clips/library/library.js';
 import type { Mp4QualityReport } from '../modules/clips/quality/mp4-quality.js';
 
 const base = process.env.TEST_API_URL;
@@ -213,6 +214,7 @@ test('exports a 30-second MP4, preserves QC and rejects invalid or failed render
             profile: string;
             quality: Mp4QualityReport;
             reused: boolean;
+            version: ClipVersion;
           }>,
       ),
     );
@@ -238,6 +240,50 @@ test('exports a 30-second MP4, preserves QC and rejects invalid or failed render
     );
     assert.deepEqual(result.quality, result.metadata.quality);
     assert.deepEqual(result.metadata.warnings, ['AUDIO_SILENT']);
+    assert.equal(result.version.revision, 1);
+    assert.equal(result.version.review, null);
+    assert.equal(result.version.producerStepId, null);
+    assert.equal(result.version.snapshot.version.profile, 'vertical-1080-v1');
+    assert.deepEqual(result.version.snapshot.captions, null);
+    assert.equal(result.version.snapshot.inputs.length, 1);
+    assert.equal(
+      result.version.snapshot.inputs[0]?.artifactId,
+      sourceArtifactId,
+    );
+    assert.equal(
+      result.version.snapshot.inputs[0]?.sha256,
+      result.version.snapshot.render.sourceSha256,
+    );
+    assert.deepEqual(result.version.snapshot.render.editSpec, {
+      schemaVersion: 1,
+      kind: 'editSpec',
+      sourceArtifactId,
+      outputDurationMs: 30_000,
+      profileRef: 'vertical-1080-v1',
+      inputFiles: [
+        {
+          id: sourceArtifactId,
+          sha256: result.version.snapshot.inputs[0]?.sha256,
+          sizeBytes: result.version.snapshot.inputs[0]?.sizeBytes,
+        },
+      ],
+      timeMap: [
+        {
+          inputFileId: sourceArtifactId,
+          sourceStartMs: 10_000,
+          sourceEndMs: 40_000,
+          outputStartMs: 0,
+          outputEndMs: 30_000,
+        },
+      ],
+      effects: [],
+    });
+    assert.deepEqual(result.version.snapshot.render.boundaries, {
+      startMs: 10_000,
+      endMs: 40_000,
+      durationMs: 30_000,
+    });
+    assert.equal(JSON.stringify(result.version).includes('storageKey'), false);
 
     const replay = await expectStatus(
       await post(renderPath, {
@@ -247,6 +293,15 @@ test('exports a 30-second MP4, preserves QC and rejects invalid or failed render
       201,
     );
     assert.deepEqual(await replay.json(), { ...result, reused: true });
+    const versionsAfterReplayResponse = await fetch(
+      `${base}/api/v1/works/${workId}/clip-versions`,
+      { headers },
+    );
+    await expectStatus(versionsAfterReplayResponse, 200);
+    const versionsAfterReplay =
+      (await versionsAfterReplayResponse.json()) as ClipVersion[];
+    assert.equal(versionsAfterReplay.length, 1);
+    assert.equal(versionsAfterReplay[0]?.id, result.version.id);
     for (const change of [
       { startMs: 11_000 },
       { endMs: 39_000 },
@@ -263,6 +318,20 @@ test('exports a 30-second MP4, preserves QC and rejects invalid or failed render
       );
     }
 
+    const approvedResponse = await expectStatus(
+      await post(
+        `/works/${workId}/clip-versions/${result.version.id}/reviews`,
+        { decision: 'approved' },
+      ),
+      201,
+    );
+    const approved = (await approvedResponse.json()) as {
+      versionId: string;
+      decision: string;
+    };
+    assert.equal(approved.versionId, result.version.id);
+    assert.equal(approved.decision, 'approved');
+
     const noKey = await expectStatus(
       await post(renderPath, {
         sourceArtifactId,
@@ -276,6 +345,25 @@ test('exports a 30-second MP4, preserves QC and rejects invalid or failed render
     assert.equal(extra.reused, false);
     assert.match(extra.link.originRef, /^render:run:/);
     assert.notEqual(extra.link.id, result.link.id);
+    assert.notEqual(extra.version.id, result.version.id);
+    assert.equal(extra.version.review, null);
+    const versionsAfterSecondResponse = await fetch(
+      `${base}/api/v1/works/${workId}/clip-versions`,
+      { headers },
+    );
+    await expectStatus(versionsAfterSecondResponse, 200);
+    const versionsAfterSecond =
+      (await versionsAfterSecondResponse.json()) as ClipVersion[];
+    assert.equal(versionsAfterSecond.length, 2);
+    assert.equal(
+      versionsAfterSecond.find(({ id }) => id === result.version.id)?.review
+        ?.decision,
+      'approved',
+    );
+    assert.equal(
+      versionsAfterSecond.find(({ id }) => id === extra.version.id)?.review,
+      null,
+    );
 
     const downloadPath = `${base}/api/v1/artifacts/${result.artifact.id}/content?download=1`;
     await expectStatus(await fetch(downloadPath), 401);
