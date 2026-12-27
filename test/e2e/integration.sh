@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-node --test dist/integration/render.integration.test.js
-
 project="clipflow-test-${GITHUB_RUN_ID:-local}-$$"
 fixture_dir="$(mktemp -d)"
+export CLIPFLOW_MEDIA_LOCK_DIR="$fixture_dir/media-locks"
 source_url_key="$(printf '5a%.0s' {1..32})"
 api_pid=""
 worker_pid=""
@@ -27,6 +26,8 @@ cleanup() {
   rm -rf -- "$fixture_dir"
 }
 trap cleanup EXIT
+
+node --test dist/integration/render.integration.test.js
 
 "${compose[@]}" config --quiet
 "${compose[@]}" up -d --wait --wait-timeout 120

@@ -183,8 +183,10 @@ export function buildCanvasSegmentFilters(
     overlayForeground = masked;
   }
 
+  // Both layers already run at 30 fps. A second fps filter can drop the last
+  // frame at overlay EOF and shorten each independently composed insert span.
   filters.push(
-    `[${background}][${overlayForeground}]overlay=x='${window.x}+(${window.width}-overlay_w)/2':y='${window.y}+(${window.height}-overlay_h)/2':eval=init:shortest=1:format=yuv444,format=yuv420p,setsar=1,fps=30[${outputLabel}]`,
+    `[${background}][${overlayForeground}]overlay=x='${window.x}+(${window.width}-overlay_w)/2':y='${window.y}+(${window.height}-overlay_h)/2':eval=init:shortest=1:format=yuv444,format=yuv420p,setsar=1[${outputLabel}]`,
   );
   return filters;
 }

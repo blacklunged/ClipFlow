@@ -1067,14 +1067,39 @@ const insertBase = process.env.TEST_INSERT_BASE_FIXTURE;
 const silentInsert = process.env.TEST_SILENT_INSERT_FIXTURE;
 const realInsert = process.env.TEST_REAL_INSERT_VIDEO;
 
-test('renders the same 50-second insert map in preview and final without ASR', {
-  skip: !base || !token || !insertBase || !silentInsert,
+test('renders the same 50-second edit in preview and final without ASR', {
+  skip: !base || !token || !insertBase || !silentInsert || !pngFixture,
   timeout: 240_000,
 }, async () => {
-  if (!silentInsert) throw new Error('missing silent insert');
+  if (!silentInsert || !pngFixture) throw new Error('missing edit fixtures');
   await withRenderWork(
     insertBase,
     async ({ render, post, sourceId, session, workId }) => {
+      const background = await readFile(pngFixture);
+      const backgroundId = await upload(
+        session,
+        workId,
+        background,
+        'background.png',
+        'image',
+      );
+      const backgroundHash = createHash('sha256')
+        .update(background)
+        .digest('hex');
+      const imported = await expectStatus(
+        await post('transcripts/import', {
+          format: 'srt',
+          content: '1\n00:02:25,000 --> 00:02:27,000\nПосле вставки.\n',
+          timeBase: 'source',
+          audioArtifactId: sourceId,
+        }),
+        201,
+        'import the selected captions',
+      );
+      const { id: transcriptId, revision } = (await imported.json()) as {
+        id: string;
+        revision: number;
+      };
       const insertion = {
         artifactId: sourceId,
         startMs: 30000,
@@ -1089,16 +1114,67 @@ test('renders the same 50-second insert map in preview and final without ASR', {
         startMs: 120000,
         endMs: 165000,
         insertion,
+        captions: { transcriptId, revision },
+        layout: {
+          ...createDefaultLayout('circle'),
+          background: {
+            kind: 'image',
+            artifactId: backgroundId,
+            sha256: backgroundHash,
+            fit: 'cover',
+            focusX: 0.5,
+            focusY: 0.5,
+          },
+        },
       };
       const preview = await render({
         ...input,
         profile: 'vertical-360-preview',
       });
+      await expectStatus(
+        await fetch(
+          `${base}/api/v1/works/${workId}/transcripts/${transcriptId}`,
+          {
+            method: 'PATCH',
+            headers: session.jsonHeaders,
+            body: JSON.stringify({
+              expectedRevision: revision,
+              segments: [
+                { startMs: 145000, endMs: 147000, text: 'Новая редакция.' },
+              ],
+            }),
+          },
+        ),
+        200,
+        'edit captions after preview',
+      );
       const final = await render({
         ...input,
         profile: 'vertical-1080-v1',
         idempotencyKey: 'midroll-final',
       });
+      const { profileRef: previewProfile, ...previewEdit } = preview.metadata
+        .editSpec as Record<string, unknown>;
+      const { profileRef: finalProfile, ...finalEdit } = final.metadata
+        .editSpec as Record<string, unknown>;
+      assert.equal(previewProfile, 'vertical-360-preview');
+      assert.equal(finalProfile, 'vertical-1080-v1');
+      assert.deepEqual(finalEdit, previewEdit);
+      assert.equal(finalEdit.sourceArtifactId, sourceId);
+      assert.deepEqual(finalEdit.layout, input.layout);
+      assert.deepEqual(final.metadata.captions, { transcriptId, revision });
+      const inputs = finalEdit.inputFiles as { id: string; sha256: string }[];
+      assert.deepEqual(
+        inputs.map(({ id }) => id),
+        [sourceId, backgroundId],
+      );
+      assert.equal(
+        inputs[0]?.sha256,
+        createHash('sha256')
+          .update(await readFile(insertBase ?? ''))
+          .digest('hex'),
+      );
+      assert.equal(inputs[1]?.sha256, backgroundHash);
       for (const [result, factor] of [
         [preview, 1],
         [final, 3],
