@@ -1165,6 +1165,10 @@ test('keeps the original and selected caption revision for preview and final', {
       assert.deepEqual(final.metadata.captions, { transcriptId, revision });
       assert.match(String(preview.metadata.assSha256), /^[a-f0-9]{64}$/);
       assert.equal(final.metadata.assSha256, preview.metadata.assSha256);
+      for (const result of [preview, final]) {
+        assert.equal(await captionPixels(result.file, 1200), 0);
+        assert.ok((await captionPixels(result.file, 1950)) > 20);
+      }
       const inputs = finalEdit.inputFiles as { id: string; sha256: string }[];
       assert.deepEqual(
         inputs.map(({ id }) => id),
@@ -1483,7 +1487,7 @@ async function captionPixels(file: string, startMs: number) {
       '-i',
       file,
       '-vf',
-      'format=rgb24,crop=240:100:60:500',
+      'scale=360:640,format=rgb24,crop=240:100:60:500',
       '-frames:v',
       '1',
       '-f',

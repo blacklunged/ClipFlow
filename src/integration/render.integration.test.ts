@@ -8,6 +8,7 @@ import { FfmpegExecutor } from '../infrastructure/media/ffmpeg-executor.js';
 import { FfprobeMediaProbe } from '../infrastructure/media/ffprobe-media-probe.js';
 import { runBoundedProcess } from '../infrastructure/process/bounded-process.js';
 import { generateAss } from '../modules/clips/captions/ass.js';
+import { projectInsertCaptions } from '../modules/clips/captions/insert-projection.js';
 import { buildInsertMap } from '../modules/clips/composition/insert-timing.js';
 
 async function ffprobeJson(path: string): Promise<Record<string, unknown>> {
@@ -686,6 +687,7 @@ test('renders all composition shapes with plain, banner, and insertion layers', 
   const background = join(directory, 'background.png');
   const banner = join(directory, 'banner.png');
   const captions = join(directory, 'captions.ass');
+  const insertionCaptions = join(directory, 'insertion-captions.ass');
   const executor = new FfmpegExecutor();
   const probe = new FfprobeMediaProbe();
   const renderer = new FfmpegClipRenderer(executor, probe);
@@ -764,10 +766,11 @@ test('renders all composition shapes with plain, banner, and insertion layers', 
       '1',
       banner,
     ]);
-    await writeFile(
-      captions,
-      generateAss([{ startMs: 100, endMs: 3000, text: 'Тест титров' }]),
-    );
+    const cues = [
+      { startMs: 100, endMs: 1250, text: 'До вставки' },
+      { startMs: 1350, endMs: 2400, text: 'После вставки' },
+    ];
+    await writeFile(captions, generateAss(cues));
 
     const shapes = [
       { kind: 'cover' as const, focusX: 0.5, focusY: 0.5, zoom: 1 },
@@ -811,6 +814,9 @@ test('renders all composition shapes with plain, banner, and insertion layers', 
       { artifactId: 'source', startMs: 0, endMs: 2400, punchlineMs: 1800 },
       { artifactId: 'insert', startMs: 0, endMs: 700, leadMs: 500 },
     );
+    const projected = projectInsertCaptions(cues, insertMap, false);
+    assert.deepEqual(projected.conflicts, []);
+    await writeFile(insertionCaptions, generateAss(projected.cues));
 
     for (const shape of shapes) {
       for (const variant of ['plain', 'banner', 'insertion'] as const) {
@@ -822,7 +828,7 @@ test('renders all composition shapes with plain, banner, and insertion layers', 
           endMs: 2400,
           profile: 'vertical-360-preview',
           layout: shape,
-          subtitlePath: captions,
+          subtitlePath: variant === 'insertion' ? insertionCaptions : captions,
           ...(shape.kind === 'contain'
             ? {
                 background: {
@@ -1003,14 +1009,27 @@ test('renders all composition shapes with plain, banner, and insertion layers', 
             Math.abs(frequency - expectedFrequencies[index]) < 130,
             `${shape.kind}/${variant} audio frequencies=${JSON.stringify(observedFrequencies)}`,
           );
-        const captionRegion = frames[0].subarray(
-          540 * width * 3,
-          620 * width * 3,
-        );
-        assert.ok(
-          brightPixels(captionRegion) > 20,
-          `${shape.kind}/${variant} caption pixels missing`,
-        );
+        for (const [index, frame] of frames.entries()) {
+          const captionRegion = frame.subarray(
+            500 * width * 3,
+            620 * width * 3,
+          );
+          let whitePixels = 0;
+          for (let offset = 0; offset < captionRegion.length; offset += 3) {
+            if (
+              captionRegion[offset] > 170 &&
+              captionRegion[offset + 1] > 170 &&
+              captionRegion[offset + 2] > 170
+            )
+              whitePixels += 1;
+          }
+          const message = `${shape.kind}/${variant} subtitle pixels at ${sampleTimes[index]}s: ${whitePixels}`;
+          if (variant === 'insertion' && index === 1) {
+            assert.equal(whitePixels, 0, message);
+          } else {
+            assert.ok(whitePixels > 20, message);
+          }
+        }
       }
     }
   } finally {
