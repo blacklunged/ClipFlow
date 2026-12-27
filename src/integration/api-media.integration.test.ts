@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { S3ObjectClient } from '../infrastructure/storage/s3-object-client.js';
+import type { ClipVersion } from '../modules/clips/library/library.js';
 
 const base = process.env.TEST_API_URL;
 const token = process.env.TEST_OPERATOR_TOKEN;
@@ -216,7 +217,13 @@ test('accepts media through API, imports S3 and produces a clip', {
   const completed = (await completeResponse.json()) as {
     session: { status: string };
     media: {
-      artifact: { id: string; sha256: string; kind: string; mediaType: string };
+      artifact: {
+        id: string;
+        sha256: string;
+        sizeBytes: number;
+        kind: string;
+        mediaType: string;
+      };
       link: { filename: string; role: string };
       reused: boolean;
     };
@@ -411,7 +418,13 @@ test('accepts media through API, imports S3 and produces a clip', {
   });
   await expectStatus(clipResponse, 201, 'clip run');
   const clip = (await clipResponse.json()) as {
-    artifact: { id: string; sha256: string; kind: string; mediaType: string };
+    artifact: {
+      id: string;
+      sha256: string;
+      sizeBytes: number;
+      kind: string;
+      mediaType: string;
+    };
     link: {
       role: string;
       origin: string;
@@ -425,6 +438,7 @@ test('accepts media through API, imports S3 and produces a clip', {
     model: string;
     provider: string;
     cost: { status: string };
+    version: ClipVersion;
   };
   assert.equal(clip.reused, false);
   assert.equal(clip.artifact.kind, 'clip');
@@ -446,6 +460,55 @@ test('accepts media through API, imports S3 and produces a clip', {
     endMs: 2500,
     durationMs: 2000,
   });
+  assert.equal(clip.version.revision, 1);
+  assert.equal(clip.version.review, null);
+  assert.equal(clip.version.provenance.kind, 'clipyyy');
+  assert.equal(clip.version.snapshot.version.profile, null);
+  assert.deepEqual(clip.version.snapshot.captions, null);
+  assert.deepEqual(clip.version.snapshot.inputs, [
+    {
+      artifactId: completed.media.artifact.id,
+      sha256: completed.media.artifact.sha256,
+      sizeBytes: completed.media.artifact.sizeBytes,
+    },
+  ]);
+  assert.deepEqual(clip.version.snapshot.render.editSpec, {
+    schemaVersion: 1,
+    kind: 'editSpec',
+    sourceArtifactId: completed.media.artifact.id,
+    outputDurationMs: 2000,
+    profileRef: null,
+    inputFiles: [
+      {
+        id: completed.media.artifact.id,
+        sha256: completed.media.artifact.sha256,
+        sizeBytes: completed.media.artifact.sizeBytes,
+      },
+    ],
+    timeMap: [
+      {
+        inputFileId: completed.media.artifact.id,
+        sourceStartMs: 500,
+        sourceEndMs: 2500,
+        outputStartMs: 0,
+        outputEndMs: 2000,
+      },
+    ],
+    effects: [],
+  });
+  assert.deepEqual(clip.version.snapshot.render.engine, clip.engine);
+  assert.equal(
+    clip.version.snapshot.render.fallbackModel,
+    'minimax/minimax-m4',
+  );
+  assert.equal(
+    clip.version.snapshot.render.requestedModel,
+    'moonshotai/kimi-k3.1-pro',
+  );
+  assert.match(
+    String(clip.version.snapshot.render.requestFingerprint),
+    /^[0-9a-f]{64}$/,
+  );
 
   const repeatedClip = await fetch(`${base}/api/v1/works/${work.id}/clips`, {
     method: 'POST',
@@ -456,9 +519,34 @@ test('accepts media through API, imports S3 and produces a clip', {
   const repeatedClipResult = (await repeatedClip.json()) as {
     artifact: { id: string };
     reused: boolean;
+    version: ClipVersion;
   };
   assert.equal(repeatedClipResult.reused, true);
   assert.equal(repeatedClipResult.artifact.id, clip.artifact.id);
+  assert.equal(repeatedClipResult.version.id, clip.version.id);
+  for (const conflictBody of [
+    { ...clipBody, fallbackModel: 'deepseek/deepseek-v4.1-flash-1214' },
+    { ...clipBody, options: { count: 2 } },
+  ]) {
+    const conflict = await fetch(`${base}/api/v1/works/${work.id}/clips`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify(conflictBody),
+    });
+    assert.equal(conflict.status, 409);
+    assert.equal(
+      ((await conflict.json()) as { code: string }).code,
+      'IDEMPOTENCY_CONFLICT',
+    );
+  }
+  const versionsResponse = await fetch(
+    `${base}/api/v1/works/${work.id}/clip-versions`,
+    { headers: cookieHeaders },
+  );
+  await expectStatus(versionsResponse, 200, 'clip versions');
+  const versions = (await versionsResponse.json()) as ClipVersion[];
+  assert.equal(versions.length, 1);
+  assert.equal(versions[0]?.id, clip.version.id);
 
   if (clipArgsFile) {
     const args = (await readFile(clipArgsFile, 'utf8')).trim().split('\n');

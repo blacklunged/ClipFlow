@@ -47,6 +47,9 @@ import {
   parseReplaceRemoteSourceRequest,
   SourceRequestError,
 } from './contracts/source.js';
+import { ClipLibraryController } from './infrastructure/http/clip-library-controller.js';
+import { ReviewMedia } from './modules/clips/library/review-media.js';
+import { ClipLibrary } from './modules/clips/library/library.js';
 import { sendPreviewBytes } from './infrastructure/http/range-stream.js';
 import { HttpsSourceUrlNormalizer } from './infrastructure/http/source-url.js';
 import { ClipyyyAdapter } from './infrastructure/media/clipyyy-adapter.js';
@@ -443,7 +446,16 @@ function mapDomainError(error: unknown): never {
   if (error instanceof ClipProductionError) {
     if (error.code === 'NOT_FOUND') throw new NotFoundException(error.code);
     if (error.code === 'IDEMPOTENCY_CONFLICT')
-      throw new ConflictException(error.code);
+      throw new ConflictException({
+        message: error.code,
+        code: error.code,
+      });
+    if (error.code === 'QUALITY_CHECK_FAILED')
+      throw new UnprocessableEntityException({
+        message: error.code,
+        code: error.code,
+        quality: error.quality,
+      });
     if (error.code === 'CLIP_ENGINE_FAILED')
       throw new BadGatewayException('clipyyy failed to produce a clip');
     throw new BadRequestException(error.code);
@@ -1566,6 +1578,7 @@ class WorksController {
         ...mediaView(result),
         profile: result.profile,
         quality: result.quality,
+        version: result.version,
       };
     } catch (error) {
       mapDomainError(error);
@@ -1628,6 +1641,8 @@ class WorksController {
       });
       return {
         ...mediaView(result),
+        ...(result.quality ? { quality: result.quality } : {}),
+        version: result.version,
         engine: result.engine,
         runId: result.runId,
         requestedModel: result.requestedModel,
@@ -1996,31 +2011,33 @@ async function bootstrap(): Promise<void> {
   const previewCache = new SqlPreviewCache(db);
   const previewSources = new SqlPreviewSourceCatalog(db);
   const previewStorage = new FilePreviewBlobStore(previewDir);
+  const frameMedia = new FfmpegSourcePreview({
+    ffmpegBinary: ffmpegBin,
+    ffprobeBinary: env.CLIPFLOW_FFPROBE_BIN ?? 'ffprobe',
+    ffmpegTimeoutMs,
+    ffprobeTimeoutMs,
+    resources: mediaResources,
+  });
+  const windowMedia = new FfmpegSourceWindow({
+    ffmpegBinary: ffmpegBin,
+    ffprobeBinary: env.CLIPFLOW_FFPROBE_BIN ?? 'ffprobe',
+    ffmpegTimeoutMs,
+    ffprobeTimeoutMs,
+    resources: mediaResources,
+  });
   const previews = new SourcePreviewService({
     workAccess: works,
     sources: previewSources,
     cache: previewCache,
     storage: previewStorage,
-    media: new FfmpegSourcePreview({
-      ffmpegBinary: ffmpegBin,
-      ffprobeBinary: env.CLIPFLOW_FFPROBE_BIN ?? 'ffprobe',
-      ffmpegTimeoutMs,
-      ffprobeTimeoutMs,
-      resources: mediaResources,
-    }),
+    media: frameMedia,
   });
   const sourceWindows = new SourceWindowService({
     workAccess: works,
     sources: previewSources,
     cache: previewCache,
     storage: previewStorage,
-    media: new FfmpegSourceWindow({
-      ffmpegBinary: ffmpegBin,
-      ffprobeBinary: env.CLIPFLOW_FFPROBE_BIN ?? 'ffprobe',
-      ffmpegTimeoutMs,
-      ffprobeTimeoutMs,
-      resources: mediaResources,
-    }),
+    media: windowMedia,
   });
   const highlightFrames = new HighlightFrameService(
     new PreviewBackedHighlightFrameExtractor(
@@ -2067,19 +2084,22 @@ async function bootstrap(): Promise<void> {
     stagingDir,
     renderResources,
   );
+  const checker = new Mp4QualityChecker(
+    probe,
+    decoder,
+    new FfmpegSilenceDetector(executor, { timeoutMs: ffmpegTimeoutMs }),
+  );
+  const library = new ClipLibrary(db, links, checker, renderResources.run);
   const renders = new WorkRenderService(
     new FfmpegClipRenderer(executor, probe),
-    new Mp4QualityChecker(
-      probe,
-      decoder,
-      new FfmpegSilenceDetector(executor, { timeoutMs: ffmpegTimeoutMs }),
-    ),
+    checker,
     works,
     links,
     intake,
     stagingDir,
     renderResources,
     transcripts,
+    library,
   );
   const uploads = new ChunkedUploadService(
     new SqlUploadSessionRepository(db),
@@ -2128,6 +2148,8 @@ async function bootstrap(): Promise<void> {
     stagingDir,
     jobsDir,
     modelCacheDir,
+    checker,
+    library,
   );
   const copy = new BackgroundCopyService(uploads, runs);
   const backgroundRenders = new BackgroundRenderService(renders, runs);
@@ -2155,6 +2177,7 @@ async function bootstrap(): Promise<void> {
       HealthController,
       SessionController,
       WorksController,
+      ClipLibraryController,
       PreviewController,
       ArtifactsController,
       RunsController,
@@ -2168,6 +2191,11 @@ async function bootstrap(): Promise<void> {
       { provide: 'EXCHANGE', useValue: exchange },
       { provide: 'LINKS', useValue: links },
       { provide: 'UPLOADS', useValue: uploads },
+      {
+        provide: 'REVIEW_MEDIA',
+        useValue: new ReviewMedia(db, library, frameMedia, windowMedia),
+      },
+      { provide: 'LIBRARY', useValue: library },
       { provide: 'CLIPS', useValue: clips },
       { provide: 'RENDERS', useValue: renders },
       { provide: 'BANNER_FRAMES', useValue: bannerFrames },

@@ -101,6 +101,7 @@ progress {
 }
 .intake-panel,
 .artifacts-panel,
+.clips-library-panel,
 .highlights-panel,
 .remote-source-panel {
   margin-top: 20px;
@@ -368,6 +369,182 @@ button:disabled {
   border-radius: 10px;
   background: #101820;
 }
+.clip-library-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 18px;
+}
+.clip-library-heading h2 {
+  margin-bottom: 6px;
+}
+.clip-library-heading .meta {
+  margin: 0;
+}
+.clip-library-search {
+  margin-top: 18px;
+}
+.clip-library-search label {
+  margin-top: 0;
+}
+.clip-library-search-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+}
+.clip-library-search-row input {
+  margin: 0;
+}
+.clip-library-layout {
+  display: grid;
+  grid-template-columns: minmax(280px, 0.9fr) minmax(320px, 1.1fr);
+  gap: 20px;
+  margin-top: 18px;
+  align-items: start;
+}
+.clip-version-list {
+  display: grid;
+  gap: 10px;
+}
+.clip-version-card {
+  padding: 0;
+  overflow: hidden;
+}
+.clip-version-card.selected {
+  border-color: #175a88;
+  box-shadow: 0 0 0 1px #175a88;
+}
+.clip-version-card .clip-version-select {
+  display: grid;
+  gap: 5px;
+  width: 100%;
+  padding: 14px 16px;
+  border: 0;
+  border-radius: 0;
+  color: #17212b;
+  background: white;
+  text-align: left;
+  white-space: normal;
+}
+.clip-version-card .clip-version-select:hover {
+  background: #f1f8fc;
+  filter: none;
+}
+.clip-version-title {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+.clip-version-title strong {
+  overflow-wrap: anywhere;
+}
+.clip-version-title .badge {
+  flex-shrink: 0;
+}
+.clip-version-detail {
+  min-width: 0;
+  border: 1px solid #dbe2e8;
+  border-radius: 10px;
+  padding: 18px;
+  background: #fbfcfd;
+}
+.clip-version-detail-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.clip-version-detail-heading h3 {
+  margin-bottom: 4px;
+  overflow-wrap: anywhere;
+}
+.clip-version-detail-heading .meta {
+  margin: 0;
+}
+.clip-library-details {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 10px;
+  margin: 16px 0;
+  font-size: 14px;
+}
+.clip-library-details > div {
+  display: grid;
+  grid-template-columns: 140px minmax(0, 1fr);
+  gap: 12px;
+}
+.clip-library-details code {
+  overflow-wrap: anywhere;
+}
+.clip-library-findings {
+  margin: 12px 0;
+  padding: 12px 14px 12px 30px;
+  border-radius: 8px;
+  background: #fff8e8;
+}
+.clip-library-findings li + li {
+  margin-top: 6px;
+}
+.clip-library-preview,
+.clip-library-review {
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px solid #dbe2e8;
+}
+.clip-library-preview h4,
+.clip-library-review h4 {
+  margin: 0 0 10px;
+  font-size: 16px;
+}
+.clip-library-video-preview,
+.clip-library-frame-preview {
+  margin-top: 14px;
+}
+.clip-library-player,
+.clip-library-frame {
+  display: block;
+  width: 100%;
+  max-height: 420px;
+  border-radius: 10px;
+  background: #101820;
+}
+.clip-library-frame {
+  object-fit: contain;
+}
+.clip-library-frame-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+  margin-top: 16px;
+}
+.clip-library-frame-controls label {
+  grid-column: 1 / -1;
+  margin: 0;
+}
+.clip-library-frame-controls input {
+  margin: 0;
+}
+.clip-library-reason {
+  min-height: 90px;
+}
+.clip-review-immutable {
+  background: #f5f9fc;
+}
+.clip-review-immutable.approved {
+  border-color: #9ac7a7;
+  background: #f2f9f4;
+}
+.clip-review-immutable.rejected {
+  border-color: #d7a1a1;
+  background: #fff4f4;
+}
+.clip-review-immutable p {
+  margin: 5px 0;
+}
 .file-button {
   display: inline-flex;
   align-items: center;
@@ -390,8 +567,21 @@ button:disabled {
     grid-template-columns: 1fr;
   }
   .highlight-grid,
+  .clip-library-layout,
   .time-fields {
     grid-template-columns: 1fr;
+  }
+  .clip-library-heading,
+  .clip-library-search-row,
+  .clip-library-frame-controls {
+    grid-template-columns: 1fr;
+  }
+  .clip-library-heading {
+    display: grid;
+  }
+  .clip-library-details > div {
+    grid-template-columns: 1fr;
+    gap: 3px;
   }
   dl {
     grid-template-columns: 1fr;

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,6 +9,7 @@ import type {
   ArtifactWithLink,
   WorkArtifactRepository,
 } from '../../sources/work-artifacts.js';
+import type { RegisterAcceptedClipVersionInput } from '../library/library.js';
 import {
   buildAudioFilter,
   buildVideoFilter,
@@ -190,6 +192,13 @@ test('queues a second render instead of rejecting it as busy', async () => {
       findings: [],
     };
     const acceptedMetadata: Array<Record<string, unknown>> = [];
+    const registrations: RegisterAcceptedClipVersionInput[] = [];
+    const registrar = {
+      async registerAccepted(input: RegisterAcceptedClipVersionInput) {
+        registrations.push(input);
+        return { version: {} as never, reused: false };
+      },
+    };
     const intake = {
       accept: async (input: { metadata?: Record<string, unknown> }) => {
         const metadata = input.metadata ?? {};
@@ -246,15 +255,22 @@ test('queues a second render instead of rejecting it as busy', async () => {
         };
       },
     };
+    let qualityChecks = 0;
     const service = new WorkRenderService(
       renderer,
-      { inspect: async () => quality },
+      {
+        inspect: async () => {
+          qualityChecks += 1;
+          return quality;
+        },
+      },
       { hasWork: async () => true },
       links,
       intake,
       join(root, 'staging'),
       resources,
       captions,
+      registrar,
     );
     await assert.rejects(
       service.render('work-1', 'actor-1', {
@@ -302,6 +318,69 @@ test('queues a second render instead of rejecting it as busy', async () => {
     assert.deepEqual(acceptedMetadata[0]?.captions, {
       transcriptId: 'transcript-1',
       revision: 2,
+    });
+    const expectedAssSha256 = createHash('sha256')
+      .update('[Script Info]\n  \n', 'utf8')
+      .digest('hex');
+    assert.equal(acceptedMetadata[0]?.assSha256, expectedAssSha256);
+    assert.equal(acceptedMetadata[1]?.assSha256, undefined);
+    assert.equal(qualityChecks, 2);
+    assert.equal(registrations.length, 2);
+    assert.equal(registrations[0]?.snapshot.profile, 'vertical-360-preview');
+    assert.deepEqual(registrations[0]?.snapshot.captions, {
+      transcriptId: 'transcript-1',
+      revision: 2,
+    });
+    assert.deepEqual(registrations[0]?.snapshot.inputs, [
+      { artifactId: 'video-1', sha256: 'a'.repeat(64), sizeBytes: 1 },
+    ]);
+    assert.deepEqual(registrations[0]?.snapshot.render?.editSpec, {
+      schemaVersion: 1,
+      kind: 'editSpec',
+      sourceArtifactId: 'video-1',
+      outputDurationMs: 500,
+      profileRef: 'vertical-360-preview',
+      inputFiles: [{ id: 'video-1', sha256: 'a'.repeat(64), sizeBytes: 1 }],
+      timeMap: [
+        {
+          inputFileId: 'video-1',
+          sourceStartMs: 0,
+          sourceEndMs: 500,
+          outputStartMs: 0,
+          outputEndMs: 500,
+        },
+      ],
+      effects: [
+        { kind: 'captions', transcriptId: 'transcript-1', revision: 2 },
+      ],
+    });
+    assert.equal(
+      registrations[0]?.snapshot.render?.assSha256,
+      expectedAssSha256,
+    );
+    assert.deepEqual(registrations[0]?.snapshot.render?.boundaries, {
+      startMs: 0,
+      endMs: 500,
+      durationMs: 500,
+    });
+    assert.deepEqual(registrations[1]?.snapshot.captions, null);
+    assert.deepEqual(registrations[1]?.snapshot.render?.editSpec, {
+      schemaVersion: 1,
+      kind: 'editSpec',
+      sourceArtifactId: 'video-1',
+      outputDurationMs: 500,
+      profileRef: 'vertical-360-preview',
+      inputFiles: [{ id: 'video-1', sha256: 'a'.repeat(64), sizeBytes: 1 }],
+      timeMap: [
+        {
+          inputFileId: 'video-1',
+          sourceStartMs: 100,
+          sourceEndMs: 600,
+          outputStartMs: 0,
+          outputEndMs: 500,
+        },
+      ],
+      effects: [],
     });
     assert.match(renderRequests[0]?.subtitlePath ?? '', /captions\.ass$/);
     assert.equal(renderRequests[1]?.subtitlePath, undefined);

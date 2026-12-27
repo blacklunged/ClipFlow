@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -50,6 +50,12 @@ import type {
   Mp4QualityReport,
 } from '../quality/mp4-quality.js';
 import {
+  type ClipLibrary,
+  LibraryError,
+  type ClipVersion,
+  type RegisterAcceptedClipVersionInput,
+} from '../library/library.js';
+import {
   type BannerRenderLayer,
   type ClipRenderAdapter,
   type InsertRenderLayer,
@@ -91,9 +97,15 @@ interface ResolvedRenderRequest extends PreparedRenderRequest {
   checkedCaptions?: string;
 }
 
-interface WorkRenderResult extends AcceptedMedia {
+export interface WorkRenderResult extends AcceptedMedia {
   profile: RenderProfileName;
   quality: Mp4QualityReport;
+  version?: ClipVersion;
+}
+
+export interface WorkRenderPendingResult {
+  result: WorkRenderResult;
+  registration: RegisterAcceptedClipVersionInput;
 }
 
 type ErrorCode =
@@ -473,12 +485,80 @@ function bannerEditSpec(
   });
 }
 
+function basicEditSpec(parameters: RenderParameters, source: ArtifactWithLink) {
+  const { startMs, endMs, profile, captions } = parameters;
+  const outputDurationMs = endMs - startMs;
+  return validateEditSpecSnapshot({
+    schemaVersion: 1,
+    kind: 'editSpec',
+    sourceArtifactId: source.artifact.id,
+    outputDurationMs,
+    profileRef: profile,
+    inputFiles: [
+      {
+        id: source.artifact.id,
+        sha256: source.artifact.sha256,
+        sizeBytes: source.artifact.sizeBytes,
+      },
+    ],
+    timeMap: [
+      {
+        inputFileId: source.artifact.id,
+        sourceStartMs: startMs,
+        sourceEndMs: endMs,
+        outputStartMs: 0,
+        outputEndMs: outputDurationMs,
+      },
+    ],
+    effects: captions ? [{ kind: 'captions', ...captions }] : [],
+  });
+}
+
+function snapshotInputs(metadata: Record<string, unknown>) {
+  const editSpec = metadata.editSpec;
+  if (!editSpec || typeof editSpec !== 'object' || Array.isArray(editSpec))
+    return [];
+  const files = (editSpec as Record<string, unknown>).inputFiles;
+  if (!Array.isArray(files)) return [];
+  return files.flatMap((file) => {
+    if (!file || typeof file !== 'object' || Array.isArray(file)) return [];
+    const value = file as Record<string, unknown>;
+    if (
+      typeof value.id !== 'string' ||
+      typeof value.sha256 !== 'string' ||
+      typeof value.sizeBytes !== 'number'
+    )
+      return [];
+    return [
+      {
+        artifactId: value.id,
+        sha256: value.sha256,
+        sizeBytes: value.sizeBytes,
+      },
+    ];
+  });
+}
+
+function captionReference(value: unknown): RenderCaptionReference | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const captions = value as Record<string, unknown>;
+  if (
+    typeof captions.transcriptId !== 'string' ||
+    typeof captions.revision !== 'number'
+  )
+    return null;
+  return {
+    transcriptId: captions.transcriptId,
+    revision: captions.revision,
+  };
+}
+
 export class WorkRenderService {
   private readonly active = new Map<
     string,
     {
       parameters: RenderParameters;
-      result: Promise<WorkRenderResult>;
+      result: Promise<WorkRenderPendingResult>;
     }
   >();
 
@@ -493,6 +573,7 @@ export class WorkRenderService {
     private readonly stagingDirectory: string,
     private readonly resources: WorkRenderResources,
     private readonly captions?: RenderCaptionSource,
+    private readonly registrar?: Pick<ClipLibrary, 'registerAccepted'>,
   ) {}
 
   async prepare(
@@ -514,6 +595,17 @@ export class WorkRenderService {
     body: unknown,
     signal?: AbortSignal,
   ): Promise<WorkRenderResult> {
+    const pending = await this.renderPending(workId, actorId, body, signal);
+    return this.register(pending);
+  }
+
+  async renderPending(
+    workId: string,
+    actorId: string,
+    body: unknown,
+    signal?: AbortSignal,
+    options: { producerStepId?: string | null } = {},
+  ): Promise<WorkRenderPendingResult> {
     const {
       source,
       parameters,
@@ -523,7 +615,15 @@ export class WorkRenderService {
       insertion,
       checkedCaptions,
     } = await this.resolveRequest(workId, actorId, body);
-    if (prior) return this.reuse(prior, parameters);
+    const producerStepId = options.producerStepId ?? null;
+    if (prior)
+      return this.pendingFromMedia(
+        workId,
+        actorId,
+        prior,
+        parameters,
+        producerStepId,
+      );
     if (!source) throw new WorkRenderError('NOT_FOUND');
 
     const originRef = idempotencyKey
@@ -533,7 +633,11 @@ export class WorkRenderService {
     const active = this.active.get(activeKey);
     if (active) {
       assertSameParameters(active.parameters, parameters);
-      return { ...(await active.result), reused: true };
+      const pending = await active.result;
+      return {
+        ...pending,
+        result: { ...pending.result, reused: true },
+      };
     }
     const result = this.renderAndAccept(
       workId,
@@ -545,12 +649,32 @@ export class WorkRenderService {
       insertion,
       checkedCaptions,
       signal,
+      producerStepId,
     );
     this.active.set(activeKey, { parameters, result });
     try {
       return await result;
     } finally {
       this.active.delete(activeKey);
+    }
+  }
+
+  private async register(
+    pending: WorkRenderPendingResult,
+  ): Promise<WorkRenderResult> {
+    if (!this.registrar) return pending.result;
+    try {
+      const registered = await this.registrar.registerAccepted(
+        pending.registration,
+      );
+      return { ...pending.result, version: registered.version };
+    } catch (error) {
+      if (
+        error instanceof LibraryError &&
+        error.code === 'REGISTRATION_CONFLICT'
+      )
+        throw new WorkRenderError('IDEMPOTENCY_CONFLICT');
+      throw error;
     }
   }
 
@@ -643,18 +767,62 @@ export class WorkRenderService {
     };
   }
 
-  private reuse(
-    prior: ArtifactWithLink,
+  private async pendingFromMedia(
+    workId: string,
+    actorId: string,
+    media: ArtifactWithLink,
     parameters: RenderParameters,
-  ): WorkRenderResult {
-    const metadata = prior.link.metadata;
+    producerStepId: string | null,
+  ): Promise<WorkRenderPendingResult> {
+    const metadata = media.link.metadata;
     assertSameParameters(metadata, parameters);
+    const quality = metadata.quality as Mp4QualityReport | undefined;
+    if (!quality) throw new WorkRenderError('INVALID_REQUEST');
+    let renderMetadata = metadata;
+    if (typeof renderMetadata.profile !== 'string')
+      renderMetadata = { ...renderMetadata, profile: parameters.profile };
+    if (
+      !renderMetadata.editSpec ||
+      typeof renderMetadata.editSpec !== 'object' ||
+      Array.isArray(renderMetadata.editSpec)
+    ) {
+      const source = (await this.links.list(workId, actorId)).find(
+        ({ artifact, link }) =>
+          artifact.id === parameters.sourceArtifactId && link.role === 'video',
+      );
+      if (!source) throw new WorkRenderError('NOT_FOUND');
+      renderMetadata = {
+        ...renderMetadata,
+        editSpec: basicEditSpec(parameters, source),
+      };
+    }
     return {
-      ...prior,
-      reused: true,
-      metadata,
-      profile: parameters.profile,
-      quality: metadata.quality as Mp4QualityReport,
+      result: {
+        ...media,
+        reused: 'reused' in media ? Boolean(media.reused) : true,
+        metadata,
+        profile: parameters.profile,
+        quality,
+      },
+      registration: {
+        workId,
+        actorId,
+        linkId: media.link.id,
+        artifactId: media.artifact.id,
+        sha256: media.artifact.sha256,
+        sizeBytes: media.artifact.sizeBytes,
+        clipId: null,
+        producerStepId,
+        provenance: { kind: 'render' },
+        quality,
+        snapshot: {
+          profile: parameters.profile,
+          render: renderMetadata,
+          inputs: snapshotInputs(renderMetadata),
+          captions:
+            captionReference(metadata.captions) ?? parameters.captions ?? null,
+        },
+      },
     };
   }
 
@@ -741,7 +909,8 @@ export class WorkRenderService {
     insertion: ResolvedRenderRequest['insertion'],
     checkedCaptions: string | undefined,
     signal?: AbortSignal,
-  ): Promise<WorkRenderResult> {
+    producerStepId: string | null = null,
+  ): Promise<WorkRenderPendingResult> {
     return this.resources.run(
       async () => {
         await mkdir(this.stagingDirectory, { recursive: true, mode: 0o700 });
@@ -753,11 +922,15 @@ export class WorkRenderService {
         const { startMs, endMs, profile, captions } = parameters;
         try {
           let subtitlePath: string | undefined;
+          let assSha256: string | undefined;
           if (captions) {
             const content =
               checkedCaptions ??
               (await this.exportCaptions(workId, actorId, parameters, captions))
                 .content;
+            assSha256 = createHash('sha256')
+              .update(content, 'utf8')
+              .digest('hex');
             subtitlePath = join(directory, 'captions.ass');
             await writeFile(subtitlePath, content, {
               encoding: 'utf8',
@@ -768,7 +941,7 @@ export class WorkRenderService {
             ? bannerEditSpec(parameters, source, banner)
             : insertion
               ? insertionEditSpec(parameters, source, insertion)
-              : undefined;
+              : basicEditSpec(parameters, source);
           let timing: InsertRenderTiming | undefined;
           try {
             const observed = await this.renderer.render({
@@ -831,12 +1004,11 @@ export class WorkRenderService {
               staged,
               metadata: {
                 ...parameters,
-                ...(banner
-                  ? { editSpec, bannerInterval: banner.layer.interval }
-                  : {}),
+                editSpec,
+                ...(assSha256 ? { assSha256 } : {}),
+                ...(banner ? { bannerInterval: banner.layer.interval } : {}),
                 ...(insertion
                   ? {
-                      editSpec,
                       ...(timing ? { insertionVideoTiming: timing } : {}),
                       insertionInterval: {
                         startMs: insertion.layer.map.spans[1].outputStartMs,
@@ -856,8 +1028,13 @@ export class WorkRenderService {
               },
               signal,
             });
-            if (media.reused) return this.reuse(media, parameters);
-            return { ...media, profile, quality };
+            return this.pendingFromMedia(
+              workId,
+              actorId,
+              media,
+              parameters,
+              producerStepId ?? null,
+            );
           } catch (error) {
             if (
               error instanceof MediaIntakeError &&
@@ -868,7 +1045,14 @@ export class WorkRenderService {
                 'render',
                 originRef,
               );
-              if (prior) return this.reuse(prior, parameters);
+              if (prior)
+                return this.pendingFromMedia(
+                  workId,
+                  actorId,
+                  prior,
+                  parameters,
+                  producerStepId ?? null,
+                );
             }
             throw error;
           }

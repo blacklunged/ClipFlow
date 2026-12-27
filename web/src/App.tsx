@@ -31,6 +31,7 @@ import {
 } from './api.js';
 import { BannerEditor } from './BannerEditor.js';
 import { type CaptionMatch, captionSceneSeek } from './captions.js';
+import { ClipLibraryPanel } from './ClipLibraryPanel.js';
 import {
   HighlightEditor,
   type SceneRenderSelection,
@@ -1476,6 +1477,14 @@ export function App() {
               setMessage(errorText(error)),
             );
           }}
+        />
+      )}
+      {work && session && (
+        <ClipLibraryPanel
+          key={work.id}
+          api={api}
+          workId={work.id}
+          csrfToken={session.csrfToken}
         />
       )}
       <section className="panel artifacts-panel">
