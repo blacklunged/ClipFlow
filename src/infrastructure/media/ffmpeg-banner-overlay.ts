@@ -1,5 +1,7 @@
-import type { BannerRenderLayer } from '../../modules/clips/render/clip-renderer.js';
-import type { RenderProfile } from '../../modules/clips/render/clip-renderer.js';
+import type {
+  BannerRenderLayer,
+  RenderProfile,
+} from '../../modules/clips/render/clip-renderer.js';
 
 const BANNER_CANVAS_WIDTH = 1080;
 const BANNER_CANVAS_HEIGHT = 1920;
@@ -29,7 +31,49 @@ export function validatePngBannerLayer(banner: BannerRenderLayer): void {
     y + height > BANNER_CANVAS_HEIGHT
   )
     throw new Error('INVALID_BANNER: rect');
-  if (banner.video !== undefined) throw new Error('BANNER_VIDEO_UNSUPPORTED');
+  if (banner.video !== undefined) {
+    if (!finiteInteger(banner.video.startMs, 0))
+      throw new Error('INVALID_BANNER: video.startMs');
+    if (!/^[0-9a-f]{6}$/i.test(banner.video.key.color))
+      throw new Error('INVALID_BANNER: video.key.color');
+    if (
+      !Number.isFinite(banner.video.key.similarity) ||
+      banner.video.key.similarity < 0.01 ||
+      banner.video.key.similarity > 1
+    )
+      throw new Error('INVALID_BANNER: video.key.similarity');
+    if (
+      !Number.isFinite(banner.video.key.blend) ||
+      banner.video.key.blend < 0 ||
+      banner.video.key.blend > 1
+    )
+      throw new Error('INVALID_BANNER: video.key.blend');
+  }
+}
+
+function profileRect(
+  banner: BannerRenderLayer,
+  profile: RenderProfile,
+): { x: number; y: number; width: number; height: number } {
+  const left = Math.round(
+    (banner.rect.x * profile.width) / BANNER_CANVAS_WIDTH,
+  );
+  const top = Math.round(
+    (banner.rect.y * profile.height) / BANNER_CANVAS_HEIGHT,
+  );
+  const right = Math.round(
+    ((banner.rect.x + banner.rect.width) * profile.width) / BANNER_CANVAS_WIDTH,
+  );
+  const bottom = Math.round(
+    ((banner.rect.y + banner.rect.height) * profile.height) /
+      BANNER_CANVAS_HEIGHT,
+  );
+  return {
+    x: left,
+    y: top,
+    width: Math.max(1, right - left),
+    height: Math.max(1, bottom - top),
+  };
 }
 
 export function buildPngBannerOverlay(
@@ -39,15 +83,18 @@ export function buildPngBannerOverlay(
   subtitleFilename?: string,
 ): string {
   validatePngBannerLayer(banner);
-  const scale = profile.width / BANNER_CANVAS_WIDTH;
-  const { x, y, width, height } = banner.rect;
+  const { x, y, width, height } = profileRect(banner, profile);
   const startSeconds = banner.interval.startMs / 1000;
   const endSeconds = banner.interval.endMs / 1000;
   const subtitleFilter = subtitleFilename ? `,ass=${subtitleFilename}` : '';
 
+  const layerFilter = banner.video
+    ? `[1:${banner.streamIndex}]setpts=PTS-STARTPTS,trim=start=${banner.video.startMs / 1000}:end=${(banner.video.startMs + (banner.interval.endMs - banner.interval.startMs)) / 1000},setpts=PTS-STARTPTS+${startSeconds}/TB,fps=30,scale=iw*sar:ih,setsar=1,format=yuv444p,chromakey=0x${banner.video.key.color}:${banner.video.key.similarity}:${banner.video.key.blend},scale=${width}:${height}:force_original_aspect_ratio=decrease:flags=lanczos,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black@0,format=yuva444p[banner]`
+    : `[1:${banner.streamIndex}]trim=end_frame=1,setpts=PTS-STARTPTS,scale=${width}:${height}:force_original_aspect_ratio=decrease:flags=lanczos,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black@0,format=yuva444p[banner]`;
+
   return [
     `[0:v:0]${baseFilter},format=yuv444p[base]`,
-    `[1:${banner.streamIndex}]trim=end_frame=1,setpts=PTS-STARTPTS,scale=${width * scale}:${height * scale}:flags=lanczos,format=yuva444p[banner]`,
-    `[base][banner]overlay=x=${x * scale}:y=${y * scale}:format=yuv444:alpha=straight:eval=frame:enable='gte(t,${startSeconds})*lt(t,${endSeconds})':eof_action=repeat:shortest=0,format=yuv420p${subtitleFilter}[v]`,
+    layerFilter,
+    `[base][banner]overlay=x=${x}:y=${y}:format=yuv444:alpha=straight:eval=frame:enable='gte(t,${startSeconds})*lt(t,${endSeconds})':eof_action=repeat:shortest=0,format=yuv420p${subtitleFilter}[v]`,
   ].join(';');
 }
