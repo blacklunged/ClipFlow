@@ -1,8 +1,9 @@
 import { access, copyFile, mkdir, mkdtemp, rename, rm } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import {
   buildAudioFilter,
   buildVideoFilter,
+  type InsertRenderTiming,
   RENDER_PROFILES,
   type RenderRequest,
   validateRenderRequest,
@@ -24,6 +25,7 @@ import {
   type FfmpegExecutionOptions,
   FfmpegExecutor,
 } from './ffmpeg-executor.js';
+import { buildInsertJoinPlan } from './ffmpeg-insert-join.js';
 import { FfprobeMediaProbe } from './ffprobe-media-probe.js';
 
 export interface FfmpegRunner {
@@ -40,7 +42,9 @@ export class FfmpegClipRenderer {
     private readonly resources: MediaResourceManager = getDefaultMediaResourceManager(),
   ) {}
 
-  async render(request: RenderRequest): Promise<void> {
+  async render(
+    request: RenderRequest,
+  ): Promise<InsertRenderTiming | undefined> {
     validateRenderRequest(request);
     if (request.banner) {
       validateBannerLayer(request.banner);
@@ -50,7 +54,8 @@ export class FfmpegClipRenderer {
     await access(request.inputPath);
     if (request.subtitlePath) await access(request.subtitlePath);
     if (request.banner) await access(request.banner.inputPath);
-    await this.resources.run(
+    if (request.insertion) await access(request.insertion.inputPath);
+    return this.resources.run(
       async () => {
         const profile =
           RENDER_PROFILES[request.profile ?? 'vertical-360-preview'];
@@ -59,9 +64,27 @@ export class FfmpegClipRenderer {
           request.signal,
         );
         const video = inputProbe.streams.find(
-          (stream) => stream.kind === 'video',
+          (stream) => stream.kind === 'video' && !stream.attachedPicture,
         );
         if (!video) throw new Error('VIDEO_STREAM_MISSING');
+        let insertionProbe = inputProbe;
+        let insertPlan: ReturnType<typeof buildInsertJoinPlan> | undefined;
+        if (request.insertion) {
+          if (
+            resolve(request.insertion.inputPath) !== resolve(request.inputPath)
+          )
+            insertionProbe = await this.probe.probe(
+              request.insertion.inputPath,
+              request.signal,
+            );
+          insertPlan = buildInsertJoinPlan(
+            request,
+            inputProbe,
+            insertionProbe,
+            profile,
+            request.subtitlePath ? 'captions.ass' : undefined,
+          );
+        }
         if (request.banner?.video) {
           const bannerProbe = await this.probe.probe(
             request.banner.inputPath,
@@ -124,6 +147,7 @@ export class FfmpegClipRenderer {
                 subtitleFilename ?? undefined,
               )
             : `[0:v:0]${baseVideoFilter}${subtitleFilename ? `,ass=${subtitleFilename}` : ''}[v]`;
+          const outputVideoFilter = insertPlan?.filterComplex ?? videoFilter;
           const bannerInputArgs = request.banner
             ? [
                 ...(request.banner.video ? [] : ['-framerate', '30']),
@@ -137,11 +161,26 @@ export class FfmpegClipRenderer {
               '-nostdin',
               '-y',
               '-noautorotate',
+              ...(request.insertion ? ['-threads', '2'] : []),
               '-i',
-              request.inputPath,
+              resolve(request.inputPath),
               ...bannerInputArgs,
+              ...(request.insertion
+                ? [
+                    '-noautorotate',
+                    '-threads',
+                    '2',
+                    '-i',
+                    resolve(request.insertion.inputPath),
+                  ]
+                : []),
+              ...(request.insertion
+                ? ['-filter_threads', '2', '-filter_complex_threads', '2']
+                : []),
               '-filter_complex',
-              `${videoFilter};${hasAudio ? `[0:a:0]${buildAudioFilter(request.startMs, request.endMs)}[a]` : `${buildAudioFilter(request.startMs, request.endMs, false)}[a]`}`,
+              request.insertion
+                ? outputVideoFilter
+                : `${videoFilter};${hasAudio ? `[0:a:0]${buildAudioFilter(request.startMs, request.endMs)}[a]` : `${buildAudioFilter(request.startMs, request.endMs, false)}[a]`}`,
               '-map',
               '[v]',
               '-map',
@@ -150,12 +189,16 @@ export class FfmpegClipRenderer {
               'libx264',
               '-preset',
               'medium',
+              ...(request.insertion ? ['-threads', '2'] : []),
               '-b:v',
               profile.videoBitrate,
               '-pix_fmt',
               'yuv420p',
               '-r',
               '30',
+              ...(insertPlan
+                ? ['-frames:v', String(insertPlan.outputFrames)]
+                : []),
               '-c:a',
               'aac',
               '-ar',
@@ -175,6 +218,14 @@ export class FfmpegClipRenderer {
             },
           );
           await rename(temporaryOutput, request.outputPath);
+          if (insertPlan)
+            return {
+              framesPerSecond: 30,
+              entryFrame: insertPlan.entryFrame,
+              exitFrame: insertPlan.exitFrame,
+              outputFrames: insertPlan.outputFrames,
+            };
+          return undefined;
         } finally {
           releaseActive();
           await rm(outputDirectory, { recursive: true, force: true });

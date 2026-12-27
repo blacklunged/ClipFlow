@@ -159,3 +159,51 @@ test('imports a timed subtitle into an immutable work result', async () => {
     /SOURCE_NOT_FOUND/,
   );
 });
+
+test('loads trusted caption words only for the exact unchanged source revision', async () => {
+  const works = new MemoryWorks();
+  const calls: number[] = [];
+  const service = new TranscriptionService(
+    works,
+    { list: async () => [source] },
+    () => 'transcript-run-1',
+    {
+      load: async (input) => {
+        calls.push(input.revision);
+        return [
+          {
+            cueIndex: 0,
+            words: [{ startMs: 10_000, endMs: 10_400, text: 'Слово' }],
+          },
+        ];
+      },
+    },
+  );
+  const transcript = await service.import('work-1', 'operator-1', {
+    format: 'srt',
+    content: '1\n00:00:10,000 --> 00:00:11,000\nСлово\n',
+    timeBase: 'source',
+    audioArtifactId: 'video-1',
+  });
+  const original = await service.loadInsertCaptionSource(
+    'work-1',
+    'operator-1',
+    transcript.id,
+    1,
+  );
+  assert.deepEqual(original.transcript, transcript);
+  assert.equal(original.trustedWords.length, 1);
+
+  const edited = await service.update('work-1', 'operator-1', transcript.id, {
+    expectedRevision: 1,
+    segments: [{ startMs: 10_000, endMs: 10_900, text: 'Исправлено' }],
+  });
+  const changed = await service.loadInsertCaptionSource(
+    'work-1',
+    'operator-1',
+    transcript.id,
+    edited.revision,
+  );
+  assert.equal(changed.trustedWords.length, 0);
+  assert.deepEqual(calls, [1]);
+});

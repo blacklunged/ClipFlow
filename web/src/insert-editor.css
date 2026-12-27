@@ -1,0 +1,47 @@
+.insert-editor {
+  display: grid;
+  gap: 10px;
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid #dbe2e8;
+}
+.insert-editor h4 {
+  margin: 0;
+}
+.insert-editor fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 14px;
+  border: 1px solid #dbe2e8;
+  border-radius: 10px;
+}
+.insert-editor .insert-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 0;
+}
+.insert-editor .insert-toggle input {
+  display: inline-block;
+  flex: 0 0 auto;
+  width: auto;
+  margin: 0;
+}
+.insert-editor .insert-options {
+  margin-top: 12px;
+}
+.insert-editor .insert-options legend {
+  padding: 0 5px;
+  font-weight: 600;
+}
+.insert-editor .insert-options label {
+  margin-top: 10px;
+}
+.insert-editor .meta {
+  margin: 6px 0;
+}
+@media (max-width: 700px) {
+  .insert-editor .time-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

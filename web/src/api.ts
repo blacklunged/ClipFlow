@@ -1,12 +1,20 @@
 /// <reference types="node" />
-import type { RenderProfileName } from '../../src/modules/clips/render/clip-renderer.js';
+
+import type { BannerFrameInput } from '../../src/modules/clips/composition/banner-frame.js';
 import type {
   BannerRect,
   BannerSettings,
 } from '../../src/modules/clips/composition/banner-settings.js';
-import type { BannerFrameInput } from '../../src/modules/clips/composition/banner-frame.js';
+import type { InsertSettings } from '../../src/modules/clips/composition/insert-settings.js';
+import type { RenderProfileName } from '../../src/modules/clips/render/clip-renderer.js';
 
-export type { BannerFrameInput, BannerRect, BannerSettings, RenderProfileName };
+export type {
+  BannerFrameInput,
+  BannerRect,
+  BannerSettings,
+  InsertSettings,
+  RenderProfileName,
+};
 
 export interface SessionView {
   actorId: string;
@@ -185,6 +193,7 @@ export interface RenderInput {
   profile?: RenderProfileName;
   captions?: RenderCaptionReference | null;
   banner?: BannerSettings;
+  insertion?: InsertSettings;
   idempotencyKey?: string;
 }
 

@@ -1,5 +1,6 @@
 import { ClipyyyAsrAdapter } from './infrastructure/media/clipyyy-asr-adapter.js';
 import { FfmpegAudioExtractor } from './infrastructure/media/ffmpeg-audio-extractor.js';
+import { SqlCaptionWords } from './infrastructure/storage/sql-caption-words.js';
 import { SqlTranscriptCache } from './infrastructure/storage/sql-transcript-cache.js';
 import { BackgroundRecognitionHandler } from './modules/transcription/background-recognition.js';
 import 'reflect-metadata';
@@ -167,7 +168,12 @@ const uploads = new ChunkedUploadService(
 );
 const executor = new FfmpegExecutor(ffmpegBin);
 const mediaResources = getDefaultMediaResourceManager();
-const transcripts = new TranscriptionService(works, links);
+const transcripts = new TranscriptionService(
+  works,
+  links,
+  undefined,
+  new SqlCaptionWords(db),
+);
 const renders = new WorkRenderService(
   new FfmpegClipRenderer(executor, probe, mediaResources),
   new Mp4QualityChecker(

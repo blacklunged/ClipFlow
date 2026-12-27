@@ -98,3 +98,57 @@ test('binds the banner effect to a fixed input and recomputes its output interva
       error.field === 'editSpec.effects.0.interval',
   );
 });
+
+test('binds an insert snapshot to its three computed occurrences', () => {
+  const settings = {
+    artifactId: 'source-1',
+    startMs: 2000,
+    endMs: 2400,
+    punchlineMs: 600,
+    leadMs: 50,
+    audio: 'source',
+    captions: 'off',
+  };
+  const timeMap = [
+    {
+      ...spec().timeMap[0],
+      occurrence: 0,
+      role: 'main',
+      sourceEndMs: 550,
+      outputEndMs: 500,
+    },
+    {
+      inputFileId: 'source-1',
+      occurrence: 1,
+      role: 'insert',
+      sourceStartMs: 2000,
+      sourceEndMs: 2400,
+      outputStartMs: 500,
+      outputEndMs: 900,
+    },
+    {
+      ...spec().timeMap[0],
+      occurrence: 2,
+      role: 'main',
+      sourceStartMs: 550,
+      outputStartMs: 900,
+      outputEndMs: 1400,
+    },
+  ];
+  const input = {
+    ...spec(),
+    outputDurationMs: 1400,
+    timeMap,
+    effects: [
+      { kind: 'insert', settings, cutSourceMs: 550, punchlineOutputMs: 950 },
+    ],
+  };
+  assert.deepEqual(validateEditSpecSnapshot(input).timeMap, timeMap);
+  const shifted = timeMap.map((item, index) =>
+    index === 1 ? { ...item, sourceStartMs: 2001, sourceEndMs: 2401 } : item,
+  );
+  assert.throws(
+    () => validateEditSpecSnapshot({ ...input, timeMap: shifted }),
+    { field: 'editSpec.timeMap.1' },
+  );
+});
