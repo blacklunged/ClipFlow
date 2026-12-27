@@ -6,6 +6,8 @@ import {
   type Mp4QualityReport,
   manualStep,
   type RenderProfileName,
+  type BannerSettings,
+  ApiError,
   type RenderResultView,
   type S3ImportView,
   type SessionView,
@@ -19,6 +21,7 @@ import {
 } from './api.js';
 import { type CaptionMatch, captionSceneSeek } from './captions.js';
 import { HighlightEditor } from './HighlightEditor.js';
+import { BannerEditor } from './BannerEditor.js';
 import { RemoteSourcePanel } from './RemoteSourcePanel.js';
 import { TranscriptEditor } from './TranscriptEditor.js';
 
@@ -31,6 +34,40 @@ function errorText(error: unknown): string {
   return error instanceof Error
     ? error.message
     : 'API недоступен. Повторите запрос позже.';
+}
+
+function renderErrorText(error: unknown): string {
+  if (!(error instanceof ApiError)) return errorText(error);
+  const payload = error.payload as
+    | {
+        field?: unknown;
+        conflict?: {
+          startMs?: unknown;
+          endMs?: unknown;
+          suggestedRect?: {
+            x?: unknown;
+            y?: unknown;
+            width?: unknown;
+            height?: unknown;
+          } | null;
+        };
+      }
+    | undefined;
+  if (error.code === 'CAPTION_BANNER_OVERLAP' && payload?.conflict) {
+    const { startMs, endMs, suggestedRect } = payload.conflict;
+    const interval = `Баннер перекрывает титры на ${String(startMs)}–${String(endMs)} мс. Титры не изменены.`;
+    if (!suggestedRect)
+      return `${interval} Автоматическое положение не найдено. Вручную измените прямоугольник или интервал баннера в редакторе.`;
+    return `${interval} Предложенный прямоугольник: x=${String(suggestedRect.x ?? 'не указано')}, y=${String(suggestedRect.y ?? 'не указано')}, width=${String(suggestedRect.width ?? 'не указано')}, height=${String(suggestedRect.height ?? 'не указано')}.`;
+  }
+  if (
+    error.code === 'INVALID_BANNER' ||
+    error.code === 'BANNER_VIDEO_TOO_SHORT'
+  )
+    return `${error.code}: поле ${typeof payload?.field === 'string' ? payload.field : 'баннера'}.`;
+  if (error.code === 'BANNER_INSERTION_CONFLICT')
+    return 'Баннер несовместим с рекламной вставкой в этой композиции.';
+  return errorText(error);
 }
 
 function clipMetadataText(metadata: Record<string, unknown>): string {
@@ -92,12 +129,14 @@ function RenderForm({
   workId,
   csrfToken,
   videos,
+  artifacts,
   transcriptRefreshToken,
   onAccepted,
 }: {
   workId: string;
   csrfToken: string;
   videos: WorkArtifactView[];
+  artifacts: WorkArtifactView[];
   transcriptRefreshToken: number;
   onAccepted: (result: WorkArtifactView) => void;
 }) {
@@ -112,6 +151,16 @@ function RenderForm({
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
   const [result, setResult] = useState<RenderResultView | null>(null);
+  const [banner, setBanner] = useState<BannerSettings | null>(null);
+  const [preview, setPreview] = useState<RenderResultView | null>(null);
+  const [previewPending, setPreviewPending] = useState(false);
+  const [previewError, setPreviewError] = useState('');
+  const [previewInterval, setPreviewInterval] = useState<{
+    startMs: number;
+    endMs: number;
+    durationMs: number;
+  } | null>(null);
+  const previewVideo = useRef<HTMLVideoElement | null>(null);
   const request = useRef<AbortController | null>(null);
   const lastAttempt = useRef<{ parameters: string; key: string } | null>(null);
   const sourceArtifactId = videos.some(({ artifact }) => artifact.id === source)
@@ -125,6 +174,11 @@ function RenderForm({
   const selectedTranscript = transcripts.find(
     (transcript) => transcript.id === selectedTranscriptId,
   );
+  function invalidatePreview(): void {
+    setPreview(null);
+    setPreviewInterval(null);
+    setPreviewError('');
+  }
 
   useEffect(() => () => request.current?.abort(), []);
   useEffect(() => {
@@ -170,6 +224,65 @@ function RenderForm({
       setError('Выберите импортированную транскрипцию.');
       return;
     }
+    if (banner) {
+      const { x, y, width, height } = banner.rect;
+      if (
+        ![x, y, width, height].every(Number.isSafeInteger) ||
+        x < 0 ||
+        y < 0 ||
+        width < 1 ||
+        height < 1 ||
+        x + width > 1080 ||
+        y + height > 1920
+      ) {
+        setError(
+          'Баннер: прямоугольник должен находиться внутри холста 1080 × 1920 px.',
+        );
+        return;
+      }
+      if (
+        banner.timing.mode === 'interval' &&
+        (!Number.isSafeInteger(banner.timing.startMs) ||
+          !Number.isSafeInteger(banner.timing.endMs) ||
+          banner.timing.startMs < 0 ||
+          banner.timing.endMs <= banner.timing.startMs ||
+          banner.timing.endMs > endMs - startMs)
+      ) {
+        setError(
+          'Баннер: интервал должен быть целым диапазоном внутри выходного фрагмента.',
+        );
+        return;
+      }
+      if (
+        banner.timing.mode === 'beforePunchline' &&
+        (!Number.isSafeInteger(banner.timing.durationMs) ||
+          banner.timing.durationMs < 1 ||
+          !Number.isSafeInteger(banner.punchlineMs) ||
+          (banner.punchlineMs ?? -1) < 0)
+      ) {
+        setError(
+          'Баннер: укажите целые длительность до панчлайна и абсолютное время M.',
+        );
+        return;
+      }
+      if (
+        banner.material.kind === 'video' &&
+        (!Number.isSafeInteger(banner.material.startMs) ||
+          banner.material.startMs < 0 ||
+          !/^[0-9a-f]{6}$/i.test(banner.material.key.color) ||
+          banner.material.key.similarity < 0.01 ||
+          !Number.isFinite(banner.material.key.similarity) ||
+          banner.material.key.similarity > 1 ||
+          banner.material.key.blend < 0 ||
+          !Number.isFinite(banner.material.key.blend) ||
+          banner.material.key.blend > 1)
+      ) {
+        setError(
+          'Баннер: проверьте абсолютное время видео, цвет и параметры хромакея.',
+        );
+        return;
+      }
+    }
     const captions =
       burnCaptions && selectedTranscript
         ? {
@@ -183,6 +296,7 @@ function RenderForm({
       endMs,
       profile,
       ...(captions ? { captions } : {}),
+      ...(banner ? { banner } : {}),
     };
     const parameters = JSON.stringify(input);
     if (lastAttempt.current?.parameters !== parameters)
@@ -234,10 +348,90 @@ function RenderForm({
       onAccepted(rendered);
     } catch (failure) {
       if (abort.signal.aborted) return;
-      setError(errorText(failure));
+      setError(renderErrorText(failure));
     } finally {
       request.current = null;
       if (!abort.signal.aborted) setPending(false);
+    }
+  }
+
+  async function createPreview(): Promise<void> {
+    if (request.current || !sourceArtifactId) return;
+    setPreviewError('');
+    setPreview(null);
+    setPreviewInterval(null);
+    setPreviewPending(true);
+    const abort = new AbortController();
+    request.current = abort;
+    const input = {
+      sourceArtifactId,
+      startMs: Math.round(Number(start) * 1000),
+      endMs: Math.round(Number(end) * 1000),
+      profile: 'vertical-360-preview' as const,
+      ...(banner ? { banner } : {}),
+      ...(burnCaptions && selectedTranscript
+        ? {
+            captions: {
+              transcriptId: selectedTranscript.id,
+              revision: selectedTranscript.revision,
+            },
+          }
+        : {}),
+    };
+    try {
+      const { run } = await api.renderClipBackground(
+        workId,
+        { ...input, idempotencyKey: crypto.randomUUID() },
+        csrfToken,
+        { signal: abort.signal },
+      );
+      if (abort.signal.aborted) return;
+      if (run.status !== 'succeeded')
+        throw new Error(
+          `Предпросмотр: ${run.steps[0]?.latestAttempt?.failureCode ?? run.status}`,
+        );
+      const ref = run.steps[0]?.acceptedResultRef;
+      if (!ref) throw new Error('Выполненный предпросмотр не содержит MP4.');
+      const accepted = (await api.listArtifacts(workId)).find(
+        ({ artifact }) => artifact.id === ref.id,
+      );
+      if (abort.signal.aborted) return;
+      if (!accepted) throw new Error('MP4 предпросмотра не найден.');
+      const quality = accepted.link.metadata.quality as
+        | Mp4QualityReport
+        | undefined;
+      if (!quality)
+        throw new Error('У предпросмотра отсутствуют данные проверки.');
+      const interval = accepted.link.metadata.bannerInterval as
+        | { startMs?: unknown; endMs?: unknown }
+        | undefined;
+      const boundaries = accepted.link.metadata.boundaries as
+        | { durationMs?: unknown }
+        | undefined;
+      if (
+        interval &&
+        Number.isSafeInteger(interval.startMs) &&
+        Number.isSafeInteger(interval.endMs) &&
+        Number.isSafeInteger(boundaries?.durationMs)
+      )
+        setPreviewInterval({
+          startMs: interval.startMs as number,
+          endMs: interval.endMs as number,
+          durationMs: boundaries?.durationMs as number,
+        });
+      setPreview({
+        ...accepted,
+        reused: false,
+        metadata: accepted.link.metadata,
+        profile: 'vertical-360-preview',
+        quality,
+      });
+      onAccepted(accepted);
+    } catch (failure) {
+      if (!abort.signal.aborted) setPreviewError(renderErrorText(failure));
+    } finally {
+      request.current = null;
+      if (!abort.signal.aborted) setPreviewPending(false);
     }
   }
 
@@ -250,7 +444,10 @@ function RenderForm({
           id="render-source"
           value={sourceArtifactId}
           disabled={pending || videos.length === 0}
-          onChange={(event) => setSource(event.target.value)}
+          onChange={(event) => {
+            setSource(event.target.value);
+            invalidatePreview();
+          }}
         >
           {videos.length === 0 && (
             <option value="">Загрузите исходное видео</option>
@@ -272,7 +469,10 @@ function RenderForm({
               required
               value={start}
               disabled={pending}
-              onChange={(event) => setStart(event.target.value)}
+              onChange={(event) => {
+                setStart(event.target.value);
+                invalidatePreview();
+              }}
             />
           </div>
           <div>
@@ -285,7 +485,10 @@ function RenderForm({
               required
               value={end}
               disabled={pending}
-              onChange={(event) => setEnd(event.target.value)}
+              onChange={(event) => {
+                setEnd(event.target.value);
+                invalidatePreview();
+              }}
             />
           </div>
         </div>
@@ -306,7 +509,10 @@ function RenderForm({
           id="render-transcript"
           value={selectedTranscriptId}
           disabled={pending || !burnCaptions || transcripts.length === 0}
-          onChange={(event) => setTranscriptId(event.target.value)}
+          onChange={(event) => {
+            setTranscriptId(event.target.value);
+            invalidatePreview();
+          }}
         >
           {transcripts.length === 0 && (
             <option value="">Импортированных транскрипций пока нет</option>
@@ -323,10 +529,61 @@ function RenderForm({
             type="checkbox"
             checked={burnCaptions}
             disabled={pending || transcripts.length === 0}
-            onChange={(event) => setBurnCaptions(event.target.checked)}
+            onChange={(event) => {
+              setBurnCaptions(event.target.checked);
+              invalidatePreview();
+            }}
           />{' '}
           Вшить выбранные титры в MP4
         </label>
+        <BannerEditor
+          api={api}
+          workId={workId}
+          csrfToken={csrfToken}
+          artifacts={artifacts}
+          onAccepted={onAccepted}
+          disabled={pending || previewPending}
+          durationMs={Math.max(
+            1,
+            Math.round((Number(end) - Number(start)) * 1000),
+          )}
+          value={banner}
+          onChange={(next) => {
+            invalidatePreview();
+            setBanner(next);
+          }}
+        />
+        {artifacts.some(
+          ({ link }) => link.role === 'clip' && link.metadata.banner,
+        ) && (
+          <label>
+            Восстановить баннер из сохранённого варианта
+            <select
+              value=""
+              onChange={(event) => {
+                const saved = artifacts.find(
+                  ({ artifact }) => artifact.id === event.target.value,
+                );
+                const settings = saved?.link.metadata.banner;
+                if (settings && typeof settings === 'object') {
+                  invalidatePreview();
+                  setBanner(settings as BannerSettings);
+                }
+              }}
+            >
+              <option value="">Выберите вариант…</option>
+              {artifacts
+                .filter(
+                  ({ link }) => link.role === 'clip' && link.metadata.banner,
+                )
+                .map(({ artifact, link }) => (
+                  <option key={link.id} value={artifact.id}>
+                    {link.filename}
+                  </option>
+                ))}
+            </select>
+          </label>
+        )}
         {captionLoadError && <p className="error">{captionLoadError}</p>}
         <button
           type="submit"
@@ -339,6 +596,82 @@ function RenderForm({
           {pending ? 'Экспортируем MP4 в фоне…' : 'Экспортировать MP4'}
         </button>
       </form>
+      <button
+        type="button"
+        disabled={pending || previewPending || !sourceArtifactId}
+        onClick={() => void createPreview()}
+      >
+        {previewPending
+          ? 'Создаём предпросмотр…'
+          : 'Создать предпросмотр 360 × 640'}
+      </button>
+      {previewError && (
+        <p role="alert" className="error">
+          {previewError}
+        </p>
+      )}
+      {preview && (
+        <div>
+          <p>
+            Отдельный результат предпросмотра · настройки сохранены в
+            метаданных.
+          </p>
+          <video
+            ref={previewVideo}
+            controls
+            preload="none"
+            src={api.artifactContentUrl(preview.artifact.id)}
+          />
+          {previewInterval && (
+            <div className="button-row" aria-label="Позиции предпросмотра">
+              {previewInterval.startMs > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (previewVideo.current)
+                      previewVideo.current.currentTime = Math.max(
+                        0,
+                        previewInterval.startMs / 1000 - 1,
+                      );
+                  }}
+                >
+                  До баннера
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  if (previewVideo.current)
+                    previewVideo.current.currentTime =
+                      (previewInterval.startMs + previewInterval.endMs) / 2000;
+                }}
+              >
+                Интервал баннера
+              </button>
+              {previewInterval.endMs < previewInterval.durationMs && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (previewVideo.current)
+                      previewVideo.current.currentTime = Math.min(
+                        previewInterval.durationMs / 1000,
+                        previewInterval.endMs / 1000 + 1,
+                      );
+                  }}
+                >
+                  После баннера
+                </button>
+              )}
+            </div>
+          )}
+          <a
+            className="button-link"
+            href={api.artifactContentUrl(preview.artifact.id, true)}
+          >
+            Скачать предпросмотр
+          </a>
+        </div>
+      )}
       {error && (
         <p role="alert" className="error">
           {error}
@@ -1047,6 +1380,7 @@ export function App() {
               workId={work.id}
               csrfToken={session.csrfToken}
               videos={videoArtifacts}
+              artifacts={artifacts}
               transcriptRefreshToken={transcriptRefreshToken}
               onAccepted={(result) =>
                 setArtifacts((current) =>
