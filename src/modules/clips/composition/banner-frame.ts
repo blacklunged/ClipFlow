@@ -3,7 +3,11 @@ import { createReadStream } from 'node:fs';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { MediaIntake } from '../../sources/media-intake.js';
-import type { NormalizedMediaProbe } from '../../sources/media-probe.js';
+import {
+  displayVideoGeometry,
+  type NormalizedMediaProbe,
+  primaryVideo,
+} from '../../sources/media-probe.js';
 import { stageObject } from '../../sources/stage-object.js';
 import type { WorkArtifactRepository } from '../../sources/work-artifacts.js';
 import type { WorkRenderResources } from '../render/work-render.js';
@@ -43,12 +47,6 @@ export class BannerFrameNotFound extends Error {
   }
 }
 
-export function videoStream(probe: NormalizedMediaProbe | undefined) {
-  return probe?.streams?.find(
-    (stream) => stream.kind === 'video' && !stream.attachedPicture,
-  );
-}
-
 function parseFrameInput(value: unknown): BannerFrameInput {
   const input = bannerObject(
     value,
@@ -69,19 +67,6 @@ function parseFrameInput(value: unknown): BannerFrameInput {
     width,
     height,
   };
-}
-
-export function displayVideoSize(
-  stream: NonNullable<ReturnType<typeof videoStream>>,
-) {
-  const sar = stream.sampleAspectRatio?.split(':').map(Number);
-  const ratio =
-    sar && sar.length === 2 && sar[0] > 0 && sar[1] > 0 ? sar[0] / sar[1] : 1;
-  const width = Math.max(1, Math.trunc((stream.width ?? 0) * ratio));
-  const height = stream.height ?? 0;
-  return stream.rotationDegrees === 90 || stream.rotationDegrees === 270
-    ? { width: height, height: width }
-    : { width, height };
 }
 
 export class BannerFrameService {
@@ -108,11 +93,13 @@ export class BannerFrameService {
     const probe = source.link.metadata.probe as
       | NormalizedMediaProbe
       | undefined;
-    const video = videoStream(probe);
+    const video = primaryVideo(probe);
     const duration = video?.durationMs ?? probe?.durationMs;
     if (!video || !duration || input.positionMs >= duration)
       throw new BannerSettingsError('frame.positionMs');
-    const { width, height } = displayVideoSize(video);
+    const geometry = displayVideoGeometry(video);
+    if (!geometry) throw new BannerSettingsError('frame.sourceArtifactId');
+    const { width, height } = geometry;
     if (
       input.crop.x + input.crop.width > width ||
       input.crop.y + input.crop.height > height
