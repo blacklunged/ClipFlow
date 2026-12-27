@@ -56,15 +56,16 @@ test('returns an actionable conflict rather than duplicating a cue across the cu
     {
       cueIndex: 0,
       role: 'main',
-      reason: 'CUE_STRADDLES_CUT',
+      reason: 'UNTRUSTED_BOUNDARY',
       boundarySourceMs: 140_000,
       cueStartMs: 139_000,
       cueEndMs: 141_000,
+      suggestedAction: 'find_pause_or_manual_edit',
     },
   ]);
 });
 
-test('splits a straddling cue only using its trusted word timings', () => {
+test('joins trusted words into coherent cues when the cut falls in a gap', () => {
   const result = projectInsertCaptions(
     [{ startMs: 139_000, endMs: 141_000, text: 'Слово разрывается' }],
     map,
@@ -83,16 +84,59 @@ test('splits a straddling cue only using its trusted word timings', () => {
     { startMs: 19_000, endMs: 19_700, text: 'Слово' },
     { startMs: 25_100, endMs: 25_900, text: 'разрывается' },
   ]);
+  assert.deepEqual(result.conflicts, []);
+});
+
+test('reports a cut inside a trusted word and suggests a lead that keeps M fixed', () => {
+  const result = projectInsertCaptions(
+    [{ startMs: 139_000, endMs: 141_000, text: 'Токен после' }],
+    map,
+    false,
+    [
+      {
+        cueIndex: 0,
+        words: [
+          { startMs: 139_000, endMs: 140_400, text: 'Токен' },
+          { startMs: 140_500, endMs: 140_900, text: 'после' },
+        ],
+      },
+    ],
+  );
+  assert.deepEqual(result.cues, [
+    { startMs: 25_500, endMs: 25_900, text: 'после' },
+  ]);
   assert.deepEqual(result.conflicts, [
     {
       cueIndex: 0,
       role: 'main',
-      reason: 'CUE_STRADDLES_CUT',
+      reason: 'BOUNDARY_INSIDE_WORD',
       boundarySourceMs: 140_000,
       cueStartMs: 139_000,
       cueEndMs: 141_000,
+      suggestedAction: 'use_lead',
+      affectedWord: { startMs: 139_000, endMs: 140_400, text: 'Токен' },
+      suggestedLeadMs: 1_000,
     },
   ]);
+});
+
+test('does not use trusted timings whose joined tokens differ from the cue', () => {
+  const result = projectInsertCaptions(
+    [{ startMs: 139_000, endMs: 141_000, text: 'Original caption' }],
+    map,
+    false,
+    [
+      {
+        cueIndex: 0,
+        words: [
+          { startMs: 139_000, endMs: 139_500, text: 'Different' },
+          { startMs: 140_500, endMs: 141_000, text: 'text' },
+        ],
+      },
+    ],
+  );
+  assert.deepEqual(result.cues, []);
+  assert.equal(result.conflicts[0]?.reason, 'UNTRUSTED_BOUNDARY');
 });
 
 test('does not project captions on an insert backed by a different artifact', () => {
@@ -126,10 +170,11 @@ test('does not show a whole cue on a partial insert overlap without trusted word
     {
       cueIndex: 0,
       role: 'insert',
-      reason: 'CUE_STRADDLES_INSERT_BOUNDARY',
+      reason: 'UNTRUSTED_BOUNDARY',
       boundarySourceMs: 30_000,
       cueStartMs: 29_000,
       cueEndMs: 31_000,
+      suggestedAction: 'find_pause_or_manual_edit',
     },
   ]);
 });
