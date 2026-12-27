@@ -25,6 +25,7 @@ const SAFE_RENDER_KEYS = new Set([
   'endMs',
   'durationMs',
   'profile',
+  'assSha256',
   'banner',
   'insertion',
   'editSpec',
@@ -36,7 +37,10 @@ const SAFE_RENDER_KEYS = new Set([
   'runId',
   'requestedModel',
   'model',
+  'fallbackModel',
+  'options',
   'provider',
+  'requestFingerprint',
   'cost',
   'title',
   'postTitle',
@@ -94,6 +98,12 @@ const SAFE_NESTED_KEYS = new Set([
   'outputFrames',
   'status',
   'usd',
+  'count',
+  'minSeconds',
+  'maxSeconds',
+  'aspect',
+  'language',
+  'whisperModel',
   'name',
   'version',
 ]);
@@ -615,7 +625,7 @@ function safeSnapshotValue(value: unknown, depth = 0): unknown | undefined {
       result.inputFiles = files;
       continue;
     }
-    if (key === 'sha256' || key === 'sourceSha256') {
+    if (key === 'sha256' || key === 'sourceSha256' || key === 'assSha256') {
       result[key] = snapshotSha256(item);
       continue;
     }
@@ -650,9 +660,13 @@ function sanitizeRender(
       LOCAL_PATH_KEY.test(key)
     )
       continue;
-    if (key === 'sourceArtifactId' || key === 'sourceSha256') {
+    if (
+      key === 'sourceArtifactId' ||
+      key === 'sourceSha256' ||
+      key === 'assSha256'
+    ) {
       render[key] =
-        key === 'sourceSha256'
+        key === 'sourceSha256' || key === 'assSha256'
           ? snapshotSha256(item)
           : snapshotIdentifier(item);
       continue;
@@ -1023,6 +1037,22 @@ export class ClipLibrary {
   async registerAccepted(
     input: RegisterAcceptedClipVersionInput,
   ): Promise<RegisterAcceptedClipVersionResult> {
+    try {
+      return await this.db.begin((tx) =>
+        this.registerAcceptedInTransaction(tx, input),
+      );
+    } catch (error) {
+      if (error instanceof LibraryError) throw error;
+      if ((error as { code?: string }).code === '23505')
+        throw new LibraryError('REGISTRATION_CONFLICT');
+      throw error;
+    }
+  }
+
+  async registerAcceptedInTransaction(
+    tx: TransactionSql,
+    input: RegisterAcceptedClipVersionInput,
+  ): Promise<RegisterAcceptedClipVersionResult> {
     if (!isRecord(input)) throw new LibraryError('INVALID_REGISTRATION');
     const workId = snapshotIdentifier(input.workId);
     const actorId = snapshotIdentifier(input.actorId, 128);
@@ -1039,21 +1069,35 @@ export class ClipLibrary {
     const provenance = normalizeProvenance(input.provenance);
     const quality = normalizeQuality(input.quality);
     const source = normalizeSnapshotSource(input.snapshot);
-    const media = await this.links.get(workId, linkId, actorId);
-    if (!media || media.link.workId !== workId || media.link.id !== linkId)
-      throw new LibraryError('CLIP_NOT_FOUND');
+    const [media] = await tx<
+      {
+        artifactId: string;
+        sha256: string;
+        sizeBytes: number;
+        filename: string;
+        actorId: string;
+        validationStatus: string;
+      }[]
+    >`
+      select wa.artifact_id as "artifactId", a.sha256,
+        a.size_bytes::float8 as "sizeBytes", wa.filename,
+        wa.actor_id as "actorId",
+        a.validation_status as "validationStatus"
+      from work_artifacts wa
+      join artifacts a on a.id = wa.artifact_id
+      join works w on w.id = wa.work_id
+      where wa.id = ${linkId} and wa.work_id = ${workId}
+        and w.owner_id = ${actorId}`;
+    if (!media) throw new LibraryError('CLIP_NOT_FOUND');
     if (
-      media.artifact.id !== artifactId ||
-      media.artifact.sha256 !== sha256 ||
-      media.artifact.sizeBytes !== sizeBytes
+      media.artifactId !== artifactId ||
+      media.sha256 !== sha256 ||
+      media.sizeBytes !== sizeBytes
     )
       throw new LibraryError('REGISTRATION_CONFLICT');
-    const [accepted] = await this.db<{ validationStatus: string }[]>`
-      select validation_status as "validationStatus"
-      from artifacts where id=${media.artifact.id}`;
-    if (accepted?.validationStatus !== 'accepted')
+    if (media.validationStatus !== 'accepted')
       throw new LibraryError('CLIP_NOT_FOUND');
-    const filename = snapshotFilename(media.link.filename);
+    const filename = snapshotFilename(media.filename);
     const fingerprintPayload = {
       snapshotVersion: SNAPSHOT_VERSION,
       clipId,
@@ -1077,96 +1121,82 @@ export class ClipLibrary {
       ...(producerStepId ? [`clip-version:producer:${producerStepId}`] : []),
       ...(clipId ? [`clip-version:clip:${workId}:${clipId}`] : []),
     ].sort();
-    try {
-      return await this.db.begin(async (tx) => {
-        for (const key of locks)
-          await tx`
-            select pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
-        const [byLink] = await tx<ClipVersionRow[]>`
-          ${selectVersions(tx)}
-          where v.work_id=${workId} and w.owner_id=${actorId}
-            and v.link_id=${linkId}`;
-        let existing = byLink;
-        if (!existing && producerStepId) {
-          const [byStep] = await tx<ClipVersionRow[]>`
-            ${selectVersions(tx)}
-            where v.work_id=${workId} and w.owner_id=${actorId}
-              and v.producer_step_id=${producerStepId}`;
-          existing = byStep;
-        }
-        if (existing) {
-          if (
-            existing.linkId !== linkId ||
-            existing.snapshotVersion !== SNAPSHOT_VERSION ||
-            existing.inputFingerprint !== inputFingerprint ||
-            !isDeepStrictEqual(
-              normalizeQuality(existing.snapshot.version.quality),
-              quality,
-            )
-          )
-            throw new LibraryError('REGISTRATION_CONFLICT');
-          return { version: toClipVersion(existing), reused: true };
-        }
-
-        const id = randomUUID();
-        const reportId = randomUUID();
-        const resolvedClipId = clipId ?? id;
-        let revision = 1;
-        if (clipId !== null) {
-          const [current] = await tx<{ revision: number }[]>`
-            select coalesce(max(revision), 0)::integer as revision
-            from clip_versions
-            where work_id=${workId} and clip_id=${clipId}`;
-          revision = current.revision + 1;
-        }
-        const [clock] = await tx<{ createdAt: Date }[]>`
-          select now() as "createdAt"`;
-        const identity: VersionSnapshotIdentity = {
-          id,
-          workId,
-          clipId: resolvedClipId,
-          revision,
-          linkId,
-          artifactId,
-          sha256,
-          sizeBytes,
-          filename,
-          actorId: media.link.actorId,
-          reportId,
-          createdAt: clock.createdAt,
-        };
-        const snapshot = makeVersionSnapshot(
-          identity,
-          source,
-          provenance,
-          quality,
-        );
-        await tx`
-          insert into clip_versions
-            (id, work_id, clip_id, revision, link_id, artifact_id, sha256,
-             size_bytes, filename, actor_id, provenance, report_id, quality,
-             snapshot_version, snapshot, input_fingerprint, producer_step_id,
-             created_at)
-          values
-            (${id}, ${workId}, ${resolvedClipId}, ${revision}, ${linkId},
-             ${artifactId}, ${sha256}, ${sizeBytes}, ${filename},
-             ${media.link.actorId}, ${tx.json({ ...provenance })}, ${reportId},
-             ${tx.json({ ...quality })}, ${SNAPSHOT_VERSION},
-             ${tx.json({ ...snapshot })}, ${inputFingerprint},
-             ${producerStepId}, ${clock.createdAt})`;
-        const [row] = await tx<ClipVersionRow[]>`
-          ${selectVersions(tx)}
-          where v.work_id=${workId} and w.owner_id=${actorId}
-            and v.id=${id}`;
-        if (!row) throw new Error('CLIP_VERSION_INSERT_NOT_FOUND');
-        return { version: toClipVersion(row), reused: false };
-      });
-    } catch (error) {
-      if (error instanceof LibraryError) throw error;
-      if ((error as { code?: string }).code === '23505')
-        throw new LibraryError('REGISTRATION_CONFLICT');
-      throw error;
+    for (const key of locks)
+      await tx`
+        select pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
+    const [byLink] = await tx<ClipVersionRow[]>`
+      ${selectVersions(tx)}
+      where v.work_id=${workId} and w.owner_id=${actorId}
+        and v.link_id=${linkId}`;
+    let existing = byLink;
+    if (!existing && producerStepId) {
+      const [byStep] = await tx<ClipVersionRow[]>`
+        ${selectVersions(tx)}
+        where v.work_id=${workId} and w.owner_id=${actorId}
+          and v.producer_step_id=${producerStepId}`;
+      existing = byStep;
     }
+    if (existing) {
+      if (
+        existing.linkId !== linkId ||
+        existing.snapshotVersion !== SNAPSHOT_VERSION ||
+        existing.inputFingerprint !== inputFingerprint ||
+        !isDeepStrictEqual(
+          normalizeQuality(existing.snapshot.version.quality),
+          quality,
+        )
+      )
+        throw new LibraryError('REGISTRATION_CONFLICT');
+      return { version: toClipVersion(existing), reused: true };
+    }
+
+    const id = randomUUID();
+    const reportId = randomUUID();
+    const resolvedClipId = clipId ?? id;
+    let revision = 1;
+    if (clipId !== null) {
+      const [current] = await tx<{ revision: number }[]>`
+        select coalesce(max(revision), 0)::integer as revision
+        from clip_versions
+        where work_id=${workId} and clip_id=${clipId}`;
+      revision = current.revision + 1;
+    }
+    const [clock] = await tx<{ createdAt: Date }[]>`
+      select now() as "createdAt"`;
+    const identity: VersionSnapshotIdentity = {
+      id,
+      workId,
+      clipId: resolvedClipId,
+      revision,
+      linkId,
+      artifactId,
+      sha256,
+      sizeBytes,
+      filename,
+      actorId: media.actorId,
+      reportId,
+      createdAt: clock.createdAt,
+    };
+    const snapshot = makeVersionSnapshot(identity, source, provenance, quality);
+    await tx`
+      insert into clip_versions
+        (id, work_id, clip_id, revision, link_id, artifact_id, sha256,
+         size_bytes, filename, actor_id, provenance, report_id, quality,
+         snapshot_version, snapshot, input_fingerprint, producer_step_id,
+         created_at)
+      values
+        (${id}, ${workId}, ${resolvedClipId}, ${revision}, ${linkId},
+         ${artifactId}, ${sha256}, ${sizeBytes}, ${filename},
+         ${media.actorId}, ${tx.json({ ...provenance })}, ${reportId},
+         ${tx.json({ ...quality })}, ${SNAPSHOT_VERSION},
+         ${tx.json({ ...snapshot })}, ${inputFingerprint},
+         ${producerStepId}, ${clock.createdAt})`;
+    const [row] = await tx<ClipVersionRow[]>`
+      ${selectVersions(tx)}
+      where v.work_id=${workId} and w.owner_id=${actorId}
+        and v.id=${id}`;
+    if (!row) throw new Error('CLIP_VERSION_INSERT_NOT_FOUND');
+    return { version: toClipVersion(row), reused: false };
   }
 
   async review(

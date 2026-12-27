@@ -20,6 +20,7 @@ import {
   WorkRenderError,
   type WorkRenderService,
 } from '../clips/render/work-render.js';
+import type { ClipLibrary } from '../clips/library/library.js';
 import { ObjectError } from '../sources/accepted-object.js';
 import { MediaIntakeError } from '../sources/media-intake.js';
 import { MediaValidationError } from '../sources/media-validator.js';
@@ -31,6 +32,7 @@ import type { PipelineInputRef } from './step-state.js';
 import {
   PipelineExecutionError,
   type PipelineStepExecutionContext,
+  type PipelineStepOutput,
 } from './worker-runner.js';
 
 export interface BackgroundRenderAccepted {
@@ -315,12 +317,16 @@ export class BackgroundRenderService {
 export class BackgroundRenderHandler {
   constructor(
     private readonly db: Sql,
-    private readonly renders: Pick<WorkRenderService, 'render'>,
+    private readonly renders: Pick<WorkRenderService, 'renderPending'>,
+    private readonly registrar?: Pick<
+      ClipLibrary,
+      'registerAcceptedInTransaction'
+    >,
   ) {}
 
   async execute(
     context: PipelineStepExecutionContext,
-  ): Promise<PipelineInputRef> {
+  ): Promise<PipelineInputRef & PipelineStepOutput> {
     const rows = await this.db<RenderRunRow[]>`
       SELECT r.work_id, r.initiator_id, r.request_payload
       FROM pipeline_steps s
@@ -337,7 +343,7 @@ export class BackgroundRenderHandler {
       request.idempotencyKey ?? `pipeline:${context.stepId}`;
 
     try {
-      const rendered = await this.renders.render(
+      const pending = await this.renders.renderPending(
         run.work_id,
         run.initiator_id,
         {
@@ -351,8 +357,20 @@ export class BackgroundRenderHandler {
           idempotencyKey,
         },
         context.signal,
+        { producerStepId: context.stepId },
       );
-      return { id: rendered.artifact.id, revision: 1 };
+      const resultRef = { id: pending.result.artifact.id, revision: 1 };
+      return {
+        ...resultRef,
+        resultRef,
+        persist: async (tx) => {
+          if (!this.registrar) return;
+          await this.registrar.registerAcceptedInTransaction(
+            tx,
+            pending.registration,
+          );
+        },
+      };
     } catch (error) {
       throw asExecutionError(error, context.signal);
     }
