@@ -44,6 +44,36 @@ const version: ClipVersion = {
   },
   reportId: 'report-1',
   quality,
+  snapshotVersion: 1,
+  snapshot: {
+    version: {
+      id: 'version-1',
+      workId: 'work-1',
+      clipId: 'clip-1',
+      revision: 2,
+      linkId: 'link-1',
+      artifactId: 'artifact-1',
+      sha256: 'a'.repeat(64),
+      sizeBytes: 1024,
+      filename: 'clip.mp4',
+      profile: null,
+      actorId: 'operator-1',
+      reportId: 'report-1',
+      quality,
+      createdAt: '2026-12-27T10:00:00.000Z',
+    },
+    provenance: {
+      kind: 'external',
+      author: 'Author',
+      source: 'Editor',
+      changes: null,
+    },
+    render: {},
+    inputs: [],
+    captions: null,
+  },
+  inputFingerprint: 'f'.repeat(64),
+  producerStepId: null,
   createdAt: new Date('2026-12-27T10:00:00.000Z'),
   review: null,
 };
@@ -89,7 +119,7 @@ test('review input validates decisions and preserves rejected reason exactly', (
 
 test('review snapshot keeps exact captions and removes paths and secrets', () => {
   const snapshot = buildClipReviewSnapshot(version, {
-    sourceArtifactId: 'source-1',
+    sourceArtifactId: version.artifactId,
     startMs: 0,
     endMs: 1000,
     profile: 'vertical-1080-v1',
@@ -99,10 +129,13 @@ test('review snapshot keeps exact captions and removes paths and secrets', () =>
         {
           id: 'artifact-1',
           sha256: version.sha256,
+          sizeBytes: version.sizeBytes,
           storageKey: '/private/render.mp4',
           apiKey: 'render-secret',
         },
       ],
+      arbitraryMetadata: 'must-not-leak',
+      inputPath: '/private/input.mp4',
     },
     storageKey: '/private/video.mp4',
     token: 'session-secret',
@@ -119,6 +152,7 @@ test('review snapshot keeps exact captions and removes paths and secrets', () =>
     sha256: version.sha256,
     sizeBytes: version.sizeBytes,
     filename: version.filename,
+    profile: 'vertical-1080-v1',
     actorId: version.actorId,
     reportId: version.reportId,
     quality,
@@ -131,14 +165,27 @@ test('review snapshot keeps exact captions and removes paths and secrets', () =>
     changes: null,
   });
   assert.deepEqual(snapshot.render, {
-    sourceArtifactId: 'source-1',
+    sourceArtifactId: version.artifactId,
     startMs: 0,
     endMs: 1000,
     profile: 'vertical-1080-v1',
     editSpec: {
-      inputFiles: [{ id: 'artifact-1', sha256: version.sha256 }],
+      inputFiles: [
+        {
+          id: 'artifact-1',
+          sha256: version.sha256,
+          sizeBytes: version.sizeBytes,
+        },
+      ],
     },
   });
+  assert.deepEqual(snapshot.inputs, [
+    {
+      artifactId: version.artifactId,
+      sha256: version.sha256,
+      sizeBytes: version.sizeBytes,
+    },
+  ]);
   assert.deepEqual(snapshot.captions, {
     transcriptId: 'transcript-1',
     revision: 3,
@@ -148,6 +195,8 @@ test('review snapshot keeps exact captions and removes paths and secrets', () =>
   assert.equal(serialized.includes('render-secret'), false);
   assert.equal(serialized.includes('session-secret'), false);
   assert.equal(serialized.includes('storageKey'), false);
+  assert.equal(serialized.includes('arbitraryMetadata'), false);
+  assert.equal(serialized.includes('inputPath'), false);
 });
 
 test('version search query is bounded and case-preserving', () => {

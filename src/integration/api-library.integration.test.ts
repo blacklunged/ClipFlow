@@ -1,19 +1,62 @@
 import assert from 'node:assert/strict';
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import type {
-  ClipReview,
-  ClipVersion,
+import postgres, { type Sql } from 'postgres';
+import { SqlWorkArtifactRepository } from '../infrastructure/storage/sql-work-artifact-repository.js';
+import {
+  type ClipReview,
+  type ClipVersion,
+  ClipLibrary,
+  type RegisterAcceptedClipVersionInput,
+  LibraryError,
 } from '../modules/clips/library/library.js';
+import type { Mp4QualityChecker } from '../modules/clips/quality/mp4-quality.js';
 
 const base = `${process.env.TEST_API_URL}/api/v1`;
 const fixture = process.env.TEST_VERTICAL_FIXTURE;
 const horizontal = process.env.TEST_MEDIA_FIXTURE;
 const correction = process.env.TEST_BANNER_BASE_FIXTURE;
+
+const unusedChecker: Pick<Mp4QualityChecker, 'inspect'> = {
+  async inspect() {
+    throw new Error('Unexpected media inspection during registration test');
+  },
+};
+
+const noMediaRun = async <T>(
+  task: () => Promise<T>,
+  _request: { path: string; signal?: AbortSignal },
+): Promise<T> => task();
+
+async function withLibraryDatabase<T>(
+  run: (
+    db: Sql,
+    links: SqlWorkArtifactRepository,
+    library: ClipLibrary,
+  ) => Promise<T>,
+): Promise<T> {
+  const databaseUrl = process.env.TEST_DATABASE_URL;
+  assert.ok(databaseUrl);
+  const db = postgres(databaseUrl, { max: 1 });
+  const links = new SqlWorkArtifactRepository(db);
+  const library = new ClipLibrary(db, links, unusedChecker, noMediaRun);
+  try {
+    return await run(db, links, library);
+  } finally {
+    await db.end();
+  }
+}
+
+function isRegistrationConflict(error: unknown): boolean {
+  return (
+    error instanceof LibraryError && error.code === 'REGISTRATION_CONFLICT'
+  );
+}
 
 interface LoginResult {
   actorId: string;
@@ -109,6 +152,8 @@ async function withTemporaryApi(
     CLIPFLOW_JOB_DIR: join(directory, 'jobs'),
     CLIPFLOW_MODEL_CACHE_DIR: join(directory, 'models'),
     CLIPFLOW_PREVIEW_DIR: join(directory, 'previews'),
+    CLIPFLOW_ASR_PYTHON: join(directory, 'unavailable-asr'),
+    CLIPFLOW_CLIPYYY_BIN: join(directory, 'unavailable-clipyyy'),
     CLIPFLOW_SOURCE_URL_KEY: '5a'.repeat(32),
     CLIPFLOW_SOURCE_URL_KEY_ID: 'integration-v1',
     PORT: String(port),
@@ -170,6 +215,8 @@ test('clip versions preserve review decisions, search and restart recovery', asy
   };
   const work = await create();
   const workPath = work.slice(base.length);
+  const workId = work.slice(work.lastIndexOf('/') + 1);
+  assert.ok(workId);
   const post = async <T>(
     path: string,
     input: unknown,
@@ -206,7 +253,10 @@ test('clip versions preserve review decisions, search and restart recovery', asy
       assert.equal(res.status, 200);
     }
     const result = await post<{
-      media: { link: { id: string }; artifact: { id: string; sha256: string } };
+      media: {
+        link: { id: string };
+        artifact: { id: string; sha256: string; sizeBytes: number };
+      };
     }>(`/uploads/${session.id}/complete`, {});
     return result.media;
   };
@@ -214,6 +264,14 @@ test('clip versions preserve review decisions, search and restart recovery', asy
     const suffix =
       query === undefined ? '' : `?query=${encodeURIComponent(query)}`;
     const response = await fetch(`${work}/clip-versions${suffix}`, { headers });
+    const body = await response.text();
+    assert.equal(response.status, expected, body.slice(0, 400));
+    return JSON.parse(body) as ClipVersion[];
+  };
+  const getHistory = async (versionId: string, expected = 200) => {
+    const response = await fetch(`${work}/clip-versions/${versionId}/history`, {
+      headers,
+    });
     const body = await response.text();
     assert.equal(response.status, expected, body.slice(0, 400));
     return JSON.parse(body) as ClipVersion[];
@@ -241,6 +299,31 @@ test('clip versions preserve review decisions, search and restart recovery', asy
   assert.equal(first.quality.observed.videoCodec, 'h264');
   assert.equal(first.quality.observed.hasAudio, true);
   assert.equal(first.review, null);
+  assert.equal(first.snapshotVersion, 1);
+  assert.match(first.inputFingerprint, /^[0-9a-f]{64}$/);
+  assert.equal(first.producerStepId, null);
+  assert.deepEqual(first.snapshot, {
+    version: {
+      id: first.id,
+      workId: first.workId,
+      clipId: first.clipId,
+      revision: first.revision,
+      linkId: first.linkId,
+      artifactId: first.artifactId,
+      sha256: first.sha256,
+      sizeBytes: first.sizeBytes,
+      filename: first.filename,
+      profile: null,
+      actorId: first.actorId,
+      reportId: first.reportId,
+      quality: first.quality,
+      createdAt: first.createdAt,
+    },
+    provenance: first.provenance,
+    render: {},
+    inputs: [],
+    captions: null,
+  });
   assert.equal((await post<ClipVersion>(path, firstInput)).id, first.id);
   await post(path, { ...firstInput, author: 'Подмена' }, 409);
 
@@ -268,6 +351,10 @@ test('clip versions preserve review decisions, search and restart recovery', asy
     404,
   );
   assert.equal((await fetch(work + versionPath)).status, 401);
+  assert.equal(
+    (await fetch(`${work}/clip-versions/${first.id}/history`)).status,
+    401,
+  );
 
   const preview = async (version: ClipVersion, query = '', status = 200) => {
     const res = await fetch(
@@ -362,6 +449,7 @@ test('clip versions preserve review decisions, search and restart recovery', asy
       sha256: first.sha256,
       sizeBytes: first.sizeBytes,
       filename: first.filename,
+      profile: null,
       actorId: first.actorId,
       reportId: first.reportId,
       quality: first.quality,
@@ -369,6 +457,7 @@ test('clip versions preserve review decisions, search and restart recovery', asy
     },
     provenance: first.provenance,
     render: {},
+    inputs: [],
     captions: null,
   });
   assert.equal(JSON.stringify(review).includes('storageKey'), false);
@@ -435,6 +524,247 @@ test('clip versions preserve review decisions, search and restart recovery', asy
   assert.deepEqual(await getList("' OR 1=1 --"), []);
   assert.equal(JSON.stringify(all).includes('storageKey'), false);
 
+  const changedMedia = await upload(correction, 'измененный-рендер.mp4');
+  const secondLinkId = randomUUID();
+  const secondProducerStepId = `step-${randomUUID()}`;
+  const captions = {
+    transcriptId: 'transcript-a13-history',
+    revision: 2,
+  };
+  const registrationInput: RegisterAcceptedClipVersionInput = {
+    workId,
+    actorId,
+    linkId: secondLinkId,
+    artifactId: changedMedia.artifact.id,
+    sha256: changedMedia.artifact.sha256,
+    sizeBytes: changedMedia.artifact.sizeBytes,
+    clipId: first.clipId,
+    producerStepId: secondProducerStepId,
+    provenance: { kind: 'render' },
+    quality: first.quality,
+    snapshot: {
+      profile: 'vertical-1080-v1',
+      render: {
+        sourceArtifactId: media.artifact.id,
+        sourceSha256: media.artifact.sha256,
+        startMs: 0,
+        endMs: 1000,
+        profile: 'vertical-1080-v1',
+        captions,
+        banner: {
+          material: { kind: 'png', artifactId: 'banner-asset' },
+          rect: { x: 0, y: 0, width: 100, height: 100 },
+          timing: { mode: 'all' },
+        },
+        editSpec: {
+          schemaVersion: 1,
+          kind: 'editSpec',
+          sourceArtifactId: media.artifact.id,
+          outputDurationMs: 1000,
+          profileRef: 'vertical-1080-v1',
+          inputFiles: [
+            {
+              id: media.artifact.id,
+              sha256: media.artifact.sha256,
+              sizeBytes: media.artifact.sizeBytes,
+              storageKey: '/private/render-input.mp4',
+            },
+          ],
+          timeMap: [
+            {
+              inputFileId: media.artifact.id,
+              sourceStartMs: 0,
+              sourceEndMs: 1000,
+              outputStartMs: 0,
+              outputEndMs: 1000,
+            },
+          ],
+          effects: [],
+          arbitraryMetadata: 'must-not-leak',
+        },
+        engine: {
+          name: 'clipyyy',
+          version: '1.0.0',
+          revision: 'pinned-revision',
+          storageKey: '/private/engine.mp4',
+        },
+        runId: 'run-a13-history',
+        runToken: 'must-not-leak',
+        arbitraryMetadata: 'must-not-leak',
+        storageKey: '/private/video.mp4',
+      },
+      inputs: [
+        {
+          artifactId: media.artifact.id,
+          sha256: media.artifact.sha256,
+          sizeBytes: media.artifact.sizeBytes,
+          storageKey: '/private/source.mp4',
+        },
+      ],
+      captions,
+    },
+  };
+  const secondRevision = await withLibraryDatabase(
+    async (db, links, library) => {
+      await links.create({
+        id: secondLinkId,
+        workId,
+        artifactId: changedMedia.artifact.id,
+        role: 'clip',
+        origin: 'render',
+        originRef: `a13-history-v2:${randomUUID()}`,
+        filename: 'render-v2.mp4',
+        actorId,
+        metadata: {},
+      });
+      const created = await library.registerAccepted(registrationInput);
+      assert.equal(created.reused, false);
+      await db`
+      update work_artifacts
+      set metadata=${db.json({
+        captions: { transcriptId: 'changed-transcript', revision: 99 },
+        banner: { storageKey: '/private/changed-banner.png' },
+        storageKey: '/private/changed-video.mp4',
+      })}
+      where id=${secondLinkId}`;
+      const repeated = await library.registerAccepted(registrationInput);
+      assert.equal(repeated.reused, true);
+      assert.equal(repeated.version.id, created.version.id);
+      await assert.rejects(
+        () =>
+          library.registerAccepted({
+            ...registrationInput,
+            snapshot: {
+              ...registrationInput.snapshot,
+              render: {
+                ...registrationInput.snapshot.render,
+                startMs: 100,
+              },
+            },
+          }),
+        isRegistrationConflict,
+      );
+      const collisionLink = await links.create({
+        id: randomUUID(),
+        workId,
+        artifactId: changedMedia.artifact.id,
+        role: 'clip',
+        origin: 'render',
+        originRef: `a13-history-collision:${randomUUID()}`,
+        filename: 'render-collision.mp4',
+        actorId,
+        metadata: {},
+      });
+      await assert.rejects(
+        () =>
+          library.registerAccepted({
+            ...registrationInput,
+            linkId: collisionLink.link.id,
+          }),
+        isRegistrationConflict,
+      );
+      return created.version;
+    },
+  );
+
+  assert.equal(secondRevision.clipId, first.clipId);
+  assert.equal(secondRevision.revision, 2);
+  assert.equal(secondRevision.review, null);
+  assert.equal(secondRevision.producerStepId, secondProducerStepId);
+  assert.notEqual(secondRevision.sha256, first.sha256);
+  assert.notEqual(secondRevision.artifactId, first.artifactId);
+  assert.notEqual(secondRevision.inputFingerprint, first.inputFingerprint);
+  assert.match(secondRevision.inputFingerprint, /^[0-9a-f]{64}$/);
+  assert.equal(secondRevision.snapshot.version.profile, 'vertical-1080-v1');
+  assert.deepEqual(secondRevision.snapshot.captions, captions);
+  assert.deepEqual(secondRevision.snapshot.inputs, [
+    {
+      artifactId: media.artifact.id,
+      sha256: media.artifact.sha256,
+      sizeBytes: media.artifact.sizeBytes,
+    },
+  ]);
+  assert.deepEqual(secondRevision.snapshot.render.banner, {
+    material: { kind: 'png', artifactId: 'banner-asset' },
+    rect: { x: 0, y: 0, width: 100, height: 100 },
+    timing: { mode: 'all' },
+  });
+  assert.deepEqual(secondRevision.snapshot.render.engine, {
+    name: 'clipyyy',
+    version: '1.0.0',
+    revision: 'pinned-revision',
+  });
+  assert.deepEqual(secondRevision.snapshot.render.editSpec, {
+    schemaVersion: 1,
+    kind: 'editSpec',
+    sourceArtifactId: media.artifact.id,
+    outputDurationMs: 1000,
+    profileRef: 'vertical-1080-v1',
+    inputFiles: [
+      {
+        id: media.artifact.id,
+        sha256: media.artifact.sha256,
+        sizeBytes: media.artifact.sizeBytes,
+      },
+    ],
+    timeMap: [
+      {
+        inputFileId: media.artifact.id,
+        sourceStartMs: 0,
+        sourceEndMs: 1000,
+        outputStartMs: 0,
+        outputEndMs: 1000,
+      },
+    ],
+    effects: [],
+  });
+  assert.equal('captions' in secondRevision.snapshot.render, false);
+  const secondSerialized = JSON.stringify(secondRevision);
+  for (const forbidden of [
+    'storageKey',
+    '/private',
+    'must-not-leak',
+    'arbitraryMetadata',
+    'runToken',
+  ])
+    assert.equal(secondSerialized.includes(forbidden), false);
+
+  const secondGetResponse = await fetch(
+    `${work}/clip-versions/${secondRevision.id}`,
+    { headers },
+  );
+  assert.equal(secondGetResponse.status, 200);
+  const secondGet = (await secondGetResponse.json()) as ClipVersion;
+  assert.equal(secondGet.review, null);
+  assert.deepEqual(secondGet.snapshot, secondRevision.snapshot);
+
+  const secondReview = await post<ClipReview>(
+    `/clip-versions/${secondRevision.id}/reviews`,
+    { decision: 'rejected', reason: 'Нужна другая редакция титров' },
+  );
+  assert.equal(secondReview.decision, 'rejected');
+  assert.deepEqual(secondReview.snapshot, secondRevision.snapshot);
+  assert.deepEqual(secondReview.snapshot.captions, captions);
+
+  const firstAfterResponse = await fetch(work + versionPath, { headers });
+  assert.equal(firstAfterResponse.status, 200);
+  const firstAfter = (await firstAfterResponse.json()) as ClipVersion;
+  assert.deepEqual(firstAfter.review, review);
+  assert.deepEqual(firstAfter.snapshot, first.snapshot);
+
+  const history = await getHistory(first.id);
+  assert.deepEqual(
+    history.map((item) => item.id),
+    [secondRevision.id, first.id],
+  );
+  assert.deepEqual(history[0].review, secondReview);
+  assert.deepEqual(history[1].review, review);
+  assert.deepEqual(history[1].snapshot, first.snapshot);
+  assert.equal(JSON.stringify(history).includes('storageKey'), false);
+  assert.equal(JSON.stringify(history).includes('/private'), false);
+  const repeatedHistory = await getHistory(secondRevision.id);
+  assert.deepEqual(repeatedHistory, history);
+
   await withTemporaryApi(actorId, operatorToken, async (restartedBase) => {
     const restarted = await loginAt(restartedBase, operatorToken);
     const restartedWork = restartedBase + workPath;
@@ -444,6 +774,7 @@ test('clip versions preserve review decisions, search and restart recovery', asy
     assert.equal(persisted.status, 200);
     const version = (await persisted.json()) as ClipVersion;
     assert.deepEqual(version.review, review);
+    assert.deepEqual(version.snapshot, first.snapshot);
     const listed = await fetch(
       `${restartedWork}/clip-versions?query=${encodeURIComponent('первый')}`,
       { headers: restarted.headers },
@@ -452,6 +783,28 @@ test('clip versions preserve review decisions, search and restart recovery', asy
     const items = (await listed.json()) as ClipVersion[];
     assert.equal(items.length, 1);
     assert.deepEqual(items[0].review, review);
+    const restartedHistoryResponse = await fetch(
+      `${restartedWork}/clip-versions/${first.id}/history`,
+      { headers: restarted.headers },
+    );
+    assert.equal(restartedHistoryResponse.status, 200);
+    const restartedHistory =
+      (await restartedHistoryResponse.json()) as ClipVersion[];
+    assert.deepEqual(
+      restartedHistory.map((item) => item.id),
+      [secondRevision.id, first.id],
+    );
+    assert.deepEqual(restartedHistory[0].review, secondReview);
+    assert.deepEqual(restartedHistory[1].review, review);
+    assert.deepEqual(restartedHistory[1].snapshot, first.snapshot);
+    const restartedPreview = await fetch(
+      `${restartedWork}/clip-versions/${first.id}/preview`,
+      { method: 'POST', headers: restarted.headers, body: '{}' },
+    );
+    assert.equal(restartedPreview.status, 200);
+    assert.equal(restartedPreview.headers.get('x-clip-version'), first.id);
+    assert.equal(restartedPreview.headers.get('x-clip-sha256'), first.sha256);
+    await restartedPreview.arrayBuffer();
   });
 
   await withTemporaryApi(
@@ -473,6 +826,14 @@ test('clip versions preserve review decisions, search and restart recovery', asy
         ).status,
         404,
       );
+      assert.equal(
+        (
+          await fetch(`${foreignWork}/clip-versions/${first.id}/history`, {
+            headers: foreign.headers,
+          })
+        ).status,
+        404,
+      );
       const foreignReview = await fetch(foreignWork + reviewPath, {
         method: 'POST',
         headers: foreign.headers,
@@ -484,4 +845,81 @@ test('clip versions preserve review decisions, search and restart recovery', asy
       assert.equal(foreignReview.status, 404);
     },
   );
+});
+
+test('legacy clip version snapshots remain readable and idempotent', async () => {
+  const operatorToken = process.env.TEST_OPERATOR_TOKEN;
+  assert.ok(operatorToken);
+  assert.ok(process.env.TEST_DATABASE_URL);
+  const primary = await loginAt(base, operatorToken);
+  const input: RegisterAcceptedClipVersionInput = {
+    workId: 'legacy-a13-work',
+    actorId: primary.actorId,
+    linkId: 'legacy-a13-link',
+    artifactId: 'legacy-a13-artifact',
+    sha256: 'b'.repeat(64),
+    sizeBytes: 12345,
+    provenance: {
+      kind: 'external',
+      author: 'Legacy author',
+      source: 'Legacy source',
+      changes: null,
+    },
+    quality: {
+      passed: true,
+      observed: {
+        formatName: 'mp4',
+        durationMs: 1000,
+        videoDurationMs: 1000,
+        audioDurationMs: 1000,
+        hasVideo: true,
+        hasAudio: true,
+        videoCodec: 'h264',
+        audioCodec: 'aac',
+        audioSilent: false,
+      },
+      findings: [],
+    },
+    snapshot: {
+      profile: null,
+      render: {},
+      inputs: [],
+      captions: null,
+    },
+  };
+  const registered = await withLibraryDatabase(async (_db, _links, library) => {
+    const first = await library.registerAccepted(input);
+    assert.equal(first.reused, true);
+    assert.equal(first.version.id, 'legacy-a13-version');
+    assert.equal(first.version.snapshotVersion, 1);
+    assert.equal(first.version.snapshot.version.profile, null);
+    assert.equal(first.version.review, null);
+    assert.match(first.version.inputFingerprint, /^[0-9a-f]{64}$/);
+    const repeated = await library.registerAccepted(input);
+    assert.equal(repeated.reused, true);
+    assert.equal(repeated.version.id, first.version.id);
+    await assert.rejects(
+      () =>
+        library.registerAccepted({
+          ...input,
+          snapshot: { ...input.snapshot, render: { startMs: 1 } },
+        }),
+      isRegistrationConflict,
+    );
+    return first.version;
+  });
+  assert.equal(registered.workId, 'legacy-a13-work');
+  assert.equal(registered.snapshot.provenance.kind, 'external');
+  assert.equal(JSON.stringify(registered).includes('storageKey'), false);
+  assert.equal(JSON.stringify(registered).includes('/legacy'), false);
+
+  const historyResponse = await fetch(
+    `${base}/works/legacy-a13-work/clip-versions/legacy-a13-version/history`,
+    { headers: primary.headers },
+  );
+  assert.equal(historyResponse.status, 200);
+  const history = (await historyResponse.json()) as ClipVersion[];
+  assert.equal(history.length, 1);
+  assert.equal(history[0].id, 'legacy-a13-version');
+  assert.deepEqual(history[0].snapshot, registered.snapshot);
 });

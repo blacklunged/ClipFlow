@@ -1,10 +1,8 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { basename } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { Sql, TransactionSql } from 'postgres';
-import type {
-  ArtifactWithLink,
-  WorkArtifactRepository,
-} from '../../sources/work-artifacts.js';
+import type { WorkArtifactRepository } from '../../sources/work-artifacts.js';
 import type {
   Mp4QualityChecker,
   Mp4QualityReport,
@@ -13,11 +11,13 @@ import { inspectExternal, verifyClipBytes } from './external.js';
 
 const REVIEW_REASON_LIMIT = 2000;
 const SEARCH_QUERY_LIMIT = 200;
+const SNAPSHOT_VERSION = 1;
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const UNSAFE_SNAPSHOT_KEY =
   /(?:secret|token|password|passwd|credential|authorization|cookie|api[_-]?key|access[_-]?key|private[_-]?key|storage[_-]?key|signed[_-]?url)/i;
-const LOCAL_PATH_KEY = /^(?:path|filePath|tempPath|fetchUrl|url)$/i;
+const LOCAL_PATH_KEY =
+  /^(?:path|filePath|inputPath|outputPath|tempPath|fetchUrl|sourceUrl|url)$/i;
 const SAFE_RENDER_KEYS = new Set([
   'sourceArtifactId',
   'sourceSha256',
@@ -38,6 +38,76 @@ const SAFE_RENDER_KEYS = new Set([
   'model',
   'provider',
   'cost',
+  'title',
+  'postTitle',
+  'caption',
+  'hashtags',
+  'warnings',
+]);
+const SAFE_NESTED_KEYS = new Set([
+  'schemaVersion',
+  'kind',
+  'sourceArtifactId',
+  'outputDurationMs',
+  'profileRef',
+  'inputFiles',
+  'timeMap',
+  'inputFileId',
+  'sourceStartMs',
+  'sourceEndMs',
+  'outputStartMs',
+  'outputEndMs',
+  'effects',
+  'settings',
+  'interval',
+  'cutSourceMs',
+  'punchlineOutputMs',
+  'id',
+  'sha256',
+  'sizeBytes',
+  'material',
+  'rect',
+  'timing',
+  'punchlineMs',
+  'leadMs',
+  'x',
+  'y',
+  'width',
+  'height',
+  'startMs',
+  'endMs',
+  'durationMs',
+  'mode',
+  'artifactId',
+  'key',
+  'color',
+  'similarity',
+  'blend',
+  'audio',
+  'captions',
+  'chromaKey',
+  'transcriptId',
+  'revision',
+  'framesPerSecond',
+  'entryFrame',
+  'exitFrame',
+  'outputFrames',
+  'status',
+  'usd',
+  'name',
+  'version',
+]);
+const QUALITY_CODES = new Set([
+  'NOT_MP4',
+  'VIDEO_STREAM_MISSING',
+  'UNSUPPORTED_VIDEO_PROFILE',
+  'AUDIO_STREAM_MISSING',
+  'AUDIO_SILENT',
+  'DURATION_MISMATCH',
+  'VIDEO_DURATION_MISMATCH',
+  'AUDIO_DURATION_MISMATCH',
+  'FULL_DECODE_FAILED',
+  'PROBE_FAILED',
 ]);
 
 export class LibraryError extends Error {
@@ -50,6 +120,8 @@ export class LibraryError extends Error {
       | 'REVIEW_CONFLICT'
       | 'REVIEW_PREVIEW_NOT_FOUND'
       | 'INVALID_QUERY'
+      | 'INVALID_REGISTRATION'
+      | 'REGISTRATION_CONFLICT'
       | 'QC_FAILED'
       | 'FRAME_OUT_OF_RANGE',
   ) {
@@ -86,17 +158,53 @@ export interface ClipReviewVersionSnapshot {
   sha256: string;
   sizeBytes: number;
   filename: string;
+  profile: string | null;
   actorId: string;
   reportId: string;
   quality: Mp4QualityReport;
   createdAt: string;
 }
 
-export interface ClipReviewSnapshot {
+export interface ClipSnapshotInputArtifact {
+  artifactId: string;
+  sha256: string;
+  sizeBytes: number;
+}
+
+export interface ClipVersionSnapshot {
   version: ClipReviewVersionSnapshot;
   provenance: ClipProvenance;
   render: Record<string, unknown>;
+  inputs: ClipSnapshotInputArtifact[];
   captions: ClipReviewCaptions | null;
+}
+
+export type ClipReviewSnapshot = ClipVersionSnapshot;
+
+export interface ClipVersionSnapshotSource {
+  profile?: string | null;
+  render?: Record<string, unknown>;
+  inputs?: readonly unknown[];
+  captions?: ClipReviewCaptions | null;
+}
+
+export interface RegisterAcceptedClipVersionInput {
+  workId: string;
+  actorId: string;
+  linkId: string;
+  artifactId: string;
+  sha256: string;
+  sizeBytes: number;
+  clipId?: string | null;
+  producerStepId?: string | null;
+  provenance: ClipProvenance;
+  quality: Mp4QualityReport;
+  snapshot: ClipVersionSnapshotSource;
+}
+
+export interface RegisterAcceptedClipVersionResult {
+  version: ClipVersion;
+  reused: boolean;
 }
 
 export interface ClipReview {
@@ -127,6 +235,10 @@ export interface ClipVersion {
   provenance: ClipProvenance;
   reportId: string;
   quality: Mp4QualityReport;
+  snapshotVersion: number;
+  snapshot: ClipVersionSnapshot;
+  inputFingerprint: string;
+  producerStepId: string | null;
   createdAt: Date;
   review: ClipReview | null;
 }
@@ -151,6 +263,10 @@ interface ClipVersionRow {
   provenance: ClipProvenance;
   reportId: string;
   quality: Mp4QualityReport;
+  snapshotVersion: number;
+  snapshot: ClipVersionSnapshot;
+  inputFingerprint: string;
+  producerStepId: string | null;
   createdAt: Date;
   reviewId: string | null;
   reviewVersionId: string | null;
@@ -273,10 +389,202 @@ export function parseClipVersionQuery(value: unknown): string | null {
   return query || null;
 }
 
+function sanitizeSnapshotText(value: string): string {
+  return value
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [redacted]')
+    .replace(
+      /\b(api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password|passwd|authorization|cookie)(\s*[:=]\s*)([^\s,;]+)/gi,
+      '$1$2[redacted]',
+    )
+    .replace(
+      /\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+|(?<![A-Za-z0-9])\/\/[^\s"'<>]+/gi,
+      (url) => {
+        const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(url);
+        const parsedInput = withScheme ? url : `https:${url}`;
+        try {
+          const parsed = new URL(parsedInput);
+          if (parsed.protocol === 'file:') return '[redacted-url]';
+          return `${withScheme ? parsed.protocol : ''}//${parsed.host}${parsed.pathname}`;
+        } catch {
+          return '[redacted-url]';
+        }
+      },
+    )
+    .replace(
+      /(^|[\s("'=:])((?:[A-Za-z]:\\|\\\\|(?:\.\.?[\\/])+|\/(?!\/))[^\s"'<>]*)/gi,
+      '$1[redacted-path]',
+    );
+}
+
+function registrationText(
+  value: unknown,
+  limit: number,
+  allowControl = false,
+): string {
+  if (
+    typeof value !== 'string' ||
+    !value.trim() ||
+    value.length > limit ||
+    (!allowControl && hasControlCharacters(value))
+  )
+    throw new LibraryError('INVALID_REGISTRATION');
+  return value.trim();
+}
+
+function snapshotIdentifier(value: unknown, limit = 256): string {
+  if (
+    typeof value !== 'string' ||
+    !value.trim() ||
+    value !== value.trim() ||
+    value.length > limit ||
+    hasControlCharacters(value) ||
+    value.includes('/') ||
+    value.includes('\\')
+  )
+    throw new LibraryError('INVALID_REGISTRATION');
+  return value;
+}
+
+function snapshotSha256(value: unknown): string {
+  if (typeof value !== 'string' || !/^[0-9a-f]{64}$/.test(value))
+    throw new LibraryError('INVALID_REGISTRATION');
+  return value;
+}
+
+function snapshotSize(value: unknown, positive: boolean): number {
+  if (
+    typeof value !== 'number' ||
+    !Number.isSafeInteger(value) ||
+    (positive ? value <= 0 : value < 0)
+  )
+    throw new LibraryError('INVALID_REGISTRATION');
+  return value;
+}
+
+function snapshotFilename(value: string): string {
+  const normalized = value.replaceAll('\\', '/');
+  const name = basename(normalized);
+  if (
+    !name ||
+    name !== normalized ||
+    name.length > 255 ||
+    hasControlCharacters(name)
+  )
+    throw new LibraryError('INVALID_REGISTRATION');
+  return name;
+}
+
+function normalizeProfile(value: unknown): string | null {
+  if (value === null) return null;
+  if (
+    typeof value !== 'string' ||
+    !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/.test(value)
+  )
+    throw new LibraryError('INVALID_REGISTRATION');
+  return value;
+}
+
+function normalizeProvenance(value: unknown): ClipProvenance {
+  if (!isRecord(value) || typeof value.kind !== 'string')
+    throw new LibraryError('INVALID_REGISTRATION');
+  if (!['external', 'render', 'clipyyy'].includes(value.kind))
+    throw new LibraryError('INVALID_REGISTRATION');
+  if (value.kind !== 'external') return { kind: value.kind };
+  return {
+    kind: 'external',
+    author: sanitizeSnapshotText(registrationText(value.author, 200)),
+    source: sanitizeSnapshotText(registrationText(value.source, 500)),
+    changes:
+      value.changes == null
+        ? null
+        : sanitizeSnapshotText(registrationText(value.changes, 2000)),
+  };
+}
+
+function nullableText(value: unknown, limit: number): string | null {
+  if (value === null) return null;
+  if (typeof value !== 'string' || value.length > limit)
+    throw new LibraryError('INVALID_REGISTRATION');
+  const sanitized = sanitizeSnapshotText(value);
+  if (!hasControlCharacters(sanitized)) return sanitized;
+  return [...sanitized]
+    .filter((character) => {
+      const code = character.charCodeAt(0);
+      return code > 31 && (code < 127 || code > 159);
+    })
+    .join('');
+}
+
+function nullableDuration(value: unknown): number | null {
+  if (value === null) return null;
+  if (
+    typeof value !== 'number' ||
+    !Number.isFinite(value) ||
+    value < 0 ||
+    !Number.isSafeInteger(value)
+  )
+    throw new LibraryError('INVALID_REGISTRATION');
+  return value;
+}
+
+function normalizeQuality(value: unknown): Mp4QualityReport {
+  if (
+    !isRecord(value) ||
+    typeof value.passed !== 'boolean' ||
+    !isRecord(value.observed) ||
+    !Array.isArray(value.findings)
+  )
+    throw new LibraryError('INVALID_REGISTRATION');
+  const observed = value.observed;
+  if (
+    typeof observed.hasVideo !== 'boolean' ||
+    typeof observed.hasAudio !== 'boolean'
+  )
+    throw new LibraryError('INVALID_REGISTRATION');
+  if (
+    observed.audioSilent !== null &&
+    typeof observed.audioSilent !== 'boolean'
+  )
+    throw new LibraryError('INVALID_REGISTRATION');
+  const findings = value.findings.map((finding) => {
+    if (
+      !isRecord(finding) ||
+      typeof finding.code !== 'string' ||
+      !QUALITY_CODES.has(finding.code) ||
+      (finding.severity !== 'error' && finding.severity !== 'warning') ||
+      typeof finding.message !== 'string' ||
+      finding.message.length > 4000 ||
+      finding.message.includes('\0')
+    )
+      throw new LibraryError('INVALID_REGISTRATION');
+    const severity: 'error' | 'warning' = finding.severity;
+    return {
+      code: finding.code as Mp4QualityReport['findings'][number]['code'],
+      severity,
+      message: sanitizeSnapshotText(finding.message),
+    };
+  });
+  return {
+    passed: value.passed,
+    observed: {
+      formatName: nullableText(observed.formatName, 200),
+      durationMs: nullableDuration(observed.durationMs),
+      videoDurationMs: nullableDuration(observed.videoDurationMs),
+      audioDurationMs: nullableDuration(observed.audioDurationMs),
+      hasVideo: observed.hasVideo,
+      hasAudio: observed.hasAudio,
+      videoCodec: nullableText(observed.videoCodec, 100),
+      audioCodec: nullableText(observed.audioCodec, 100),
+      audioSilent: observed.audioSilent,
+    },
+    findings,
+  };
+}
+
 function safeSnapshotValue(value: unknown, depth = 0): unknown | undefined {
   if (depth > 12) return undefined;
-  if (value === null || typeof value === 'string' || typeof value === 'boolean')
-    return value;
+  if (value === null || typeof value === 'boolean') return value;
+  if (typeof value === 'string') return sanitizeSnapshotText(value);
   if (typeof value === 'number') return Number.isFinite(value) ? value : null;
   if (value instanceof Date) return value.toISOString();
   if (Array.isArray(value))
@@ -288,19 +596,81 @@ function safeSnapshotValue(value: unknown, depth = 0): unknown | undefined {
   if (!isRecord(value)) return undefined;
   const result: Record<string, unknown> = {};
   for (const [key, item] of Object.entries(value)) {
-    if (UNSAFE_SNAPSHOT_KEY.test(key) || LOCAL_PATH_KEY.test(key)) continue;
+    if (
+      UNSAFE_SNAPSHOT_KEY.test(key) ||
+      LOCAL_PATH_KEY.test(key) ||
+      !SAFE_NESTED_KEYS.has(key)
+    )
+      continue;
+    if (key === 'inputFiles' && Array.isArray(item)) {
+      const files: Record<string, unknown>[] = [];
+      for (const file of item) {
+        if (!isRecord(file)) throw new LibraryError('INVALID_REGISTRATION');
+        files.push({
+          id: snapshotIdentifier(file.id),
+          sha256: snapshotSha256(file.sha256),
+          sizeBytes: snapshotSize(file.sizeBytes, false),
+        });
+      }
+      result.inputFiles = files;
+      continue;
+    }
+    if (key === 'sha256' || key === 'sourceSha256') {
+      result[key] = snapshotSha256(item);
+      continue;
+    }
+    if (
+      key === 'artifactId' ||
+      key === 'sourceArtifactId' ||
+      key === 'inputFileId' ||
+      key === 'transcriptId'
+    ) {
+      result[key] = snapshotIdentifier(item);
+      continue;
+    }
+    if (key === 'profileRef') {
+      result[key] = normalizeProfile(item);
+      continue;
+    }
     const safe = safeSnapshotValue(item, depth + 1);
     if (safe !== undefined) result[key] = safe;
   }
   return result;
 }
 
-function safeRecord(value: Record<string, unknown>): Record<string, unknown> {
-  const safe = safeSnapshotValue(value);
-  return isRecord(safe) ? safe : {};
+function sanitizeRender(
+  value: Record<string, unknown>,
+): Record<string, unknown> {
+  const render: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (
+      !SAFE_RENDER_KEYS.has(key) ||
+      item === undefined ||
+      UNSAFE_SNAPSHOT_KEY.test(key) ||
+      LOCAL_PATH_KEY.test(key)
+    )
+      continue;
+    if (key === 'sourceArtifactId' || key === 'sourceSha256') {
+      render[key] =
+        key === 'sourceSha256'
+          ? snapshotSha256(item)
+          : snapshotIdentifier(item);
+      continue;
+    }
+    if (key === 'profile') {
+      render.profile = normalizeProfile(item);
+      continue;
+    }
+    const safe = safeSnapshotValue(item);
+    if (safe !== undefined) render[key] = safe;
+  }
+  return render;
 }
 
-function safeCaptions(value: unknown): ClipReviewCaptions | null {
+function safeCaptions(
+  value: unknown,
+  code: 'INVALID_REVIEW' | 'INVALID_REGISTRATION' = 'INVALID_REVIEW',
+): ClipReviewCaptions | null {
   if (value == null) return null;
   if (
     !isRecord(value) ||
@@ -308,35 +678,141 @@ function safeCaptions(value: unknown): ClipReviewCaptions | null {
       (key) => !['transcriptId', 'revision'].includes(key),
     )
   )
-    throw new LibraryError('INVALID_REVIEW');
+    throw new LibraryError(code);
   if (
     typeof value.transcriptId !== 'string' ||
     !value.transcriptId.trim() ||
+    value.transcriptId !== value.transcriptId.trim() ||
     value.transcriptId.length > 256 ||
     hasControlCharacters(value.transcriptId) ||
+    value.transcriptId.includes('/') ||
+    value.transcriptId.includes('\\') ||
     typeof value.revision !== 'number' ||
     !Number.isSafeInteger(value.revision) ||
     value.revision < 1
   )
-    throw new LibraryError('INVALID_REVIEW');
+    throw new LibraryError(code);
   return {
     transcriptId: value.transcriptId,
     revision: value.revision,
   };
 }
 
-export function buildClipReviewSnapshot(
-  version: ClipVersion,
-  metadata: Record<string, unknown>,
-): ClipReviewSnapshot {
-  const render: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(metadata)) {
-    if (!SAFE_RENDER_KEYS.has(key) || value === undefined) continue;
-    const safe = safeSnapshotValue(value);
-    if (safe !== undefined) render[key] = safe;
+interface NormalizedSnapshotSource {
+  profile: string | null;
+  render: Record<string, unknown>;
+  inputs: ClipSnapshotInputArtifact[];
+  captions: ClipReviewCaptions | null;
+}
+
+interface VersionSnapshotIdentity {
+  id: string;
+  workId: string;
+  clipId: string;
+  revision: number;
+  linkId: string;
+  artifactId: string;
+  sha256: string;
+  sizeBytes: number;
+  filename: string;
+  actorId: string;
+  reportId: string;
+  createdAt: Date;
+}
+
+function normalizeSnapshotInputs(
+  explicit: unknown,
+  render: Record<string, unknown>,
+): ClipSnapshotInputArtifact[] {
+  const byArtifact = new Map<string, ClipSnapshotInputArtifact>();
+  const add = (
+    artifactId: unknown,
+    sha256: unknown,
+    sizeBytes: unknown,
+  ): void => {
+    const item: ClipSnapshotInputArtifact = {
+      artifactId: snapshotIdentifier(artifactId),
+      sha256: snapshotSha256(sha256),
+      sizeBytes: snapshotSize(sizeBytes, false),
+    };
+    const prior = byArtifact.get(item.artifactId);
+    if (prior && !isDeepStrictEqual(prior, item))
+      throw new LibraryError('INVALID_REGISTRATION');
+    byArtifact.set(item.artifactId, item);
+  };
+  if (explicit !== undefined) {
+    if (!Array.isArray(explicit))
+      throw new LibraryError('INVALID_REGISTRATION');
+    for (const value of explicit) {
+      if (!isRecord(value)) throw new LibraryError('INVALID_REGISTRATION');
+      const artifactId = 'artifactId' in value ? value.artifactId : value.id;
+      add(artifactId, value.sha256, value.sizeBytes);
+    }
   }
-  const provenance = safeRecord(version.provenance);
-  const kind = version.provenance.kind;
+  const editSpec = render.editSpec;
+  if (isRecord(editSpec) && Array.isArray(editSpec.inputFiles)) {
+    for (const file of editSpec.inputFiles) {
+      if (!isRecord(file)) throw new LibraryError('INVALID_REGISTRATION');
+      add(file.id, file.sha256, file.sizeBytes);
+    }
+  }
+  const inputs = [...byArtifact.values()].sort((left, right) =>
+    left.artifactId < right.artifactId
+      ? -1
+      : left.artifactId > right.artifactId
+        ? 1
+        : 0,
+  );
+  const sourceArtifactId = render.sourceArtifactId;
+  if (typeof sourceArtifactId === 'string') {
+    const source = inputs.find((item) => item.artifactId === sourceArtifactId);
+    if (!source) throw new LibraryError('INVALID_REGISTRATION');
+    if (
+      typeof render.sourceSha256 === 'string' &&
+      source.sha256 !== render.sourceSha256
+    )
+      throw new LibraryError('INVALID_REGISTRATION');
+  }
+  return inputs;
+}
+
+function normalizeSnapshotSource(value: unknown): NormalizedSnapshotSource {
+  if (!isRecord(value)) throw new LibraryError('INVALID_REGISTRATION');
+  const rawRender = value.render === undefined ? {} : value.render;
+  if (!isRecord(rawRender)) throw new LibraryError('INVALID_REGISTRATION');
+  const hasProfile = Object.hasOwn(value, 'profile');
+  const snapshotProfile = hasProfile ? normalizeProfile(value.profile) : null;
+  const renderProfile = Object.hasOwn(rawRender, 'profile')
+    ? normalizeProfile(rawRender.profile)
+    : null;
+  if (hasProfile && snapshotProfile !== renderProfile)
+    throw new LibraryError('INVALID_REGISTRATION');
+  const profile = hasProfile ? snapshotProfile : renderProfile;
+  const render = sanitizeRender(rawRender);
+  const renderCaptions = Object.hasOwn(rawRender, 'captions')
+    ? safeCaptions(rawRender.captions, 'INVALID_REGISTRATION')
+    : null;
+  const hasCaptions = Object.hasOwn(value, 'captions');
+  const snapshotCaptions = hasCaptions
+    ? safeCaptions(value.captions, 'INVALID_REGISTRATION')
+    : null;
+  if (hasCaptions && !isDeepStrictEqual(snapshotCaptions, renderCaptions))
+    throw new LibraryError('INVALID_REGISTRATION');
+  const captions = hasCaptions ? snapshotCaptions : renderCaptions;
+  return {
+    profile,
+    render,
+    inputs: normalizeSnapshotInputs(value.inputs, render),
+    captions,
+  };
+}
+
+function makeVersionSnapshot(
+  version: VersionSnapshotIdentity,
+  source: NormalizedSnapshotSource,
+  provenance: ClipProvenance,
+  quality: Mp4QualityReport,
+): ClipVersionSnapshot {
   return {
     version: {
       id: version.id,
@@ -348,22 +824,75 @@ export function buildClipReviewSnapshot(
       sha256: version.sha256,
       sizeBytes: version.sizeBytes,
       filename: version.filename,
+      profile: source.profile,
       actorId: version.actorId,
       reportId: version.reportId,
-      quality: version.quality,
+      quality,
       createdAt: version.createdAt.toISOString(),
     },
-    provenance: { ...provenance, kind },
-    render,
-    captions: safeCaptions(metadata.captions),
+    provenance,
+    render: source.render,
+    inputs: source.inputs,
+    captions: source.captions,
   };
 }
 
-const selectVersions = (sql: Sql) => sql`
+export function buildClipReviewSnapshot(
+  version: ClipVersion,
+  metadata: Record<string, unknown>,
+): ClipReviewSnapshot {
+  const provenance = normalizeProvenance(version.provenance);
+  const quality = normalizeQuality(version.quality);
+  const source = normalizeSnapshotSource({
+    ...(Object.hasOwn(metadata, 'profile')
+      ? { profile: metadata.profile }
+      : {}),
+    render: metadata,
+    ...(Object.hasOwn(metadata, 'inputs') ? { inputs: metadata.inputs } : {}),
+    ...(Object.hasOwn(metadata, 'captions')
+      ? { captions: metadata.captions }
+      : {}),
+  });
+  return makeVersionSnapshot(version, source, provenance, quality);
+}
+
+function postgresJsonbText(value: unknown): string {
+  if (value === null) return 'null';
+  if (typeof value === 'string' || typeof value === 'boolean')
+    return JSON.stringify(value);
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return 'null';
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value))
+    return `[${value.map(postgresJsonbText).join(', ')}]`;
+  if (!isRecord(value)) return 'null';
+  const keys = Object.keys(value).sort((left, right) => {
+    const length = left.length - right.length;
+    if (length !== 0) return length;
+    return left < right ? -1 : left > right ? 1 : 0;
+  });
+  return `{${keys
+    .map((key) => `${JSON.stringify(key)}: ${postgresJsonbText(value[key])}`)
+    .join(', ')}}`;
+}
+
+function fingerprintRegistrationPayload(
+  payload: Record<string, unknown>,
+): string {
+  return createHash('sha256')
+    .update(postgresJsonbText(payload), 'utf8')
+    .digest('hex');
+}
+
+const selectVersions = (sql: Sql | TransactionSql) => sql`
   select v.id, v.work_id as "workId", v.clip_id as "clipId", v.revision,
     v.link_id as "linkId", v.artifact_id as "artifactId", v.sha256,
     v.size_bytes::float8 as "sizeBytes", v.filename, v.actor_id as "actorId",
     v.provenance, v.report_id as "reportId", v.quality, v.created_at as "createdAt",
+    v.snapshot_version as "snapshotVersion", v.snapshot,
+    v.input_fingerprint as "inputFingerprint",
+    v.producer_step_id as "producerStepId",
     r.id as "reviewId", r.version_id as "reviewVersionId",
     r.artifact_id as "reviewArtifactId", r.revision as "reviewRevision",
     r.sha256 as "reviewSha256", r.actor_id as "reviewActorId",
@@ -418,27 +947,13 @@ function toClipVersion(row: ClipVersionRow): ClipVersion {
     provenance: row.provenance,
     reportId: row.reportId,
     quality: row.quality,
+    snapshotVersion: row.snapshotVersion,
+    snapshot: row.snapshot,
+    inputFingerprint: row.inputFingerprint,
+    producerStepId: row.producerStepId,
     createdAt: row.createdAt,
     review: reviewFromVersionRow(row),
   };
-}
-
-async function attach(
-  tx: TransactionSql,
-  media: ArtifactWithLink,
-  provenance: ClipProvenance,
-  report: Mp4QualityReport,
-) {
-  const { link, artifact } = media;
-  const id = randomUUID();
-  await tx`
-    insert into clip_versions
-      (id, work_id, clip_id, revision, link_id, artifact_id, sha256, size_bytes,
-       filename, actor_id, provenance, report_id, quality)
-    values (${id},${link.workId},${id},1,${link.id},${artifact.id},${artifact.sha256},
-      ${artifact.sizeBytes},${link.filename},${link.actorId},${tx.json({ ...provenance })},
-      ${randomUUID()},${tx.json({ ...report })})
-    on conflict (link_id) do nothing`;
 }
 
 type RunMedia = <T>(
@@ -450,7 +965,7 @@ export class ClipLibrary {
   constructor(
     private readonly db: Sql,
     private readonly links: WorkArtifactRepository,
-    private readonly checker: Mp4QualityChecker,
+    private readonly checker: Pick<Mp4QualityChecker, 'inspect'>,
     private readonly runMedia: RunMedia,
   ) {}
 
@@ -491,6 +1006,169 @@ export class ClipLibrary {
     return rows.map(toClipVersion);
   }
 
+  async history(
+    workId: string,
+    actorId: string,
+    id: string,
+  ): Promise<ClipVersion[]> {
+    const version = await this.get(workId, actorId, id);
+    const rows = await this.db<ClipVersionRow[]>`
+      ${selectVersions(this.db)}
+      where v.work_id=${workId} and w.owner_id=${actorId}
+        and v.clip_id=${version.clipId}
+      order by v.revision desc, v.created_at desc, v.id desc`;
+    return rows.map(toClipVersion);
+  }
+
+  async registerAccepted(
+    input: RegisterAcceptedClipVersionInput,
+  ): Promise<RegisterAcceptedClipVersionResult> {
+    if (!isRecord(input)) throw new LibraryError('INVALID_REGISTRATION');
+    const workId = snapshotIdentifier(input.workId);
+    const actorId = snapshotIdentifier(input.actorId, 128);
+    const linkId = snapshotIdentifier(input.linkId);
+    const artifactId = snapshotIdentifier(input.artifactId);
+    const sha256 = snapshotSha256(input.sha256);
+    const sizeBytes = snapshotSize(input.sizeBytes, true);
+    const clipId =
+      input.clipId == null ? null : snapshotIdentifier(input.clipId);
+    const producerStepId =
+      input.producerStepId == null
+        ? null
+        : snapshotIdentifier(input.producerStepId);
+    const provenance = normalizeProvenance(input.provenance);
+    const quality = normalizeQuality(input.quality);
+    const source = normalizeSnapshotSource(input.snapshot);
+    const media = await this.links.get(workId, linkId, actorId);
+    if (!media || media.link.workId !== workId || media.link.id !== linkId)
+      throw new LibraryError('CLIP_NOT_FOUND');
+    if (
+      media.artifact.id !== artifactId ||
+      media.artifact.sha256 !== sha256 ||
+      media.artifact.sizeBytes !== sizeBytes
+    )
+      throw new LibraryError('REGISTRATION_CONFLICT');
+    const [accepted] = await this.db<{ validationStatus: string }[]>`
+      select validation_status as "validationStatus"
+      from artifacts where id=${media.artifact.id}`;
+    if (accepted?.validationStatus !== 'accepted')
+      throw new LibraryError('CLIP_NOT_FOUND');
+    const filename = snapshotFilename(media.link.filename);
+    const fingerprintPayload = {
+      snapshotVersion: SNAPSHOT_VERSION,
+      clipId,
+      producerStepId,
+      file: {
+        linkId,
+        artifactId,
+        sha256,
+        sizeBytes,
+        filename,
+        profile: source.profile,
+      },
+      provenance,
+      render: source.render,
+      inputs: source.inputs,
+      captions: source.captions,
+    };
+    const inputFingerprint = fingerprintRegistrationPayload(fingerprintPayload);
+    const locks = [
+      `clip-version:link:${linkId}`,
+      ...(producerStepId ? [`clip-version:producer:${producerStepId}`] : []),
+      ...(clipId ? [`clip-version:clip:${workId}:${clipId}`] : []),
+    ].sort();
+    try {
+      return await this.db.begin(async (tx) => {
+        for (const key of locks)
+          await tx`
+            select pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
+        const [byLink] = await tx<ClipVersionRow[]>`
+          ${selectVersions(tx)}
+          where v.work_id=${workId} and w.owner_id=${actorId}
+            and v.link_id=${linkId}`;
+        let existing = byLink;
+        if (!existing && producerStepId) {
+          const [byStep] = await tx<ClipVersionRow[]>`
+            ${selectVersions(tx)}
+            where v.work_id=${workId} and w.owner_id=${actorId}
+              and v.producer_step_id=${producerStepId}`;
+          existing = byStep;
+        }
+        if (existing) {
+          if (
+            existing.linkId !== linkId ||
+            existing.snapshotVersion !== SNAPSHOT_VERSION ||
+            existing.inputFingerprint !== inputFingerprint ||
+            !isDeepStrictEqual(
+              normalizeQuality(existing.snapshot.version.quality),
+              quality,
+            )
+          )
+            throw new LibraryError('REGISTRATION_CONFLICT');
+          return { version: toClipVersion(existing), reused: true };
+        }
+
+        const id = randomUUID();
+        const reportId = randomUUID();
+        const resolvedClipId = clipId ?? id;
+        let revision = 1;
+        if (clipId !== null) {
+          const [current] = await tx<{ revision: number }[]>`
+            select coalesce(max(revision), 0)::integer as revision
+            from clip_versions
+            where work_id=${workId} and clip_id=${clipId}`;
+          revision = current.revision + 1;
+        }
+        const [clock] = await tx<{ createdAt: Date }[]>`
+          select now() as "createdAt"`;
+        const identity: VersionSnapshotIdentity = {
+          id,
+          workId,
+          clipId: resolvedClipId,
+          revision,
+          linkId,
+          artifactId,
+          sha256,
+          sizeBytes,
+          filename,
+          actorId: media.link.actorId,
+          reportId,
+          createdAt: clock.createdAt,
+        };
+        const snapshot = makeVersionSnapshot(
+          identity,
+          source,
+          provenance,
+          quality,
+        );
+        await tx`
+          insert into clip_versions
+            (id, work_id, clip_id, revision, link_id, artifact_id, sha256,
+             size_bytes, filename, actor_id, provenance, report_id, quality,
+             snapshot_version, snapshot, input_fingerprint, producer_step_id,
+             created_at)
+          values
+            (${id}, ${workId}, ${resolvedClipId}, ${revision}, ${linkId},
+             ${artifactId}, ${sha256}, ${sizeBytes}, ${filename},
+             ${media.link.actorId}, ${tx.json({ ...provenance })}, ${reportId},
+             ${tx.json({ ...quality })}, ${SNAPSHOT_VERSION},
+             ${tx.json({ ...snapshot })}, ${inputFingerprint},
+             ${producerStepId}, ${clock.createdAt})`;
+        const [row] = await tx<ClipVersionRow[]>`
+          ${selectVersions(tx)}
+          where v.work_id=${workId} and w.owner_id=${actorId}
+            and v.id=${id}`;
+        if (!row) throw new Error('CLIP_VERSION_INSERT_NOT_FOUND');
+        return { version: toClipVersion(row), reused: false };
+      });
+    } catch (error) {
+      if (error instanceof LibraryError) throw error;
+      if ((error as { code?: string }).code === '23505')
+        throw new LibraryError('REGISTRATION_CONFLICT');
+      throw error;
+    }
+  }
+
   async review(
     workId: string,
     actorId: string,
@@ -523,7 +1201,7 @@ export class ClipLibrary {
       media.artifact.sizeBytes !== version.sizeBytes
     )
       throw new LibraryError('CLIP_NOT_FOUND');
-    const snapshot = buildClipReviewSnapshot(version, media.link.metadata);
+    const snapshot = version.snapshot;
     try {
       const [created] = await this.db<ReviewInsertRow[]>`
         insert into clip_reviews
@@ -599,7 +1277,9 @@ export class ClipLibrary {
     body: unknown,
     signal?: AbortSignal,
   ) {
-    const { linkId, provenance } = parseImport(body);
+    const parsed = parseImport(body);
+    const linkId = parsed.linkId;
+    const provenance = normalizeProvenance(parsed.provenance);
     const media = await this.links.get(workId, linkId, actorId);
     if (
       media?.link.role !== 'video' ||
@@ -622,9 +1302,33 @@ export class ClipLibrary {
       { path: media.artifact.storageKey, signal },
     );
     signal?.throwIfAborted();
-    await this.db.begin((tx) => attach(tx, media, provenance, report));
-    const version = await existing();
-    if (!version) throw new LibraryError('CLIP_NOT_FOUND');
-    return version;
+    try {
+      const registered = await this.registerAccepted({
+        workId,
+        actorId,
+        linkId,
+        artifactId: media.artifact.id,
+        sha256: media.artifact.sha256,
+        sizeBytes: media.artifact.sizeBytes,
+        clipId: null,
+        producerStepId: null,
+        provenance,
+        quality: report,
+        snapshot: {
+          profile: null,
+          render: {},
+          inputs: [],
+          captions: null,
+        },
+      });
+      return registered.version;
+    } catch (error) {
+      if (
+        error instanceof LibraryError &&
+        error.code === 'REGISTRATION_CONFLICT'
+      )
+        throw new LibraryError('IMPORT_CONFLICT');
+      throw error;
+    }
   }
 }

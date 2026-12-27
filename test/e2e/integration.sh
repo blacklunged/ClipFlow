@@ -49,6 +49,32 @@ docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d cl
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0017_clip_versions.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0018_review_previews.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0019_clip_reviews.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow <<'SQL'
+INSERT INTO works (id, owner_id, title)
+VALUES ('legacy-a13-work', 'operator-1', 'Legacy A13');
+INSERT INTO artifacts
+  (id, kind, schema_version, storage_key, sha256, size_bytes, media_type, validation_status)
+VALUES
+  ('legacy-a13-artifact', 'video', 1, '/legacy/a13/clip.mp4', repeat('b', 64), 12345, 'video/mp4', 'accepted');
+INSERT INTO work_artifacts
+  (id, work_id, artifact_id, role, origin, origin_ref, filename, actor_id, metadata)
+VALUES
+  ('legacy-a13-link', 'legacy-a13-work', 'legacy-a13-artifact', 'video', 'upload', NULL, 'legacy.mp4', 'operator-1', '{}'::jsonb);
+INSERT INTO clip_versions
+  (id, work_id, clip_id, revision, link_id, artifact_id, sha256, size_bytes,
+   filename, actor_id, provenance, report_id, quality)
+VALUES
+  ('legacy-a13-version', 'legacy-a13-work', 'legacy-a13-clip', 1,
+   'legacy-a13-link', 'legacy-a13-artifact', repeat('b', 64), 12345,
+   'legacy.mp4', 'operator-1',
+   '{"kind":"external","author":"Legacy author","source":"Legacy source","changes":null}'::jsonb,
+   'legacy-a13-report',
+   '{"passed":true,"observed":{"formatName":"mp4","durationMs":1000,"videoDurationMs":1000,"audioDurationMs":1000,"hasVideo":true,"hasAudio":true,"videoCodec":"h264","audioCodec":"aac","audioSilent":false},"findings":[]}'::jsonb);
+SQL
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0020_clip_version_history.sql
+docker exec "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow -Atqc \
+  "SELECT (snapshot->'version'->>'id') || ':' || snapshot_version || ':' || char_length(input_fingerprint::text) FROM clip_versions WHERE id='legacy-a13-version'" \
+  | grep -qx 'legacy-a13-version:1:64'
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0001.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0006.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0008.sql
