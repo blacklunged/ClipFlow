@@ -258,17 +258,27 @@ function RenderForm({
         );
         return;
       }
-      if (
-        banner.timing.mode === 'beforePunchline' &&
-        (!Number.isSafeInteger(banner.timing.durationMs) ||
+      if (banner.timing.mode === 'beforePunchline') {
+        const punchline = banner.punchlineMs;
+        if (
+          punchline === undefined ||
+          !Number.isSafeInteger(punchline) ||
+          punchline <= startMs ||
+          punchline >= endMs
+        ) {
+          reportError('Укажите абсолютное время панчлайна внутри фрагмента.');
+          return;
+        }
+        if (
+          !Number.isSafeInteger(banner.timing.durationMs) ||
           banner.timing.durationMs < 1 ||
-          !Number.isSafeInteger(banner.punchlineMs) ||
-          (banner.punchlineMs ?? -1) < 0)
-      ) {
-        reportError(
-          'Баннер: укажите целые длительность до панчлайна и абсолютное время M.',
-        );
-        return;
+          banner.timing.durationMs > punchline - startMs
+        ) {
+          reportError(
+            'Сократите длительность баннера, чтобы показ поместился до панчлайна.',
+          );
+          return;
+        }
       }
       if (
         banner.material.kind === 'video' &&
@@ -476,6 +486,7 @@ function RenderForm({
           artifacts={artifacts}
           onAccepted={onAccepted}
           disabled={rendering}
+          sceneStartMs={Math.round(Number(start) * 1000)}
           durationMs={Math.max(
             1,
             Math.round((Number(end) - Number(start)) * 1000),

@@ -21,6 +21,7 @@ type Props = {
   artifacts: WorkArtifactView[];
   onAccepted: (result: WorkArtifactView) => void;
   disabled?: boolean;
+  sceneStartMs: number;
   durationMs: number;
   value: BannerSettings | null;
   onChange: (value: BannerSettings | null) => void;
@@ -76,6 +77,7 @@ export function BannerEditor({
   artifacts,
   onAccepted,
   disabled = false,
+  sceneStartMs,
   durationMs,
   value,
   onChange,
@@ -407,10 +409,13 @@ export function BannerEditor({
                       event.target.value === 'all'
                         ? { mode: 'all' }
                         : event.target.value === 'beforePunchline'
-                          ? { mode: 'beforePunchline', durationMs: 10_000 }
+                          ? {
+                              mode: 'beforePunchline',
+                              durationMs: Math.min(3000, durationMs),
+                            }
                           : { mode: 'interval', startMs: 0, endMs: durationMs },
                     ...(event.target.value === 'beforePunchline'
-                      ? { punchlineMs: value.punchlineMs ?? durationMs }
+                      ? { punchlineMs: value.punchlineMs ?? sceneStartMs }
                       : {}),
                   })
                 }
