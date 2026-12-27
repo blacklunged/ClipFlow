@@ -27,8 +27,14 @@ export interface BannerSettings {
 }
 
 export class BannerSettingsError extends Error {
-  constructor(readonly field: string) {
-    super('INVALID_BANNER');
+  constructor(
+    readonly field: string,
+    readonly code:
+      | 'INVALID_BANNER'
+      | 'BANNER_INSERTION_CONFLICT'
+      | 'BANNER_VIDEO_TOO_SHORT' = 'INVALID_BANNER',
+  ) {
+    super(code);
   }
 }
 

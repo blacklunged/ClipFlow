@@ -16,12 +16,14 @@ export interface BannerCaptionConflict {
 
 const OUTLINE = CAPTION_STYLE.outline;
 const ROW_HEIGHT = Math.ceil(CAPTION_STYLE.fontSize * 1.22) + OUTLINE * 2;
-const PLACEMENT_STEP = 8;
 
 function glyphWidth(character: string): number {
   if (/\s/u.test(character)) return CAPTION_STYLE.fontSize * 0.34;
   if (/[ilI1|.,:;'!]/u.test(character)) return CAPTION_STYLE.fontSize * 0.34;
-  if (/[mwMWЖШЩФЫЮ]/u.test(character)) return CAPTION_STYLE.fontSize * 0.9;
+  if (/[mwMWЖШЩФЫЮ]/u.test(character)) return CAPTION_STYLE.fontSize;
+  if (/[A-ZА-ЯЁ]/u.test(character)) return CAPTION_STYLE.fontSize * 0.78;
+  if (!/[\p{Script=Latin}\p{Script=Cyrillic}\p{N}\p{P}]/u.test(character))
+    return CAPTION_STYLE.fontSize * 1.1;
   return CAPTION_STYLE.fontSize * 0.62;
 }
 
@@ -41,7 +43,8 @@ function lineRects(cue: TranscriptSegment): BannerRect[] {
   const blockHeight = lines.length * ROW_HEIGHT;
   // ASS alignment=2 anchors the text block at the horizontal center and the
   // bottom margin (1920 - 220). Include the outline around every row.
-  const blockBottom = BANNER_CANVAS.height - CAPTION_STYLE.marginVertical;
+  const blockBottom =
+    BANNER_CANVAS.height - CAPTION_STYLE.marginVertical + OUTLINE;
   const blockTop = blockBottom - blockHeight;
   return lines.map((line, index) => {
     const width = lineWidth(line);
@@ -71,26 +74,37 @@ function findSuggestedRect(
     return null;
   const maxX = BANNER_CANVAS.width - rect.width;
   const maxY = BANNER_CANVAS.height - rect.height;
-  const startX = Math.min(maxX, Math.max(0, rect.x));
-  const startY = Math.min(maxY, Math.max(0, rect.y));
-  // Search nearest integer positions first, then scan the whole canvas on an
-  // 8 px grid so narrow free gaps are not missed by a coarse placement grid.
-  const maxRadius =
-    Math.ceil(maxX / PLACEMENT_STEP) + Math.ceil(maxY / PLACEMENT_STEP);
-  for (let radius = 0; radius <= maxRadius; radius += 1) {
-    for (let dx = -radius; dx <= radius; dx += 1) {
-      const dy = radius - Math.abs(dx);
-      for (const sign of dy === 0 ? [1] : [-1, 1]) {
-        const x = startX + dx * PLACEMENT_STEP;
-        const y = startY + sign * dy * PLACEMENT_STEP;
-        if (x < 0 || y < 0 || x > maxX || y > maxY) continue;
-        const candidate = { ...rect, x, y };
-        if (captionRects.every((caption) => !overlaps(candidate, caption)))
-          return candidate;
-      }
+  // All lines in a row are centered. Its widest bounds cover all shorter lines.
+  const rows = new Map<number, BannerRect>();
+  for (const caption of captionRects) {
+    const row = rows.get(caption.y);
+    if (!row || row.width < caption.width) rows.set(caption.y, caption);
+  }
+  const xPositions = new Set([rect.x, 0, maxX]);
+  const yPositions = new Set([rect.y, 0, maxY]);
+  for (const row of rows.values()) {
+    xPositions.add(row.x - rect.width);
+    xPositions.add(row.x + row.width);
+    yPositions.add(row.y - rect.height);
+    yPositions.add(row.y + row.height);
+  }
+  let best: BannerRect | null = null;
+  let distance = Infinity;
+  for (const x of xPositions) {
+    for (const y of yPositions) {
+      if (x < 0 || y < 0 || x > maxX || y > maxY) continue;
+      const candidate = { ...rect, x, y };
+      const offset = Math.abs(x - rect.x) + Math.abs(y - rect.y);
+      if (
+        offset >= distance ||
+        [...rows.values()].some((row) => overlaps(candidate, row))
+      )
+        continue;
+      best = candidate;
+      distance = offset;
     }
   }
-  return null;
+  return best;
 }
 
 /**
@@ -115,7 +129,7 @@ export function findBannerCaptionOverlap(
     const startMs = Math.max(interval.startMs, cue.startMs);
     const endMs = Math.min(interval.endMs, cue.endMs);
     if (startMs >= endMs) return [];
-    return [{ cue, cueIndex, startMs, endMs, rects: lineRects(cue) }];
+    return [{ cueIndex, startMs, endMs, rects: lineRects(cue) }];
   });
   const conflict = active.find((entry) =>
     entry.rects.some((caption) => overlaps(rect, caption)),

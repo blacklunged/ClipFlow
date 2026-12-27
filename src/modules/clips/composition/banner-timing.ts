@@ -1,4 +1,4 @@
-import { EditSpecValidationError } from './edit-spec.js';
+import { EditSpecValidationError } from './edit-spec-error.js';
 
 export type BannerTiming =
   | { mode: 'all' }
