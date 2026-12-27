@@ -97,19 +97,25 @@ function assTimestamp(ms: number): string {
   return `${hours}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}.${String(centiseconds).padStart(2, '0')}`;
 }
 
+export function assCueTiming(cue: TranscriptSegment) {
+  const startMs = Math.round(cue.startMs / 10) * 10;
+  return {
+    startMs,
+    endMs: Math.max(startMs + 10, Math.round(cue.endMs / 10) * 10),
+  };
+}
+
 export function generateAss(segments: readonly TranscriptSegment[]): string {
   const events: string[] = [];
   for (const [index, segment] of segments.entries()) {
     const wrapped = wrapCaptionText(segment.text);
     if (wrapped.overflow || wrapped.lines.length === 0)
       throw new CaptionLayoutError(index, segment.text, wrapped.lines);
-    const start = assTimestamp(segment.startMs);
-    let endCentiseconds = Math.round(segment.endMs / 10);
-    if (endCentiseconds <= Math.round(segment.startMs / 10))
-      endCentiseconds = Math.round(segment.startMs / 10) + 1;
-    const end = `${Math.floor(endCentiseconds / 360_000)}:${String(Math.floor((endCentiseconds % 360_000) / 6000)).padStart(2, '0')}:${String(Math.floor((endCentiseconds % 6000) / 100)).padStart(2, '0')}.${String(endCentiseconds % 100).padStart(2, '0')}`;
+    const { startMs, endMs } = assCueTiming(segment);
     const text = wrapped.lines.map(escapeAssText).join('\\N');
-    events.push(`Dialogue: 0,${start},${end},Caption,,0,0,0,,${text}`);
+    events.push(
+      `Dialogue: 0,${assTimestamp(startMs)},${assTimestamp(endMs)},Caption,,0,0,0,,${text}`,
+    );
   }
   return [
     '[Script Info]',

@@ -93,3 +93,14 @@ test('uses half-open cue intervals and supports distinct banner rectangles', () 
     undefined,
   );
 });
+
+test('checks the rendered subtitle interval after ASS centisecond rounding', () => {
+  const conflict = findBannerCaptionOverlap(
+    { x: 510, y: 1_600, width: 80, height: 100 },
+    { startMs: 0, endMs: 501 },
+    [cue(501, 601, 'Текст')],
+  );
+  assert.ok(conflict);
+  assert.equal(conflict.startMs, 500);
+  assert.equal(conflict.endMs, 501);
+});

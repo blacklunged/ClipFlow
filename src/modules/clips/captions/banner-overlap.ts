@@ -3,7 +3,7 @@ import {
   BANNER_CANVAS,
   type BannerRect,
 } from '../composition/banner-settings.js';
-import { CAPTION_STYLE, wrapCaptionText } from './ass.js';
+import { assCueTiming, CAPTION_STYLE, wrapCaptionText } from './ass.js';
 
 export interface BannerCaptionConflict {
   startMs: number;
@@ -126,8 +126,9 @@ export function findBannerCaptionOverlap(
     throw new RangeError('INVALID_CAPTION_RANGE');
 
   const active = cues.flatMap((cue, cueIndex) => {
-    const startMs = Math.max(interval.startMs, cue.startMs);
-    const endMs = Math.min(interval.endMs, cue.endMs);
+    const rendered = assCueTiming(cue);
+    const startMs = Math.max(interval.startMs, rendered.startMs);
+    const endMs = Math.min(interval.endMs, rendered.endMs);
     if (startMs >= endMs) return [];
     return [{ cueIndex, startMs, endMs, rects: lineRects(cue) }];
   });
