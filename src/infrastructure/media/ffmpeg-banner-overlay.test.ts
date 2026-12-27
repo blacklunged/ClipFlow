@@ -1,16 +1,16 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { access, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { RENDER_PROFILES } from '../../modules/clips/render/clip-renderer.js';
+import { runBoundedProcess } from '../process/bounded-process.js';
+import { buildPngBannerOverlay } from './ffmpeg-banner-overlay.js';
 import { FfmpegClipRenderer } from './ffmpeg-clip-renderer.js';
 import { FfmpegExecutor } from './ffmpeg-executor.js';
 import { FfprobeMediaProbe } from './ffprobe-media-probe.js';
-import { runBoundedProcess } from '../process/bounded-process.js';
-import { buildPngBannerOverlay } from './ffmpeg-banner-overlay.js';
-import { RENDER_PROFILES } from '../../modules/clips/render/clip-renderer.js';
 
-test('builds a half-open PNG overlay before ASS with safe banner coordinates', () => {
+test('builds half-open PNG and keyed-video overlays before ASS', () => {
   const graph = buildPngBannerOverlay(
     'trim=start=0:end=1,fps=30',
     {
@@ -26,23 +26,45 @@ test('builds a half-open PNG overlay before ASS with safe banner coordinates', (
   assert.match(graph, /gte\(t,0\.5\)\*lt\(t,1\)/);
   assert.match(graph, /format=yuv444:alpha=straight/);
   assert.match(graph, /format=yuv420p,ass=captions\.ass\[v\]/);
-  assert.throws(
-    () =>
-      buildPngBannerOverlay(
-        'null',
-        {
-          inputPath: '/tmp/banner.png',
-          streamIndex: 0,
-          interval: { startMs: 0, endMs: 1000 },
-          rect: { x: 0, y: 0, width: 1080, height: 1920 },
-          video: {
-            startMs: 0,
-            key: { color: '00ff00', similarity: 0.1, blend: 0 },
-          },
+  assert.match(graph, /scale=100:101:force_original_aspect_ratio=decrease/);
+  const keyedGraph = buildPngBannerOverlay(
+    'null',
+    {
+      inputPath: '/tmp/banner.mp4',
+      streamIndex: 4,
+      interval: { startMs: 200, endMs: 900 },
+      rect: { x: 1, y: 1, width: 3, height: 3 },
+      video: {
+        startMs: 125,
+        key: { color: '00fF00', similarity: 0.1, blend: 0.03 },
+      },
+    },
+    RENDER_PROFILES['vertical-360-preview'],
+  );
+  assert.match(
+    keyedGraph,
+    /\[1:4\]setpts=PTS-STARTPTS,trim=start=0\.125:end=0\.825/,
+  );
+  assert.match(keyedGraph, /setpts=PTS-STARTPTS\+0\.2\/TB,fps=30/);
+  assert.match(keyedGraph, /chromakey=0x00fF00:0\.1:0\.03/);
+  assert.match(keyedGraph, /overlay=x=0:y=0/);
+  assert.match(keyedGraph, /gte\(t,0\.2\)\*lt\(t,0\.9\)/);
+  assert.match(
+    buildPngBannerOverlay(
+      'null',
+      {
+        inputPath: '/tmp/banner.png',
+        streamIndex: 0,
+        interval: { startMs: 0, endMs: 1000 },
+        rect: { x: 0, y: 0, width: 1080, height: 1920 },
+        video: {
+          startMs: 0,
+          key: { color: '00ff00', similarity: 0.1, blend: 0 },
         },
-        RENDER_PROFILES['vertical-360-preview'],
-      ),
-    /BANNER_VIDEO_UNSUPPORTED/,
+      },
+      RENDER_PROFILES['vertical-360-preview'],
+    ),
+    /scale=360:640:force_original_aspect_ratio=decrease/,
   );
   assert.throws(
     () =>
@@ -58,6 +80,27 @@ test('builds a half-open PNG overlay before ASS with safe banner coordinates', (
       ),
     /INVALID_BANNER: streamIndex/,
   );
+  for (const key of [
+    { color: '00ff00;drawbox', similarity: 0.1, blend: 0 },
+    { color: '00ff00', similarity: Number.NaN, blend: 0 },
+    { color: '00ff00', similarity: 0.1, blend: 1.01 },
+  ]) {
+    assert.throws(
+      () =>
+        buildPngBannerOverlay(
+          'null',
+          {
+            inputPath: '/tmp/banner.mp4',
+            streamIndex: 0,
+            interval: { startMs: 0, endMs: 1000 },
+            rect: { x: 0, y: 0, width: 1080, height: 1920 },
+            video: { startMs: 0, key },
+          },
+          RENDER_PROFILES['vertical-360-preview'],
+        ),
+      /INVALID_BANNER: video\.key\./,
+    );
+  }
 });
 
 async function pixelAt(
@@ -203,6 +246,178 @@ test('renders a transparent RGB PNG in both profiles only during its interval', 
       assert.ok(rendered.streams.some((stream) => stream.kind === 'audio'));
       assert.ok(Math.abs((rendered.durationMs ?? 0) - 1200) <= 100);
     }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('renders a silent chromakey video layer from its offset with aspect ratio preserved', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'clipflow-video-overlay-'));
+  const source = join(directory, 'source.mp4');
+  const banner = join(directory, 'banner.mp4');
+  const output = join(directory, 'output.mp4');
+  const executor = new FfmpegExecutor();
+  const probe = new FfprobeMediaProbe();
+  try {
+    await executor.run([
+      '-hide_banner',
+      '-nostdin',
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=black:size=320x180:rate=30',
+      '-f',
+      'lavfi',
+      '-i',
+      'sine=frequency=880:sample_rate=48000',
+      '-t',
+      '1.2',
+      '-c:v',
+      'libx264',
+      '-pix_fmt',
+      'yuv420p',
+      '-c:a',
+      'aac',
+      '-shortest',
+      source,
+    ]);
+    await executor.run([
+      '-hide_banner',
+      '-nostdin',
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=green:size=160x90:rate=30,drawbox=x=0:y=0:w=iw:h=ih/4:color=red:t=fill',
+      '-f',
+      'lavfi',
+      '-i',
+      'sine=frequency=220:sample_rate=48000',
+      '-t',
+      '1.2',
+      '-c:v',
+      'libx264',
+      '-pix_fmt',
+      'yuv420p',
+      '-c:a',
+      'aac',
+      '-shortest',
+      banner,
+    ]);
+    const bannerProbe = await probe.probe(banner);
+    const bannerVideo = bannerProbe.streams.find(
+      (stream) => stream.kind === 'video',
+    );
+    assert.ok(bannerVideo);
+    await new FfmpegClipRenderer(executor, probe).render({
+      inputPath: source,
+      outputPath: output,
+      startMs: 0,
+      endMs: 1200,
+      profile: 'vertical-360-preview',
+      banner: {
+        inputPath: banner,
+        streamIndex: bannerVideo.index,
+        interval: { startMs: 300, endMs: 900 },
+        rect: { x: 100, y: 300, width: 600, height: 400 },
+        video: {
+          startMs: 200,
+          key: { color: '00ff00', similarity: 0.2, blend: 0.05 },
+        },
+      },
+    });
+
+    const [red, green] = await pixelAt(output, 12, 100, 120);
+    assert.ok((red ?? 0) > 60 && (green ?? 0) < 70, 'red part is visible');
+    const [keyedRed, keyedGreen, keyedBlue] = await pixelAt(
+      output,
+      12,
+      100,
+      150,
+    );
+    assert.ok(
+      (keyedRed ?? 255) < 25 &&
+        (keyedGreen ?? 255) < 35 &&
+        (keyedBlue ?? 255) < 25,
+      `green part is transparent: ${keyedRed},${keyedGreen},${keyedBlue}`,
+    );
+    const [beforeRed] = await pixelAt(output, 8, 100, 120);
+    const [afterRed] = await pixelAt(output, 27, 100, 120);
+    assert.ok((beforeRed ?? 255) < 20, 'layer is hidden before interval');
+    assert.ok((afterRed ?? 255) < 20, 'layer is hidden at interval end');
+    const rendered = await probe.probe(output);
+    assert.equal(
+      rendered.streams.filter((stream) => stream.kind === 'audio').length,
+      1,
+    );
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('rejects a short banner video before creating temporary output', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'clipflow-short-banner-'));
+  const source = join(directory, 'source.mp4');
+  const banner = join(directory, 'banner.mp4');
+  const output = join(directory, 'not-created', 'output.mp4');
+  const executor = new FfmpegExecutor();
+  const probe = new FfprobeMediaProbe();
+  try {
+    await executor.run([
+      '-hide_banner',
+      '-nostdin',
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=black:size=320x180:rate=30',
+      '-t',
+      '0.5',
+      '-c:v',
+      'libx264',
+      '-pix_fmt',
+      'yuv420p',
+      source,
+    ]);
+    await executor.run([
+      '-hide_banner',
+      '-nostdin',
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=green:size=160x90:rate=30',
+      '-t',
+      '0.3',
+      '-c:v',
+      'libx264',
+      '-pix_fmt',
+      'yuv420p',
+      banner,
+    ]);
+    await assert.rejects(
+      new FfmpegClipRenderer(executor, probe).render({
+        inputPath: source,
+        outputPath: output,
+        startMs: 0,
+        endMs: 500,
+        banner: {
+          inputPath: banner,
+          streamIndex: 0,
+          interval: { startMs: 0, endMs: 500 },
+          rect: { x: 0, y: 0, width: 1080, height: 1920 },
+          video: {
+            startMs: 200,
+            key: { color: '00ff00', similarity: 0.2, blend: 0 },
+          },
+        },
+      }),
+      /BANNER_VIDEO_TOO_SHORT/,
+    );
+    await assert.rejects(access(join(directory, 'not-created')), {
+      code: 'ENOENT',
+    });
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
