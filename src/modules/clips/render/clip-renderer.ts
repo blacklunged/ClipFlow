@@ -40,8 +40,17 @@ export type RenderProfile = Readonly<{
   videoBitrate: string;
 }>;
 export type RenderVideoMetadata = Readonly<{ rotationDegrees: number | null }>;
+export interface InsertRenderTiming {
+  framesPerSecond: number;
+  entryFrame: number;
+  exitFrame: number;
+  outputFrames: number;
+}
+
 export interface ClipRenderAdapter {
-  render(request: RenderRequest): Promise<void>;
+  render(
+    request: RenderRequest,
+  ): Promise<void> | Promise<InsertRenderTiming | undefined>;
 }
 
 export const RENDER_PROFILES: Readonly<

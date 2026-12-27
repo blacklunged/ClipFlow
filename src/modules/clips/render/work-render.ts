@@ -53,6 +53,7 @@ import {
   type BannerRenderLayer,
   type ClipRenderAdapter,
   type InsertRenderLayer,
+  type InsertRenderTiming,
   RENDER_PROFILES,
   type RenderProfileName,
 } from './clip-renderer.js';
@@ -760,8 +761,9 @@ export class WorkRenderService {
             : insertion
               ? insertionEditSpec(parameters, source, insertion)
               : undefined;
+          let timing: InsertRenderTiming | undefined;
           try {
-            await this.renderer.render({
+            const observed = await this.renderer.render({
               inputPath: source.artifact.storageKey,
               outputPath,
               startMs,
@@ -772,6 +774,7 @@ export class WorkRenderService {
               ...(insertion ? { insertion: insertion.layer } : {}),
               signal,
             });
+            if (observed) timing = observed;
           } catch (error) {
             throw new WorkRenderError('RENDER_FAILED', undefined, {
               cause: error,
@@ -826,6 +829,7 @@ export class WorkRenderService {
                 ...(insertion
                   ? {
                       editSpec,
+                      ...(timing ? { insertionVideoTiming: timing } : {}),
                       insertionInterval: {
                         startMs: insertion.layer.map.spans[1].outputStartMs,
                         endMs: insertion.layer.map.spans[1].outputEndMs,
