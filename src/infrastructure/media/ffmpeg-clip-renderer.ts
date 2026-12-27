@@ -20,6 +20,10 @@ import {
   type FfmpegExecutionOptions,
   FfmpegExecutor,
 } from './ffmpeg-executor.js';
+import {
+  buildPngBannerOverlay,
+  validatePngBannerLayer,
+} from './ffmpeg-banner-overlay.js';
 import { FfprobeMediaProbe } from './ffprobe-media-probe.js';
 
 export interface FfmpegRunner {
@@ -38,6 +42,7 @@ export class FfmpegClipRenderer {
 
   async render(request: RenderRequest): Promise<void> {
     validateRenderRequest(request);
+    if (request.banner) validatePngBannerLayer(request.banner);
     await access(request.inputPath);
     if (request.subtitlePath) await access(request.subtitlePath);
     await this.resources.run(
@@ -71,6 +76,7 @@ export class FfmpegClipRenderer {
             join(outputDirectory, subtitleFilename),
           );
         }
+        if (request.banner) await access(request.banner.inputPath);
         const hasAudio = inputProbe.streams.some(
           (stream) => stream.kind === 'audio',
         );
@@ -78,6 +84,23 @@ export class FfmpegClipRenderer {
           request.timeoutMs ??
           (profile.name === 'vertical-1080-v1' ? 600000 : 120000);
         try {
+          const baseVideoFilter = buildVideoFilter(
+            profile,
+            request.startMs,
+            request.endMs,
+            video,
+          );
+          const videoFilter = request.banner
+            ? buildPngBannerOverlay(
+                baseVideoFilter,
+                request.banner,
+                profile,
+                subtitleFilename ?? undefined,
+              )
+            : `[0:v:0]${baseVideoFilter}${subtitleFilename ? `,ass=${subtitleFilename}` : ''}[v]`;
+          const bannerInputArgs = request.banner
+            ? ['-framerate', '30', '-loop', '1', '-i', request.banner.inputPath]
+            : [];
           await this.executor.run(
             [
               '-hide_banner',
@@ -86,8 +109,9 @@ export class FfmpegClipRenderer {
               '-noautorotate',
               '-i',
               request.inputPath,
+              ...bannerInputArgs,
               '-filter_complex',
-              `[0:v:0]${buildVideoFilter(profile, request.startMs, request.endMs, video)}${subtitleFilename ? `,ass=${subtitleFilename}` : ''}[v];${hasAudio ? `[0:a:0]${buildAudioFilter(request.startMs, request.endMs)}[a]` : `${buildAudioFilter(request.startMs, request.endMs, false)}[a]`}`,
+              `${videoFilter};${hasAudio ? `[0:a:0]${buildAudioFilter(request.startMs, request.endMs)}[a]` : `${buildAudioFilter(request.startMs, request.endMs, false)}[a]`}`,
               '-map',
               '[v]',
               '-map',
