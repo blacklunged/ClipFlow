@@ -1,6 +1,12 @@
+/// <reference types="node" />
 import type { RenderProfileName } from '../../src/modules/clips/render/clip-renderer.js';
+import type {
+  BannerRect,
+  BannerSettings,
+} from '../../src/modules/clips/composition/banner-settings.js';
+import type { BannerFrameInput } from '../../src/modules/clips/composition/banner-frame.js';
 
-export type { RenderProfileName };
+export type { BannerFrameInput, BannerRect, BannerSettings, RenderProfileName };
 
 export interface SessionView {
   actorId: string;
@@ -180,36 +186,6 @@ export interface RenderInput {
   captions?: RenderCaptionReference | null;
   banner?: BannerSettings;
   idempotencyKey?: string;
-}
-
-export interface BannerRect {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-}
-export type BannerSettings = {
-  material:
-    | { kind: 'png' | 'frame'; artifactId: string }
-    | {
-        kind: 'video';
-        artifactId: string;
-        startMs: number;
-        key: { color: string; similarity: number; blend: number };
-      };
-  rect: BannerRect;
-  timing:
-    | { mode: 'all' }
-    | { mode: 'interval'; startMs: number; endMs: number }
-    | { mode: 'beforePunchline'; durationMs: number };
-  punchlineMs?: number;
-};
-export interface BannerFrameInput {
-  sourceArtifactId: string;
-  positionMs: number;
-  crop: BannerRect;
-  width: number;
-  height: number;
 }
 
 export interface RenderCaptionReference {
