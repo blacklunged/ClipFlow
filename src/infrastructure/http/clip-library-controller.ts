@@ -39,7 +39,11 @@ function failure(error: unknown): never {
       throw new NotFoundException(error.code);
     if (error.code === 'QC_FAILED' || error.code === 'FRAME_OUT_OF_RANGE')
       throw new UnprocessableEntityException(error.code);
-    if (error.code === 'IMPORT_CONFLICT' || error.code === 'REVIEW_CONFLICT')
+    if (
+      error.code === 'IMPORT_CONFLICT' ||
+      error.code === 'REVIEW_CONFLICT' ||
+      error.code === 'REGISTRATION_CONFLICT'
+    )
       throw new ConflictException(error.code);
     throw new BadRequestException(error.code);
   }
@@ -156,5 +160,15 @@ export class ClipLibraryController {
   ) {
     const { actorId } = this.session.require(req);
     return this.library.get(workId, actorId, id).catch(failure);
+  }
+
+  @Get('clip-versions/:id/history')
+  async history(
+    @Req() req: IncomingMessage,
+    @Param('workId') workId: string,
+    @Param('id') id: string,
+  ) {
+    const { actorId } = this.session.require(req);
+    return this.library.history(workId, actorId, id).catch(failure);
   }
 }
