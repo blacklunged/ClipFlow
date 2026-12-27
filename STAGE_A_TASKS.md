@@ -179,7 +179,7 @@ K публикует общую схему внутри проекта. Кажд
 | 12.03 | принята | f97183be3417a65bc6704134655a632dde7d38b7; FFmpeg проверил вписывание, сохранение краёв, квадратный SAR и профиль 30 fps |
 | 12.04 | назначена | media, /home/ubuntu/project/ClipFlow-a12-join, 8144e9c68be36f729c6c5d63b4077038758d9853 |
 | 12.05 | принята | 2fc7387fda8e9da646070f17e06ae0a6ad31767a; реплика 145–147 с на шкале 30–32 с, отдельная проекция внутреннего повторного диапазона |
-| 12.06 | назначена | captions, /home/ubuntu/project/ClipFlow-a12-caption-cut, 929047f3da8bec8f7424673e5ce1aca154ac07fd |
+| 12.06 | на проверке | captions, /home/ubuntu/project/ClipFlow-a12-caption-cut, 929047f3da8bec8f7424673e5ce1aca154ac07fd |
 | 12.07 | на проверке | editor, /home/ubuntu/project/ClipFlow-a12-editor, 2759b315c0eb49d8ad97dc35948a242d5929c4ee |
 
 ## A01 Основа и ручной обмен
