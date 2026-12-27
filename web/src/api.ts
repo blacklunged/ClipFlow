@@ -178,7 +178,38 @@ export interface RenderInput {
   endMs: number;
   profile?: RenderProfileName;
   captions?: RenderCaptionReference | null;
+  banner?: BannerSettings;
   idempotencyKey?: string;
+}
+
+export interface BannerRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+export type BannerSettings = {
+  material:
+    | { kind: 'png' | 'frame'; artifactId: string }
+    | {
+        kind: 'video';
+        artifactId: string;
+        startMs: number;
+        key: { color: string; similarity: number; blend: number };
+      };
+  rect: BannerRect;
+  timing:
+    | { mode: 'all' }
+    | { mode: 'interval'; startMs: number; endMs: number }
+    | { mode: 'beforePunchline'; durationMs: number };
+  punchlineMs?: number;
+};
+export interface BannerFrameInput {
+  sourceArtifactId: string;
+  positionMs: number;
+  crop: BannerRect;
+  width: number;
+  height: number;
 }
 
 export interface RenderCaptionReference {
@@ -1545,6 +1576,20 @@ export class ClipFlowApi {
   ): Promise<RenderResultView> {
     return this.json(
       `/works/${encodeURIComponent(workId)}/renders`,
+      'POST',
+      input,
+      csrfToken,
+      signal,
+    );
+  }
+  createBannerFrame(
+    workId: string,
+    input: BannerFrameInput,
+    csrfToken: string,
+    signal?: AbortSignal,
+  ): Promise<AcceptedMediaView> {
+    return this.json(
+      `/works/${encodeURIComponent(workId)}/banner-frames`,
       'POST',
       input,
       csrfToken,

@@ -81,6 +81,35 @@ test('failed API response cannot be treated as saved', async () => {
   );
 });
 
+test('banner frame request uses the accepted work route and CSRF header', async () => {
+  let observed;
+  const media = {
+    artifact: { id: 'png-1', mediaType: 'image/png' },
+    link: { role: 'image' },
+    reused: false,
+    metadata: { bannerFrame: {} },
+  };
+  const api = new ClipFlowApi(async (path, init) => {
+    observed = { path, init };
+    return Response.json(media);
+  });
+  const result = await api.createBannerFrame(
+    'work /1',
+    {
+      sourceArtifactId: 'video-1',
+      positionMs: 1200,
+      crop: { x: 10, y: 20, width: 640, height: 360 },
+      width: 360,
+      height: 202,
+    },
+    'csrf',
+  );
+  assert.equal(observed.path, '/api/v1/works/work%20%2F1/banner-frames');
+  assert.equal(observed.init.headers['X-CSRF-Token'], 'csrf');
+  assert.equal(JSON.parse(observed.init.body).positionMs, 1200);
+  assert.equal(result.artifact.id, 'png-1');
+});
+
 test('chunked upload resumes missing parts and reports progress', async () => {
   const bytes = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
   let session = {
