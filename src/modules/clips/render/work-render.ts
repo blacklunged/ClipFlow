@@ -45,17 +45,24 @@ import {
   parseInsertSettings,
   resolveInsertTiming,
 } from '../composition/insert-settings.js';
+import {
+  type CompositionLayout,
+  CompositionLayoutError,
+  resolveLayoutWindow,
+  validateCompositionLayout,
+} from '../composition/layout.js';
+import {
+  type ClipLibrary,
+  type ClipVersion,
+  LibraryError,
+  type RegisterAcceptedClipVersionInput,
+} from '../library/library.js';
 import type {
   Mp4QualityChecker,
   Mp4QualityReport,
 } from '../quality/mp4-quality.js';
 import {
-  type ClipLibrary,
-  LibraryError,
-  type ClipVersion,
-  type RegisterAcceptedClipVersionInput,
-} from '../library/library.js';
-import {
+  type BackgroundRenderLayer,
   type BannerRenderLayer,
   type ClipRenderAdapter,
   type InsertRenderLayer,
@@ -70,6 +77,7 @@ export interface RenderParameters {
   endMs: number;
   profile: RenderProfileName;
   captions?: RenderCaptionReference;
+  layout?: CompositionLayout;
   banner?: BannerSettings;
   insertion?: InsertSettings;
 }
@@ -87,6 +95,7 @@ export interface PreparedRenderRequest {
 interface ResolvedRenderRequest extends PreparedRenderRequest {
   source: ArtifactWithLink | null;
   prior: ArtifactWithLink | null;
+  background?: { layer: BackgroundRenderLayer; asset: ArtifactWithLink };
   banner?: { layer: BannerRenderLayer; asset: ArtifactWithLink };
   insertion?: {
     layer: InsertRenderLayer;
@@ -114,6 +123,7 @@ type ErrorCode =
   | 'INVALID_SOURCE'
   | 'INVALID_RANGE'
   | 'INVALID_PROFILE'
+  | 'INVALID_LAYOUT'
   | 'INVALID_IDEMPOTENCY_KEY'
   | 'IDEMPOTENCY_CONFLICT'
   | 'RENDER_BUSY'
@@ -155,6 +165,23 @@ export interface WorkRenderResources {
   markActive(path: string): () => void;
 }
 
+export function parseRenderLayout(
+  value: unknown,
+  profile: RenderProfileName,
+): CompositionLayout | undefined {
+  if (value === undefined) return undefined;
+  try {
+    const layout = validateCompositionLayout(value);
+    const { width, height } = RENDER_PROFILES[profile];
+    resolveLayoutWindow(layout, width, height);
+    return layout;
+  } catch (error) {
+    if (error instanceof CompositionLayoutError)
+      throw new WorkRenderError('INVALID_LAYOUT', undefined, { cause: error });
+    throw error;
+  }
+}
+
 function parseRequest(body: unknown) {
   if (
     body &&
@@ -177,6 +204,7 @@ function parseRequest(body: unknown) {
           'endMs',
           'profile',
           'captions',
+          'layout',
           'banner',
           'insertion',
           'idempotencyKey',
@@ -190,6 +218,7 @@ function parseRequest(body: unknown) {
     endMs,
     profile,
     captions: rawCaptions,
+    layout: rawLayout,
     banner: rawBanner,
     insertion: rawInsertion,
     idempotencyKey,
@@ -244,12 +273,16 @@ function parseRequest(body: unknown) {
       ))
   )
     throw new WorkRenderError('INVALID_IDEMPOTENCY_KEY');
+  const profileName =
+    (profile as RenderProfileName | undefined) ?? 'vertical-1080-v1';
+  const layout = parseRenderLayout(rawLayout, profileName);
   const parameters: RenderParameters = {
     sourceArtifactId,
     startMs,
     endMs,
-    profile: (profile as RenderProfileName | undefined) ?? 'vertical-1080-v1',
+    profile: profileName,
     ...(captions ? { captions } : {}),
+    ...(layout ? { layout } : {}),
     ...(rawBanner != null ? { banner: parseBannerSettings(rawBanner) } : {}),
     ...(rawInsertion != null
       ? { insertion: parseInsertSettings(rawInsertion) }
@@ -268,10 +301,28 @@ function assertSameParameters(
     previous.endMs !== requested.endMs ||
     previous.profile !== requested.profile ||
     !sameCaptionReference(previous.captions, requested.captions) ||
+    !sameLayout(previous.layout, requested.layout) ||
     !isDeepStrictEqual(previous.banner ?? undefined, requested.banner) ||
     !isDeepStrictEqual(previous.insertion ?? undefined, requested.insertion)
   )
     throw new WorkRenderError('IDEMPOTENCY_CONFLICT');
+}
+
+function sameLayout(
+  previous: unknown,
+  requested: CompositionLayout | undefined,
+): boolean {
+  if (previous === undefined || requested === undefined)
+    return previous === requested;
+  try {
+    return (
+      JSON.stringify(validateCompositionLayout(previous)) ===
+      JSON.stringify(requested)
+    );
+  } catch (error) {
+    if (error instanceof CompositionLayoutError) return false;
+    throw error;
+  }
 }
 
 function sameCaptionReference(
@@ -406,27 +457,97 @@ function resolveInsertion(
   };
 }
 
+function resolveLayoutBackground(
+  layout: CompositionLayout | undefined,
+  links: readonly ArtifactWithLink[],
+  outputDurationMs: number,
+): ResolvedRenderRequest['background'] {
+  if (!layout || layout.kind === 'cover') return undefined;
+  const background = layout.background;
+  if (background.kind !== 'image' && background.kind !== 'video')
+    return undefined;
+  const expectedRole = background.kind === 'image' ? 'image' : 'video';
+  const asset = links.find(
+    ({ artifact, link }) =>
+      artifact.id === background.artifactId &&
+      artifact.sha256 === background.sha256 &&
+      link.role === expectedRole &&
+      artifact.mediaType?.startsWith(`${expectedRole}/`),
+  );
+  if (!asset) throw new WorkRenderError('INVALID_LAYOUT');
+  const probe = asset.link.metadata.probe as NormalizedMediaProbe | undefined;
+  const video = primaryVideo(probe);
+  if (!probe || !video) throw new WorkRenderError('INVALID_LAYOUT');
+  if (background.kind === 'image') {
+    if (!video.width || !video.height)
+      throw new WorkRenderError('INVALID_LAYOUT');
+    return {
+      asset,
+      layer: {
+        inputPath: asset.artifact.storageKey,
+        streamIndex: video.index,
+        kind: 'image',
+        fit: background.fit,
+        focusX: background.focusX,
+        focusY: background.focusY,
+      },
+    };
+  }
+
+  const durationMs = video.durationMs ?? probe.durationMs;
+  if (
+    durationMs === null ||
+    !Number.isSafeInteger(durationMs) ||
+    durationMs <= 0 ||
+    background.startMs >= durationMs ||
+    (!background.loop && background.startMs + outputDurationMs > durationMs)
+  )
+    throw new WorkRenderError('INVALID_LAYOUT');
+  return {
+    asset,
+    layer: {
+      inputPath: asset.artifact.storageKey,
+      streamIndex: video.index,
+      kind: 'video',
+      fit: background.fit,
+      focusX: background.focusX,
+      focusY: background.focusY,
+      startMs: background.startMs,
+      loop: background.loop,
+    },
+  };
+}
+
+function editSpecInputFiles(
+  source: ArtifactWithLink,
+  ...assets: Array<ArtifactWithLink | undefined>
+) {
+  const byId = new Map<string, ArtifactWithLink>();
+  for (const asset of [source, ...assets]) {
+    if (asset) byId.set(asset.artifact.id, asset);
+  }
+  return [...byId.values()].map(({ artifact }) => ({
+    id: artifact.id,
+    sha256: artifact.sha256,
+    sizeBytes: artifact.sizeBytes,
+  }));
+}
+
 function insertionEditSpec(
   parameters: RenderParameters,
   source: ArtifactWithLink,
   insertion: NonNullable<ResolvedRenderRequest['insertion']>,
+  background: ResolvedRenderRequest['background'],
 ) {
   const { map } = insertion.layer;
-  const files =
-    source.artifact.id === insertion.asset.artifact.id
-      ? [source]
-      : [source, insertion.asset];
   return validateEditSpecSnapshot({
     schemaVersion: 1,
     kind: 'editSpec',
     sourceArtifactId: source.artifact.id,
     outputDurationMs: map.outputDurationMs,
     profileRef: parameters.profile,
-    inputFiles: files.map(({ artifact }) => ({
-      id: artifact.id,
-      sha256: artifact.sha256,
-      sizeBytes: artifact.sizeBytes,
-    })),
+    inputFiles: editSpecInputFiles(source, insertion.asset, background?.asset),
+    ...(parameters.layout ? { layout: parameters.layout } : {}),
     timeMap: map.spans,
     effects: [
       {
@@ -446,25 +567,19 @@ function bannerEditSpec(
   parameters: RenderParameters,
   source: ArtifactWithLink,
   banner: NonNullable<ResolvedRenderRequest['banner']>,
+  background: ResolvedRenderRequest['background'],
 ) {
   const { startMs, endMs, profile, captions } = parameters;
   const outputDurationMs = endMs - startMs;
   const sourceArtifactId = source.artifact.id;
-  const files =
-    sourceArtifactId === banner.asset.artifact.id
-      ? [source]
-      : [source, banner.asset];
   return validateEditSpecSnapshot({
     schemaVersion: 1,
     kind: 'editSpec',
     sourceArtifactId,
     outputDurationMs,
     profileRef: profile,
-    inputFiles: files.map(({ artifact: { id, sha256, sizeBytes } }) => ({
-      id,
-      sha256,
-      sizeBytes,
-    })),
+    inputFiles: editSpecInputFiles(source, banner.asset, background?.asset),
+    ...(parameters.layout ? { layout: parameters.layout } : {}),
     timeMap: [
       {
         inputFileId: sourceArtifactId,
@@ -485,7 +600,11 @@ function bannerEditSpec(
   });
 }
 
-function basicEditSpec(parameters: RenderParameters, source: ArtifactWithLink) {
+function basicEditSpec(
+  parameters: RenderParameters,
+  source: ArtifactWithLink,
+  background: ResolvedRenderRequest['background'],
+) {
   const { startMs, endMs, profile, captions } = parameters;
   const outputDurationMs = endMs - startMs;
   return validateEditSpecSnapshot({
@@ -494,13 +613,8 @@ function basicEditSpec(parameters: RenderParameters, source: ArtifactWithLink) {
     sourceArtifactId: source.artifact.id,
     outputDurationMs,
     profileRef: profile,
-    inputFiles: [
-      {
-        id: source.artifact.id,
-        sha256: source.artifact.sha256,
-        sizeBytes: source.artifact.sizeBytes,
-      },
-    ],
+    inputFiles: editSpecInputFiles(source, background?.asset),
+    ...(parameters.layout ? { layout: parameters.layout } : {}),
     timeMap: [
       {
         inputFileId: source.artifact.id,
@@ -613,6 +727,7 @@ export class WorkRenderService {
       prior,
       banner,
       insertion,
+      background,
       checkedCaptions,
     } = await this.resolveRequest(workId, actorId, body);
     const producerStepId = options.producerStepId ?? null;
@@ -647,6 +762,7 @@ export class WorkRenderService {
       parameters,
       banner,
       insertion,
+      background,
       checkedCaptions,
       signal,
       producerStepId,
@@ -730,6 +846,12 @@ export class WorkRenderService {
     const insertion = parameters.insertion
       ? resolveInsertion(parameters.insertion, parameters, links)
       : undefined;
+    const background = resolveLayoutBackground(
+      parameters.layout,
+      links,
+      insertion?.layer.map.outputDurationMs ??
+        parameters.endMs - parameters.startMs,
+    );
     let checkedCaptions: string | undefined;
     if (banner && parameters.captions) {
       const exported = await this.exportCaptions(
@@ -763,6 +885,7 @@ export class WorkRenderService {
       prior: null,
       banner,
       insertion,
+      background,
       checkedCaptions,
     };
   }
@@ -786,14 +909,20 @@ export class WorkRenderService {
       typeof renderMetadata.editSpec !== 'object' ||
       Array.isArray(renderMetadata.editSpec)
     ) {
-      const source = (await this.links.list(workId, actorId)).find(
+      const links = await this.links.list(workId, actorId);
+      const source = links.find(
         ({ artifact, link }) =>
           artifact.id === parameters.sourceArtifactId && link.role === 'video',
       );
       if (!source) throw new WorkRenderError('NOT_FOUND');
+      const background = resolveLayoutBackground(
+        parameters.layout,
+        links,
+        parameters.endMs - parameters.startMs,
+      );
       renderMetadata = {
         ...renderMetadata,
-        editSpec: basicEditSpec(parameters, source),
+        editSpec: basicEditSpec(parameters, source, background),
       };
     }
     return {
@@ -907,6 +1036,7 @@ export class WorkRenderService {
     parameters: RenderParameters,
     banner: ResolvedRenderRequest['banner'],
     insertion: ResolvedRenderRequest['insertion'],
+    background: ResolvedRenderRequest['background'],
     checkedCaptions: string | undefined,
     signal?: AbortSignal,
     producerStepId: string | null = null,
@@ -938,10 +1068,10 @@ export class WorkRenderService {
             });
           }
           const editSpec = banner
-            ? bannerEditSpec(parameters, source, banner)
+            ? bannerEditSpec(parameters, source, banner, background)
             : insertion
-              ? insertionEditSpec(parameters, source, insertion)
-              : basicEditSpec(parameters, source);
+              ? insertionEditSpec(parameters, source, insertion, background)
+              : basicEditSpec(parameters, source, background);
           let timing: InsertRenderTiming | undefined;
           try {
             const observed = await this.renderer.render({
@@ -950,6 +1080,8 @@ export class WorkRenderService {
               startMs,
               endMs,
               profile,
+              ...(parameters.layout ? { layout: parameters.layout } : {}),
+              ...(background ? { background: background.layer } : {}),
               ...(subtitlePath ? { subtitlePath } : {}),
               ...(banner ? { banner: banner.layer } : {}),
               ...(insertion ? { insertion: insertion.layer } : {}),

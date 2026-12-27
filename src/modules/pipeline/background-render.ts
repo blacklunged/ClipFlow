@@ -10,6 +10,8 @@ import {
   InsertSettingsError,
   parseInsertSettings,
 } from '../clips/composition/insert-settings.js';
+import { layoutBackgroundArtifactId } from '../clips/composition/layout.js';
+import type { ClipLibrary } from '../clips/library/library.js';
 import {
   RENDER_PROFILES,
   type RenderProfileName,
@@ -17,10 +19,11 @@ import {
 import {
   BannerCaptionOverlapError,
   InsertCaptionBoundaryError,
+  parseRenderLayout,
+  type RenderParameters,
   WorkRenderError,
   type WorkRenderService,
 } from '../clips/render/work-render.js';
-import type { ClipLibrary } from '../clips/library/library.js';
 import { ObjectError } from '../sources/accepted-object.js';
 import { MediaIntakeError } from '../sources/media-intake.js';
 import { MediaValidationError } from '../sources/media-validator.js';
@@ -48,7 +51,8 @@ interface BackgroundRenderPayload {
   startMs: number;
   endMs: number;
   profile: RenderProfileName;
-  captions?: { transcriptId: string; revision: number };
+  captions?: RenderParameters['captions'];
+  layout?: RenderParameters['layout'];
   banner?: BannerSettings;
   insertion?: InsertSettings;
   idempotencyKey: string | null;
@@ -117,7 +121,10 @@ function parseRenderPayload(value: unknown): BackgroundRenderPayload {
     });
   let banner: BannerSettings | undefined;
   let insertion: InsertSettings | undefined;
+  const profile = payload.profile as RenderProfileName;
+  let layout: RenderParameters['layout'];
   try {
+    layout = parseRenderLayout(payload.layout, profile);
     if (payload.banner != null) banner = parseBannerSettings(payload.banner);
     if (payload.insertion != null)
       insertion = parseInsertSettings(payload.insertion);
@@ -126,7 +133,8 @@ function parseRenderPayload(value: unknown): BackgroundRenderPayload {
     if (
       !(
         error instanceof BannerSettingsError ||
-        error instanceof InsertSettingsError
+        error instanceof InsertSettingsError ||
+        (error instanceof WorkRenderError && error.code === 'INVALID_LAYOUT')
       )
     )
       throw error;
@@ -140,8 +148,9 @@ function parseRenderPayload(value: unknown): BackgroundRenderPayload {
     sourceArtifactId: payload.sourceArtifactId.trim(),
     startMs: payload.startMs,
     endMs: payload.endMs,
-    profile: payload.profile as RenderProfileName,
+    profile,
     ...(captions ? { captions } : {}),
+    ...(layout ? { layout } : {}),
     ...(banner ? { banner } : {}),
     ...(insertion ? { insertion } : {}),
     idempotencyKey: payload.idempotencyKey as string | null,
@@ -277,13 +286,7 @@ export class BackgroundRenderService {
     );
     const requestPayload = {
       kind: 'render',
-      sourceArtifactId: parameters.sourceArtifactId,
-      startMs: parameters.startMs,
-      endMs: parameters.endMs,
-      profile: parameters.profile,
-      ...(parameters.captions ? { captions: parameters.captions } : {}),
-      ...(parameters.banner ? { banner: parameters.banner } : {}),
-      ...(parameters.insertion ? { insertion: parameters.insertion } : {}),
+      ...parameters,
       idempotencyKey,
     } satisfies BackgroundRenderPayload;
     const requestFingerprint = createHash('sha256')
@@ -300,6 +303,9 @@ export class BackgroundRenderService {
       inputRefs: [
         ...new Set([
           parameters.sourceArtifactId,
+          ...(layoutBackgroundArtifactId(parameters.layout)
+            ? [layoutBackgroundArtifactId(parameters.layout) as string]
+            : []),
           ...(parameters.banner ? [parameters.banner.material.artifactId] : []),
           ...(parameters.insertion ? [parameters.insertion.artifactId] : []),
         ]),
@@ -352,6 +358,7 @@ export class BackgroundRenderHandler {
           endMs: request.endMs,
           profile: request.profile,
           ...(request.captions ? { captions: request.captions } : {}),
+          ...(request.layout ? { layout: request.layout } : {}),
           ...(request.banner ? { banner: request.banner } : {}),
           ...(request.insertion ? { insertion: request.insertion } : {}),
           idempotencyKey,

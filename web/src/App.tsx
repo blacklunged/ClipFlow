@@ -5,6 +5,13 @@ import {
   resolveInsertTiming,
 } from '../../src/modules/clips/composition/insert-settings.js';
 import {
+  CompositionLayoutError,
+  createDefaultLayout,
+  resolveLayoutWindow,
+  validateCompositionLayout,
+} from '../../src/modules/clips/composition/layout.js';
+import { RENDER_PROFILES } from '../../src/modules/clips/render/clip-renderer.js';
+import {
   type NormalizedMediaProbe,
   primaryVideo,
 } from '../../src/modules/sources/media-probe.js';
@@ -17,6 +24,8 @@ import {
   type InsertSettings,
   type Mp4QualityReport,
   manualStep,
+  type RenderCaptionReference,
+  type RenderInput,
   type RenderProfileName,
   type RenderResultView,
   type S3ImportView,
@@ -30,8 +39,10 @@ import {
   type WorkView,
 } from './api.js';
 import { BannerEditor } from './BannerEditor.js';
-import { type CaptionMatch, captionSceneSeek } from './captions.js';
 import { ClipLibraryPanel } from './ClipLibraryPanel.js';
+import { CompositionEditor } from './CompositionEditor.js';
+import { type CaptionMatch, captionSceneSeek } from './captions.js';
+import type { CompositionVariant } from './composition.js';
 import {
   HighlightEditor,
   type SceneRenderSelection,
@@ -52,6 +63,8 @@ function errorText(error: unknown): string {
 }
 
 function renderErrorText(error: unknown): string {
+  if (error instanceof CompositionLayoutError)
+    return 'Проверьте размер и положение окна компоновки.';
   if (!(error instanceof ApiError)) return errorText(error);
   const payload = error.payload as
     | {
@@ -105,6 +118,8 @@ function renderErrorText(error: unknown): string {
     return insertionFieldError(payload?.field);
   if (error.code === 'BANNER_INSERTION_CONFLICT')
     return 'Баннер несовместим с рекламной вставкой в этой композиции.';
+  if (error.code === 'INVALID_LAYOUT')
+    return 'Проверьте параметры компоновки и фон варианта.';
   return errorText(error);
 }
 
@@ -128,6 +143,10 @@ function insertionFieldError(field: unknown): string {
     default:
       return 'Проверьте параметры вставки и хромакея.';
   }
+}
+
+function captionChoice(reference: RenderCaptionReference): string {
+  return JSON.stringify([reference.transcriptId, reference.revision]);
 }
 
 function clipMetadataText(metadata: Record<string, unknown>): string {
@@ -207,12 +226,23 @@ function RenderForm({
   const [end, setEnd] = useState('40');
   const [profile, setProfile] = useState<RenderProfileName>('vertical-1080-v1');
   const [transcripts, setTranscripts] = useState<TranscriptView[]>([]);
-  const [transcriptId, setTranscriptId] = useState('');
-  const [burnCaptions, setBurnCaptions] = useState(false);
+  const [variants, setVariants] = useState<CompositionVariant[]>(() => [
+    {
+      id: 'initial',
+      name: 'Основной вариант',
+      layout: createDefaultLayout('contain'),
+      selected: true,
+      captions: null,
+    },
+  ]);
+  const [activeVariantId, setActiveVariantId] = useState('initial');
   const [captionLoadError, setCaptionLoadError] = useState('');
   const [pending, setPending] = useState(false);
+  const [progress, setProgress] = useState('');
   const [error, setError] = useState('');
-  const [result, setResult] = useState<RenderResultView | null>(null);
+  const [outputs, setOutputs] = useState<
+    { variantId: string; name: string; render: RenderResultView }[]
+  >([]);
   const [banner, setBanner] = useState<BannerSettings | null>(null);
   const [insertion, setInsertion] = useState<InsertSettings | null>(null);
   const [preview, setPreview] = useState<RenderResultView | null>(null);
@@ -220,9 +250,9 @@ function RenderForm({
   const [previewError, setPreviewError] = useState('');
   const previewVideo = useRef<HTMLVideoElement | null>(null);
   const request = useRef<AbortController | null>(null);
-  const attempts = useRef<
-    Partial<Record<'preview' | 'final', { parameters: string; key: string }>>
-  >({});
+  const attempts = useRef(
+    new Map<string, { parameters: string; key: string }>(),
+  );
   const handledScene = useRef<SceneRenderSelection | undefined>(undefined);
   useEffect(() => {
     if (
@@ -254,14 +284,22 @@ function RenderForm({
   const sourceArtifactId = videos.some(({ artifact }) => artifact.id === source)
     ? source
     : (videos[0]?.artifact.id ?? '');
-  const selectedTranscriptId = transcripts.some(
-    (transcript) => transcript.id === transcriptId,
-  )
-    ? transcriptId
-    : (transcripts[0]?.id ?? '');
-  const selectedTranscript = transcripts.find(
-    (transcript) => transcript.id === selectedTranscriptId,
+  const activeVariant = variants.find(({ id }) => id === activeVariantId);
+  const selectedVariants = variants.filter((variant) => variant.selected);
+  const captionOptions = transcripts.map((transcript) => ({
+    transcriptId: transcript.id,
+    revision: transcript.revision,
+  }));
+  const currentCaptions = activeVariant?.captions;
+  const hasPinnedEdition = Boolean(
+    currentCaptions &&
+      !captionOptions.some(
+        (reference) =>
+          captionChoice(reference) === captionChoice(currentCaptions),
+      ),
   );
+  if (hasPinnedEdition && currentCaptions) captionOptions.push(currentCaptions);
+  const { width: canvasWidth, height: canvasHeight } = RENDER_PROFILES[profile];
   const previewInterval = preview?.metadata.bannerInterval as
     | { startMs: number; endMs: number }
     | undefined;
@@ -287,12 +325,6 @@ function RenderForm({
       .then((list) => {
         if (cancelled) return;
         setTranscripts(list);
-        setTranscriptId((current) =>
-          list.some((transcript) => transcript.id === current)
-            ? current
-            : (list[0]?.id ?? ''),
-        );
-        if (list.length === 0) setBurnCaptions(false);
       })
       .catch((loadError: unknown) => {
         if (!cancelled) setCaptionLoadError(errorText(loadError));
@@ -303,12 +335,16 @@ function RenderForm({
   }, [workId, transcriptRefreshToken]);
 
   async function render(asPreview: boolean): Promise<void> {
-    if (request.current || !sourceArtifactId) return;
-    const mode = asPreview ? 'preview' : 'final';
+    const targets = asPreview
+      ? activeVariant
+        ? [activeVariant]
+        : []
+      : selectedVariants;
+    if (request.current || !sourceArtifactId || targets.length === 0) return;
     const reportError = asPreview ? setPreviewError : setError;
     const setBusy = asPreview ? setPreviewPending : setPending;
     if (asPreview) invalidatePreview();
-    else setResult(null);
+    else setOutputs([]);
     reportError('');
     const startMs = Math.round(Number(start) * 1000);
     const endMs = Math.round(Number(end) * 1000);
@@ -319,10 +355,6 @@ function RenderForm({
       endMs <= startMs
     ) {
       reportError('Укажите границы фрагмента. Конец должен быть позже начала.');
-      return;
-    }
-    if (burnCaptions && !selectedTranscript) {
-      reportError('Выберите импортированную транскрипцию.');
       return;
     }
     if (banner) {
@@ -406,7 +438,10 @@ function RenderForm({
         const video = primaryVideo(probe);
         if (!video || !probe)
           throw new InsertSettingsError('insertion.artifactId');
-        if (settings.captions === 'source' && !burnCaptions)
+        if (
+          settings.captions === 'source' &&
+          targets.some((variant) => !variant.captions)
+        )
           throw new InsertSettingsError('insertion.captions');
         resolveInsertTiming(
           settings,
@@ -426,79 +461,129 @@ function RenderForm({
         return;
       }
     }
-    const captions =
-      burnCaptions && selectedTranscript
-        ? {
-            transcriptId: selectedTranscript.id,
-            revision: selectedTranscript.revision,
-          }
-        : undefined;
-    const input = {
-      sourceArtifactId,
-      startMs,
-      endMs,
-      profile: asPreview ? ('vertical-360-preview' as const) : profile,
-      ...(captions ? { captions } : {}),
-      ...(banner ? { banner } : {}),
-      ...(insertion ? { insertion } : {}),
-    };
-    const parameters = JSON.stringify(input);
-    const previous = attempts.current[mode];
-    const key =
-      previous?.parameters === parameters ? previous.key : crypto.randomUUID();
-    attempts.current[mode] = { parameters, key };
+    const outputProfile = asPreview
+      ? ('vertical-360-preview' as const)
+      : profile;
+    const { width, height } = RENDER_PROFILES[outputProfile];
+    let prepared: {
+      variantId: string;
+      name: string;
+      input: RenderInput;
+    }[];
+    try {
+      prepared = targets.map((variant) => {
+        const checkedLayout = validateCompositionLayout(variant.layout);
+        resolveLayoutWindow(checkedLayout, width, height);
+        return {
+          variantId: variant.id,
+          name: variant.name,
+          input: {
+            sourceArtifactId,
+            startMs,
+            endMs,
+            profile: outputProfile,
+            layout: checkedLayout,
+            ...(variant.captions ? { captions: variant.captions } : {}),
+            ...(banner ? { banner } : {}),
+            ...(insertion ? { insertion } : {}),
+          },
+        };
+      });
+    } catch (validation) {
+      reportError(renderErrorText(validation));
+      return;
+    }
     const abort = new AbortController();
     request.current = abort;
     setBusy(true);
+    let currentName = prepared[0]?.name ?? '';
     try {
-      const { run } = await api.renderClipBackground(
-        workId,
-        { ...input, idempotencyKey: key },
-        csrfToken,
-        { signal: abort.signal },
-      );
-      if (abort.signal.aborted) return;
-      if (run.status !== 'succeeded') {
-        const failureCode =
-          run.steps[0]?.latestAttempt?.failureCode ?? run.status;
-        delete attempts.current[mode];
-        if (failureCode === 'RENDER_QUALITY_CHECK_FAILED')
-          throw new Error('Экспорт не прошёл техническую проверку.');
-        throw new Error(`Рендер завершился с ошибкой ${failureCode}.`);
+      for (const [index, entry] of prepared.entries()) {
+        currentName = entry.name;
+        if (!asPreview)
+          setProgress(
+            `Экспорт ${index + 1} из ${prepared.length} · ${entry.name}`,
+          );
+        const attemptId = `${asPreview ? 'preview' : 'final'}:${entry.variantId}`;
+        const parameters = JSON.stringify(entry.input);
+        const previous = attempts.current.get(attemptId);
+        const key =
+          previous?.parameters === parameters
+            ? previous.key
+            : crypto.randomUUID();
+        attempts.current.set(attemptId, { parameters, key });
+        const { run } = await api.renderClipBackground(
+          workId,
+          { ...entry.input, idempotencyKey: key },
+          csrfToken,
+          { signal: abort.signal },
+        );
+        if (abort.signal.aborted) return;
+        if (run.status !== 'succeeded') {
+          const failureCode =
+            run.steps[0]?.latestAttempt?.failureCode ?? run.status;
+          attempts.current.delete(attemptId);
+          if (failureCode === 'RENDER_QUALITY_CHECK_FAILED')
+            throw new Error('Экспорт не прошёл техническую проверку.');
+          throw new Error(`Рендер завершился с ошибкой ${failureCode}.`);
+        }
+        const resultRef = run.steps[0]?.acceptedResultRef;
+        if (!resultRef)
+          throw new Error('Фоновый экспорт завершён без принятого файла.');
+        const workArtifacts = await api.listArtifacts(workId);
+        if (abort.signal.aborted) return;
+        const accepted = workArtifacts.find(
+          ({ artifact, link }) =>
+            artifact.id === resultRef.id &&
+            link.origin === 'render' &&
+            link.originRef === `render:key:${key}`,
+        );
+        if (!accepted) throw new Error('Принятый MP4 не найден в работе.');
+        const quality = accepted.link.metadata.quality as
+          | Mp4QualityReport
+          | undefined;
+        if (!quality || accepted.link.metadata.profile !== entry.input.profile)
+          throw new Error(
+            'У принятого MP4 отсутствуют данные профиля или проверки.',
+          );
+        if (
+          JSON.stringify(
+            validateCompositionLayout(accepted.link.metadata.layout),
+          ) !== JSON.stringify(entry.input.layout)
+        )
+          throw new Error('Компоновка принятого MP4 отличается от выбранной.');
+        const rendered: RenderResultView = {
+          ...accepted,
+          reused: false,
+          metadata: accepted.link.metadata,
+          profile: entry.input.profile ?? 'vertical-1080-v1',
+          quality,
+        };
+        if (asPreview) setPreview(rendered);
+        else
+          setOutputs((previousOutputs) => [
+            ...previousOutputs.filter(
+              (output) => output.variantId !== entry.variantId,
+            ),
+            {
+              variantId: entry.variantId,
+              name: entry.name,
+              render: rendered,
+            },
+          ]);
+        onAccepted(rendered);
       }
-      const resultRef = run.steps[0]?.acceptedResultRef;
-      if (!resultRef)
-        throw new Error('Фоновый экспорт завершён без принятого файла.');
-      const artifacts = await api.listArtifacts(workId);
-      if (abort.signal.aborted) return;
-      const accepted = artifacts.find(
-        ({ artifact }) => artifact.id === resultRef.id,
-      );
-      if (!accepted) throw new Error('Принятый MP4 не найден в работе.');
-      const savedProfile = accepted.link.metadata.profile as
-        | RenderProfileName
-        | undefined;
-      const quality = accepted.link.metadata.quality as
-        | Mp4QualityReport
-        | undefined;
-      if (!savedProfile || !quality)
-        throw new Error('У принятого MP4 отсутствуют данные проверки.');
-      const rendered: RenderResultView = {
-        ...accepted,
-        reused: false,
-        metadata: accepted.link.metadata,
-        profile: savedProfile,
-        quality,
-      };
-      if (asPreview) setPreview(rendered);
-      else setResult(rendered);
-      onAccepted(rendered);
     } catch (failure) {
       if (abort.signal.aborted) return;
-      reportError(renderErrorText(failure));
+      reportError(
+        [currentName, renderErrorText(failure)].filter(Boolean).join(' · '),
+      );
     } finally {
       request.current = null;
-      if (!abort.signal.aborted) setBusy(false);
+      if (!abort.signal.aborted) {
+        setBusy(false);
+        setProgress('');
+      }
     }
   }
 
@@ -576,38 +661,59 @@ function RenderForm({
           <option value="vertical-1080-v1">Вертикальный 1080 × 1920</option>
           <option value="vertical-360-preview">Вертикальный 360 × 640</option>
         </select>
-        <label htmlFor="render-transcript">Титры для вшивания</label>
-        <select
-          id="render-transcript"
-          value={selectedTranscriptId}
-          disabled={rendering || !burnCaptions || transcripts.length === 0}
-          onChange={(event) => {
-            setTranscriptId(event.target.value);
+        <CompositionEditor
+          variants={variants}
+          onChange={(next) => {
+            setVariants(next);
             invalidatePreview();
           }}
-        >
-          {transcripts.length === 0 && (
-            <option value="">Импортированных транскрипций пока нет</option>
-          )}
-          {transcripts.map((transcript) => (
-            <option key={transcript.id} value={transcript.id}>
-              {transcript.id} · редакция {transcript.revision} · реплик{' '}
-              {transcript.segments.length}
-            </option>
-          ))}
-        </select>
-        <label>
-          <input
-            type="checkbox"
-            checked={burnCaptions}
-            disabled={rendering || transcripts.length === 0}
-            onChange={(event) => {
-              setBurnCaptions(event.target.checked);
-              invalidatePreview();
-            }}
-          />{' '}
-          Вшить выбранные титры в MP4
-        </label>
+          disabled={rendering}
+          canvasWidth={canvasWidth}
+          canvasHeight={canvasHeight}
+          activeVariantId={activeVariantId}
+          onActivate={(id) => {
+            setActiveVariantId(id);
+            invalidatePreview();
+          }}
+          artifacts={artifacts}
+        />
+        {activeVariant && (
+          <>
+            <label htmlFor="render-transcript">
+              Титры для вшивания в активный вариант
+            </label>
+            <select
+              id="render-transcript"
+              value={currentCaptions ? captionChoice(currentCaptions) : ''}
+              disabled={rendering || captionOptions.length === 0}
+              onChange={(event) => {
+                const choice = event.currentTarget.value;
+                const captions =
+                  captionOptions.find(
+                    (reference) => captionChoice(reference) === choice,
+                  ) ?? null;
+                setVariants((current) =>
+                  current.map((variant) =>
+                    variant.id === activeVariant.id
+                      ? { ...variant, captions }
+                      : variant,
+                  ),
+                );
+                invalidatePreview();
+              }}
+            >
+              <option value="">Без титров</option>
+              {captionOptions.map((reference) => (
+                <option
+                  key={captionChoice(reference)}
+                  value={captionChoice(reference)}
+                >
+                  {reference.transcriptId} · редакция {reference.revision}
+                </option>
+              ))}
+            </select>
+          </>
+        )}
         <BannerEditor
           api={api}
           workId={workId}
@@ -676,7 +782,7 @@ function RenderForm({
               ? sceneSelection.leadMs
               : 0
           }
-          captionsEnabled={burnCaptions && Boolean(selectedTranscript)}
+          captionsEnabled={Boolean(currentCaptions)}
           disabled={rendering || banner !== null}
           value={insertion}
           onChange={(next) => {
@@ -722,17 +828,18 @@ function RenderForm({
         <button
           type="submit"
           disabled={
-            rendering ||
-            !sourceArtifactId ||
-            (burnCaptions && !selectedTranscript)
+            rendering || !sourceArtifactId || selectedVariants.length === 0
           }
         >
-          {pending ? 'Экспортируем MP4 в фоне…' : 'Экспортировать MP4'}
+          {pending
+            ? 'Экспортируем MP4 в фоне…'
+            : 'Экспортировать выбранные варианты'}
         </button>
+        {pending && progress && <p role="status">{progress}</p>}
       </form>
       <button
         type="button"
-        disabled={rendering || !sourceArtifactId}
+        disabled={rendering || !sourceArtifactId || !activeVariant}
         onClick={() => void render(true)}
       >
         {previewPending
@@ -829,16 +936,21 @@ function RenderForm({
           {error}
         </p>
       )}
-      {result && (
-        <div aria-live="polite">
-          <RenderQuality quality={result.quality} />
-          <a
-            className="button-link"
-            href={api.artifactContentUrl(result.artifact.id, true)}
-          >
-            Скачать MP4
-          </a>
-        </div>
+      {outputs.length > 0 && (
+        <ul className="artifact-list" aria-live="polite">
+          {outputs.map(({ variantId, name, render }) => (
+            <li className="artifact" key={variantId}>
+              <strong>{name}</strong>
+              <RenderQuality quality={render.quality} />
+              <a
+                className="button-link"
+                href={api.artifactContentUrl(render.artifact.id, true)}
+              >
+                Скачать MP4 · {formatBytes(render.artifact.sizeBytes)}
+              </a>
+            </li>
+          ))}
+        </ul>
       )}
     </>
   );

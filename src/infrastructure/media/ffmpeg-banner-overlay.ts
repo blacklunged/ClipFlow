@@ -82,18 +82,54 @@ export function buildBannerOverlay(
   profile: RenderProfile,
   subtitleFilename?: string,
 ): string {
+  return buildBannerOverlayParts(
+    `[0:v:0]${baseFilter},format=yuv444p[base]`,
+    banner,
+    profile,
+    subtitleFilename,
+    1,
+  );
+}
+
+export function buildBannerOverlayFromLabel(
+  baseLabel: string,
+  banner: BannerRenderLayer,
+  profile: RenderProfile,
+  subtitleFilename?: string,
+  inputIndex = 1,
+): string {
+  if (!/^[a-zA-Z][a-zA-Z0-9_]*$/.test(baseLabel))
+    throw new Error('INVALID_BANNER: baseLabel');
+  return buildBannerOverlayParts(
+    `[${baseLabel}]format=yuv444p[base]`,
+    banner,
+    profile,
+    subtitleFilename,
+    inputIndex,
+  );
+}
+
+function buildBannerOverlayParts(
+  baseSource: string,
+  banner: BannerRenderLayer,
+  profile: RenderProfile,
+  subtitleFilename: string | undefined,
+  inputIndex: number,
+): string {
   validateBannerLayer(banner);
+  if (!Number.isSafeInteger(inputIndex) || inputIndex < 0)
+    throw new Error('INVALID_BANNER: inputIndex');
   const { x, y, width, height } = profileRect(banner, profile);
   const startSeconds = banner.interval.startMs / 1000;
   const endSeconds = banner.interval.endMs / 1000;
   const subtitleFilter = subtitleFilename ? `,ass=${subtitleFilename}` : '';
 
   const layerFilter = banner.video
-    ? `[1:${banner.streamIndex}]setpts=PTS-STARTPTS,trim=start=${banner.video.startMs / 1000}:end=${(banner.video.startMs + (banner.interval.endMs - banner.interval.startMs)) / 1000},setpts=PTS-STARTPTS+${startSeconds}/TB,fps=30,scale=iw*sar:ih,setsar=1,format=yuv444p,chromakey=0x${banner.video.key.color}:${banner.video.key.similarity}:${banner.video.key.blend},scale=${width}:${height}:force_original_aspect_ratio=decrease:flags=lanczos,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black@0,format=yuva444p[banner]`
-    : `[1:${banner.streamIndex}]trim=end_frame=1,setpts=PTS-STARTPTS,scale=${width}:${height}:force_original_aspect_ratio=decrease:flags=lanczos,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black@0,format=yuva444p[banner]`;
+    ? `[${inputIndex}:${banner.streamIndex}]setpts=PTS-STARTPTS,trim=start=${banner.video.startMs / 1000}:end=${(banner.video.startMs + (banner.interval.endMs - banner.interval.startMs)) / 1000},setpts=PTS-STARTPTS+${startSeconds}/TB,fps=30,scale=iw*sar:ih,setsar=1,format=yuv444p,chromakey=0x${banner.video.key.color}:${banner.video.key.similarity}:${banner.video.key.blend},scale=${width}:${height}:force_original_aspect_ratio=decrease:flags=lanczos,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black@0,format=yuva444p[banner]`
+    : `[${inputIndex}:${banner.streamIndex}]trim=end_frame=1,setpts=PTS-STARTPTS,scale=${width}:${height}:force_original_aspect_ratio=decrease:flags=lanczos,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black@0,format=yuva444p[banner]`;
 
   return [
-    `[0:v:0]${baseFilter},format=yuv444p[base]`,
+    baseSource,
     layerFilter,
     `[base][banner]overlay=x=${x}:y=${y}:format=yuv444:alpha=straight:eval=frame:enable='gte(t,${startSeconds})*lt(t,${endSeconds})':eof_action=repeat:shortest=0,format=yuv420p${subtitleFilter}[v]`,
   ].join(';');

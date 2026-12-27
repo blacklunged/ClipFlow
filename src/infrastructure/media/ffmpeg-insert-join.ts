@@ -1,13 +1,20 @@
 import { resolve } from 'node:path';
+import type { CompositionLayout } from '../../modules/clips/composition/layout.js';
 import type {
+  BackgroundRenderLayer,
   InsertRenderLayer,
   RenderProfile,
   RenderRequest,
 } from '../../modules/clips/render/clip-renderer.js';
+import { rotationFilter } from '../../modules/clips/render/clip-renderer.js';
 import type {
   MediaStreamSummary,
   NormalizedMediaProbe,
 } from '../../modules/sources/media-probe.js';
+import {
+  buildBackgroundSegments,
+  buildCanvasSegmentFilters,
+} from './ffmpeg-composition.js';
 import { buildInsertKeyLayerFilter } from './ffmpeg-insert-key.js';
 import {
   buildInsertSegmentCfrFilter,
@@ -24,6 +31,13 @@ export interface InsertJoinPlan {
   entryFrame: number;
   exitFrame: number;
   outputBoundaries: readonly [number, number, number, number];
+}
+
+export interface InsertJoinComposition {
+  layout?: CompositionLayout;
+  background?: BackgroundRenderLayer;
+  backgroundInputIndex?: number;
+  backgroundStream?: MediaStreamSummary;
 }
 
 interface FrameRange {
@@ -202,6 +216,7 @@ export function buildInsertJoinPlan(
   insertionProbe: NormalizedMediaProbe,
   profile: RenderProfile,
   subtitleFilename?: string,
+  composition?: InsertJoinComposition,
 ): InsertJoinPlan {
   const insertion = request.insertion;
   if (!insertion) invalid('missing');
@@ -282,37 +297,144 @@ export function buildInsertJoinPlan(
     videoTrim('insertSource', insertFrames, 'insertSourceCfr'),
     `[insertSourceCfr]${insertVideoAlignment},setpts=N/(30*TB)[insertCfr]`,
     videoTrim('mainAfterSource', mainAfter, 'mainAfterCfr'),
-    buildInsertSegmentSpatialFilter(
-      'mainBeforeCfr',
-      mainVideo,
-      profile,
-      'mainBefore',
-    ),
-    buildInsertSegmentSpatialFilter(
-      'mainAfterCfr',
-      mainVideo,
-      profile,
-      'mainAfter',
-    ),
-    ...(keyedInsertion
-      ? [
-          '[mainBefore]split=2[mainBeforeConcat][pauseSource]',
-          `[pauseSource]trim=start_frame=${mainBefore.count - 1}:end_frame=${mainBefore.count},setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop=${insertOutputFrames - 1},setpts=N/(30*TB),format=yuv444p[pause]`,
-          keyedInsertion.filter,
-          `[pause][insertKey]overlay=x=${keyedInsertion.rect.x}:y=${keyedInsertion.rect.y}:format=yuv444:alpha=straight:shortest=1:eof_action=pass[insertComposite]`,
-          '[mainBeforeConcat][insertComposite][mainAfter]concat=n=3:v=1:a=0[videoConcat]',
-        ]
-      : [
-          buildInsertSegmentSpatialFilter(
-            'insertCfr',
-            insertVideo,
-            profile,
-            'insertVideo',
-          ),
-          '[mainBefore][insertVideo][mainAfter]concat=n=3:v=1:a=0[videoConcat]',
-        ]),
-    '[videoConcat]setpts=N/(30*TB)[videoJoined]',
   ];
+
+  if (composition?.layout) {
+    const layout = composition.layout;
+    let backgroundLabels: Array<string | undefined> = [
+      undefined,
+      undefined,
+      undefined,
+    ];
+    if (
+      layout.kind !== 'cover' &&
+      (layout.background.kind === 'image' || layout.background.kind === 'video')
+    ) {
+      if (
+        !composition.background ||
+        !composition.backgroundStream ||
+        composition.backgroundInputIndex === undefined
+      )
+        invalid('background');
+      const prepared = buildBackgroundSegments(
+        composition.backgroundInputIndex,
+        composition.backgroundStream,
+        composition.background,
+        profile,
+        insertion.map.outputDurationMs,
+        [mainBefore.count, insertOutputFrames, mainAfter.count],
+      );
+      graph.push(...prepared.filters);
+      backgroundLabels = prepared.labels;
+    }
+    const normalizedMain: MediaStreamSummary = {
+      ...mainVideo,
+      rotationDegrees: null,
+      sampleAspectRatio: '1:1',
+    };
+    if (keyedInsertion) {
+      graph.push(
+        `[mainBeforeCfr]scale=iw*sar:ih:flags=lanczos,setsar=1,${rotationFilter(mainVideo.rotationDegrees)}[mainBeforeSpatial]`,
+        '[mainBeforeSpatial]split=2[mainBeforeCanvasSource][mainBeforePauseSource]',
+      );
+      graph.push(
+        ...buildCanvasSegmentFilters({
+          contentLabel: 'mainBeforeCanvasSource',
+          stream: normalizedMain,
+          profile,
+          outputLabel: 'mainBefore',
+          layout,
+          backgroundLabel: backgroundLabels[0],
+        }),
+      );
+      graph.push(
+        `[mainBeforePauseSource]trim=start_frame=${mainBefore.count - 1}:end_frame=${mainBefore.count},setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop=${insertOutputFrames - 1},setpts=N/(30*TB)[pauseRaw]`,
+        ...buildCanvasSegmentFilters({
+          contentLabel: 'pauseRaw',
+          stream: normalizedMain,
+          profile,
+          outputLabel: 'insertCompositeBase',
+          layout,
+          backgroundLabel: backgroundLabels[1],
+        }),
+      );
+    } else {
+      graph.push(
+        ...buildCanvasSegmentFilters({
+          contentLabel: 'mainBeforeCfr',
+          stream: mainVideo,
+          profile,
+          outputLabel: 'mainBefore',
+          layout,
+          backgroundLabel: backgroundLabels[0],
+        }),
+        ...buildCanvasSegmentFilters({
+          contentLabel: 'insertCfr',
+          stream: insertVideo,
+          profile,
+          outputLabel: 'insertVideo',
+          layout,
+          backgroundLabel: backgroundLabels[1],
+        }),
+      );
+    }
+    graph.push(
+      ...buildCanvasSegmentFilters({
+        contentLabel: 'mainAfterCfr',
+        stream: mainVideo,
+        profile,
+        outputLabel: 'mainAfter',
+        layout,
+        backgroundLabel: backgroundLabels[2],
+      }),
+    );
+    if (keyedInsertion) {
+      graph.push(
+        keyedInsertion.filter,
+        `[insertCompositeBase][insertKey]overlay=x=${keyedInsertion.rect.x}:y=${keyedInsertion.rect.y}:format=yuv444:alpha=straight:shortest=1:eof_action=pass[insertComposite]`,
+        '[mainBefore][insertComposite][mainAfter]concat=n=3:v=1:a=0[videoConcat]',
+      );
+    } else {
+      graph.push(
+        '[mainBefore][insertVideo][mainAfter]concat=n=3:v=1:a=0[videoConcat]',
+      );
+    }
+  } else {
+    graph.push(
+      buildInsertSegmentSpatialFilter(
+        'mainBeforeCfr',
+        mainVideo,
+        profile,
+        'mainBefore',
+      ),
+      buildInsertSegmentSpatialFilter(
+        'mainAfterCfr',
+        mainVideo,
+        profile,
+        'mainAfter',
+      ),
+    );
+    if (keyedInsertion) {
+      graph.push(
+        '[mainBefore]split=2[mainBeforeConcat][pauseSource]',
+        `[pauseSource]trim=start_frame=${mainBefore.count - 1}:end_frame=${mainBefore.count},setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop=${insertOutputFrames - 1},setpts=N/(30*TB),format=yuv444p[pause]`,
+        keyedInsertion.filter,
+        `[pause][insertKey]overlay=x=${keyedInsertion.rect.x}:y=${keyedInsertion.rect.y}:format=yuv444:alpha=straight:shortest=1:eof_action=pass[insertComposite]`,
+        '[mainBeforeConcat][insertComposite][mainAfter]concat=n=3:v=1:a=0[videoConcat]',
+      );
+    } else {
+      graph.push(
+        buildInsertSegmentSpatialFilter(
+          'insertCfr',
+          insertVideo,
+          profile,
+          'insertVideo',
+        ),
+        '[mainBefore][insertVideo][mainAfter]concat=n=3:v=1:a=0[videoConcat]',
+      );
+    }
+  }
+  graph.push('[videoConcat]setpts=N/(30*TB)[videoJoined]');
 
   const mainAudio = selectedAudio(mainProbe);
   const insertAudio = selectedAudio(insertionProbe);

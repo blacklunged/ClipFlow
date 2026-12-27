@@ -87,6 +87,20 @@ describe('contract examples', () => {
     parsePipelineStep({ ...examples.pipelineStep, inputRefs: [] });
   });
 
+  it('accepts the optional composition layout in an imported EditSpec', () => {
+    const layout = { kind: 'cover', focusX: 0.25, focusY: 0.5, zoom: 2 };
+    const spec = { ...examples.editSpec, layout };
+    const parsed = parseEditSpec(spec);
+    assert.deepEqual(parsed.layout, layout);
+    assert.notEqual(parsed.layout, layout);
+    assert.throws(
+      () => parseEditSpec({ ...spec, layout: { ...layout, focusX: 1.1 } }),
+      (error: unknown) =>
+        error instanceof ContractError &&
+        error.field === 'editSpec.layout.focusX',
+    );
+  });
+
   it('rejects invalid examples', () => {
     assert.throws(
       () => parseArtifact({ ...examples.artifact, sha256: 'bad' }),

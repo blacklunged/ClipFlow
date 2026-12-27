@@ -1,14 +1,21 @@
 import { access, copyFile, mkdir, mkdtemp, rename, rm } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import {
+  type BackgroundRenderLayer,
   buildAudioFilter,
   buildVideoFilter,
+  buildVideoPrefixFilter,
   type InsertRenderTiming,
   RENDER_PROFILES,
+  type RenderProfile,
   type RenderRequest,
   validateRenderRequest,
 } from '../../modules/clips/render/clip-renderer.js';
-import type { MediaProbe } from '../../modules/sources/media-probe.js';
+import type {
+  MediaProbe,
+  MediaStreamSummary,
+  NormalizedMediaProbe,
+} from '../../modules/sources/media-probe.js';
 import {
   getDefaultMediaResourceManager,
   type MediaResourceManager,
@@ -19,8 +26,13 @@ import {
 } from '../process/temporary-artifacts.js';
 import {
   buildBannerOverlay,
+  buildBannerOverlayFromLabel,
   validateBannerLayer,
 } from './ffmpeg-banner-overlay.js';
+import {
+  buildBackgroundSegments,
+  buildCanvasSegmentFilters,
+} from './ffmpeg-composition.js';
 import {
   type FfmpegExecutionOptions,
   FfmpegExecutor,
@@ -33,6 +45,126 @@ export interface FfmpegRunner {
     args: readonly string[],
     options?: FfmpegExecutionOptions,
   ): Promise<unknown>;
+}
+
+function backgroundInputIndex(request: RenderRequest): number | undefined {
+  if (!request.background) return undefined;
+  return request.banner || request.insertion ? 2 : 1;
+}
+
+function backgroundInputArgs(background: BackgroundRenderLayer): string[] {
+  return [
+    ...(background.kind === 'video' && background.loop
+      ? ['-stream_loop', '-1']
+      : []),
+    ...(background.kind === 'image' ? ['-loop', '1', '-framerate', '30'] : []),
+    '-noautorotate',
+    '-i',
+    resolve(background.inputPath),
+  ];
+}
+
+function selectedStream(
+  probe: NormalizedMediaProbe,
+  streamIndex: number | undefined,
+  missingCode: string,
+): MediaStreamSummary {
+  const stream = probe.streams.find(
+    (candidate) =>
+      candidate.kind === 'video' &&
+      (streamIndex === undefined || candidate.index === streamIndex) &&
+      !candidate.attachedPicture,
+  );
+  if (!stream) throw new Error(missingCode);
+  return stream;
+}
+
+function validateBackgroundDuration(
+  background: BackgroundRenderLayer,
+  stream: MediaStreamSummary,
+  durationMs: number,
+): void {
+  if (background.kind !== 'video' || background.loop) return;
+  const available = stream.durationMs;
+  if (available === null || (background.startMs ?? 0) + durationMs > available)
+    throw new Error('BACKGROUND_VIDEO_TOO_SHORT');
+}
+
+function noInsertionVideoComplex(
+  request: RenderRequest,
+  profile: RenderProfile,
+  video: MediaStreamSummary,
+  backgroundStream: MediaStreamSummary | undefined,
+  subtitleFilename: string | undefined,
+): string {
+  if (!request.layout) {
+    const baseVideoFilter = buildVideoFilter(
+      profile,
+      request.startMs,
+      request.endMs,
+      video,
+    );
+    if (request.banner)
+      return buildBannerOverlay(
+        baseVideoFilter,
+        request.banner,
+        profile,
+        subtitleFilename,
+      );
+    return `[0:${video.index}]${baseVideoFilter}${subtitleFilename ? `,ass=${subtitleFilename}` : ''}[v]`;
+  }
+
+  const durationMs = request.endMs - request.startMs;
+  const outputFrames = Math.max(1, Math.ceil((durationMs * 30) / 1000));
+  const filters: string[] = [];
+  let backgroundLabel: string | undefined;
+  if (
+    request.layout.kind !== 'cover' &&
+    (request.layout.background.kind === 'image' ||
+      request.layout.background.kind === 'video')
+  ) {
+    const inputIndex = backgroundInputIndex(request);
+    if (!request.background || !backgroundStream || inputIndex === undefined)
+      throw new Error('BACKGROUND_STREAM_MISSING');
+    const prepared = buildBackgroundSegments(
+      inputIndex,
+      backgroundStream,
+      request.background,
+      profile,
+      durationMs,
+      [outputFrames],
+    );
+    filters.push(...prepared.filters);
+    backgroundLabel = prepared.labels[0];
+  }
+
+  filters.push(
+    `[0:${video.index}]${buildVideoPrefixFilter(request.startMs, request.endMs, video)},fps=30[mainNormalized]`,
+    ...buildCanvasSegmentFilters({
+      contentLabel: 'mainNormalized',
+      stream: { ...video, rotationDegrees: null, sampleAspectRatio: '1:1' },
+      profile,
+      outputLabel: 'base',
+      layout: request.layout,
+      backgroundLabel,
+    }),
+  );
+  if (request.banner) {
+    filters.push(
+      buildBannerOverlayFromLabel(
+        'base',
+        request.banner,
+        profile,
+        subtitleFilename,
+        1,
+      ),
+    );
+  } else {
+    filters.push(
+      `[base]${subtitleFilename ? `ass=${subtitleFilename},` : ''}format=yuv420p[v]`,
+    );
+  }
+  return filters.join(';');
 }
 
 export class FfmpegClipRenderer {
@@ -55,6 +187,7 @@ export class FfmpegClipRenderer {
     if (request.subtitlePath) await access(request.subtitlePath);
     if (request.banner) await access(request.banner.inputPath);
     if (request.insertion) await access(request.insertion.inputPath);
+    if (request.background) await access(request.background.inputPath);
     return this.resources.run(
       async () => {
         const profile =
@@ -63,10 +196,29 @@ export class FfmpegClipRenderer {
           request.inputPath,
           request.signal,
         );
-        const video = inputProbe.streams.find(
-          (stream) => stream.kind === 'video' && !stream.attachedPicture,
+        const video = selectedStream(
+          inputProbe,
+          undefined,
+          'VIDEO_STREAM_MISSING',
         );
-        if (!video) throw new Error('VIDEO_STREAM_MISSING');
+        let backgroundStream: MediaStreamSummary | undefined;
+        if (request.background) {
+          const backgroundProbe = await this.probe.probe(
+            request.background.inputPath,
+            request.signal,
+          );
+          backgroundStream = selectedStream(
+            backgroundProbe,
+            request.background.streamIndex,
+            'BACKGROUND_VIDEO_STREAM_MISSING',
+          );
+          validateBackgroundDuration(
+            request.background,
+            backgroundStream,
+            request.insertion?.map.outputDurationMs ??
+              request.endMs - request.startMs,
+          );
+        }
         let insertionProbe = inputProbe;
         let insertPlan: ReturnType<typeof buildInsertJoinPlan> | undefined;
         if (request.insertion) {
@@ -83,6 +235,18 @@ export class FfmpegClipRenderer {
             insertionProbe,
             profile,
             request.subtitlePath ? 'captions.ass' : undefined,
+            request.layout
+              ? {
+                  layout: request.layout,
+                  ...(request.background
+                    ? { background: request.background }
+                    : {}),
+                  ...(backgroundInputIndex(request) !== undefined
+                    ? { backgroundInputIndex: backgroundInputIndex(request) }
+                    : {}),
+                  ...(backgroundStream ? { backgroundStream } : {}),
+                }
+              : undefined,
           );
         }
         if (request.banner?.video) {
@@ -133,21 +297,15 @@ export class FfmpegClipRenderer {
           const timeoutMs =
             request.timeoutMs ??
             (profile.name === 'vertical-1080-v1' ? 600000 : 120000);
-          const baseVideoFilter = buildVideoFilter(
-            profile,
-            request.startMs,
-            request.endMs,
-            video,
-          );
-          const videoFilter = request.banner
-            ? buildBannerOverlay(
-                baseVideoFilter,
-                request.banner,
+          const outputVideoFilter = insertPlan
+            ? insertPlan.filterComplex
+            : noInsertionVideoComplex(
+                request,
                 profile,
+                video,
+                backgroundStream,
                 subtitleFilename ?? undefined,
-              )
-            : `[0:v:0]${baseVideoFilter}${subtitleFilename ? `,ass=${subtitleFilename}` : ''}[v]`;
-          const outputVideoFilter = insertPlan?.filterComplex ?? videoFilter;
+              );
           const bannerInputArgs = request.banner
             ? [
                 ...(request.banner.video ? [] : ['-framerate', '30']),
@@ -155,6 +313,12 @@ export class FfmpegClipRenderer {
                 request.banner.inputPath,
               ]
             : [];
+          const backgroundArgs = request.background
+            ? backgroundInputArgs(request.background)
+            : [];
+          const filterComplex = request.insertion
+            ? outputVideoFilter
+            : `${outputVideoFilter};${hasAudio ? `[0:a:0]${buildAudioFilter(request.startMs, request.endMs)}[a]` : `${buildAudioFilter(request.startMs, request.endMs, false)}[a]`}`;
           await this.executor.run(
             [
               '-hide_banner',
@@ -174,13 +338,12 @@ export class FfmpegClipRenderer {
                     resolve(request.insertion.inputPath),
                   ]
                 : []),
+              ...backgroundArgs,
               ...(request.insertion
                 ? ['-filter_threads', '2', '-filter_complex_threads', '2']
                 : []),
               '-filter_complex',
-              request.insertion
-                ? outputVideoFilter
-                : `${videoFilter};${hasAudio ? `[0:a:0]${buildAudioFilter(request.startMs, request.endMs)}[a]` : `${buildAudioFilter(request.startMs, request.endMs, false)}[a]`}`,
+              filterComplex,
               '-map',
               '[v]',
               '-map',

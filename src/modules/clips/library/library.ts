@@ -1137,10 +1137,17 @@ export class ClipLibrary {
       existing = byStep;
     }
     if (existing) {
+      const expectedInputFingerprint =
+        producerStepId === null && existing.producerStepId !== null
+          ? fingerprintRegistrationPayload({
+              ...fingerprintPayload,
+              producerStepId: existing.producerStepId,
+            })
+          : inputFingerprint;
       if (
         existing.linkId !== linkId ||
         existing.snapshotVersion !== SNAPSHOT_VERSION ||
-        existing.inputFingerprint !== inputFingerprint ||
+        existing.inputFingerprint !== expectedInputFingerprint ||
         !isDeepStrictEqual(
           normalizeQuality(existing.snapshot.version.quality),
           quality,

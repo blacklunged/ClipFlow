@@ -3,6 +3,11 @@ import { resolveBannerInterval } from './banner-timing.js';
 import { EditSpecValidationError } from './edit-spec-error.js';
 import { InsertSettingsError, parseInsertSettings } from './insert-settings.js';
 import { buildInsertMap } from './insert-timing.js';
+import {
+  type CompositionLayout,
+  CompositionLayoutError,
+  validateCompositionLayout,
+} from './layout.js';
 
 export { EditSpecValidationError } from './edit-spec-error.js';
 
@@ -49,10 +54,28 @@ function cloneAndFreeze(value: unknown): unknown {
 
 export function validateEditSpecSnapshot(value: unknown): EditSpecSnapshot {
   const spec = record(value, 'editSpec');
+  let layout: CompositionLayout | undefined;
+  if (Object.hasOwn(spec, 'layout')) {
+    try {
+      layout = validateCompositionLayout(spec.layout);
+    } catch (error) {
+      if (error instanceof CompositionLayoutError) {
+        const field =
+          error.field === 'layout'
+            ? 'editSpec.layout'
+            : error.field.startsWith('layout.')
+              ? `editSpec.${error.field}`
+              : `editSpec.layout.${error.field}`;
+        return fail(field);
+      }
+      throw error;
+    }
+  }
   const files = spec.inputFiles;
   if (!Array.isArray(files) || files.length === 0)
     return fail('editSpec.inputFiles');
   const ids = new Set<string>();
+  const fileSha256 = new Map<string, string>();
   for (const [index, item] of files.entries()) {
     const field = `editSpec.inputFiles.${index}`;
     const file = record(item, field);
@@ -67,6 +90,7 @@ export function validateEditSpecSnapshot(value: unknown): EditSpecSnapshot {
     const id = text(file.id, `${field}.id`);
     if (ids.has(id)) return fail(`${field}.id`);
     ids.add(id);
+    fileSha256.set(id, file.sha256 as string);
     if (typeof file.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(file.sha256))
       return fail(`${field}.sha256`);
     if (!Number.isSafeInteger(file.sizeBytes) || (file.sizeBytes as number) < 0)
@@ -77,6 +101,17 @@ export function validateEditSpecSnapshot(value: unknown): EditSpecSnapshot {
     !ids.has(spec.sourceArtifactId)
   )
     return fail('editSpec.sourceArtifactId');
+  if (
+    layout &&
+    layout.kind !== 'cover' &&
+    (layout.background.kind === 'image' || layout.background.kind === 'video')
+  ) {
+    const background = layout.background;
+    if (!ids.has(background.artifactId))
+      return fail('editSpec.layout.background.artifactId');
+    if (fileSha256.get(background.artifactId) !== background.sha256)
+      return fail('editSpec.layout.background.sha256');
+  }
   const duration = ms(spec.outputDurationMs, 'editSpec.outputDurationMs');
   if (duration <= 0) return fail('editSpec.outputDurationMs');
   const map = spec.timeMap;
@@ -184,5 +219,7 @@ export function validateEditSpecSnapshot(value: unknown): EditSpecSnapshot {
       throw error;
     }
   }
-  return cloneAndFreeze(spec) as EditSpecSnapshot;
+  const snapshot = { ...spec };
+  if (layout) snapshot.layout = layout;
+  return cloneAndFreeze(snapshot) as EditSpecSnapshot;
 }

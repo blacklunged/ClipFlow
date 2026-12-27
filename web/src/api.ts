@@ -6,6 +6,7 @@ import type {
   BannerSettings,
 } from '../../src/modules/clips/composition/banner-settings.js';
 import type { InsertSettings } from '../../src/modules/clips/composition/insert-settings.js';
+import type { CompositionLayout } from '../../src/modules/clips/composition/layout.js';
 import type { RenderProfileName } from '../../src/modules/clips/render/clip-renderer.js';
 
 export type {
@@ -259,6 +260,7 @@ export interface RenderInput {
   endMs: number;
   profile?: RenderProfileName;
   captions?: RenderCaptionReference | null;
+  layout?: CompositionLayout;
   banner?: BannerSettings;
   insertion?: InsertSettings;
   idempotencyKey?: string;

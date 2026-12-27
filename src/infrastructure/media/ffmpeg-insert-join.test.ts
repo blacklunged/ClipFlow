@@ -137,6 +137,68 @@ test('builds one global frame target and separate exact-sample audio joins', () 
   );
 });
 
+test('applies a file background to each insertion segment before concatenation', () => {
+  const request = renderRequest('/tmp/main.mp4', '/tmp/ad.mp4');
+  const layout = {
+    kind: 'contain' as const,
+    centerX: 0.5,
+    centerY: 0.5,
+    widthByWidth: 0.82,
+    heightByHeight: 0.82,
+    background: {
+      kind: 'video' as const,
+      artifactId: 'background',
+      sha256: 'a'.repeat(64),
+      fit: 'cover' as const,
+      focusX: 0.5,
+      focusY: 0.5,
+      startMs: 250,
+      loop: true,
+    },
+  };
+  const plan = buildInsertJoinPlan(
+    { ...request, layout },
+    probe,
+    probe,
+    RENDER_PROFILES['vertical-360-preview'],
+    undefined,
+    {
+      layout,
+      background: {
+        inputPath: '/tmp/background.mp4',
+        streamIndex: 0,
+        kind: 'video',
+        fit: 'cover',
+        focusX: 0.5,
+        focusY: 0.5,
+        startMs: 250,
+        loop: true,
+      },
+      backgroundInputIndex: 2,
+      backgroundStream: video,
+    },
+  );
+
+  assert.match(plan.filterComplex, /\[2:0\]scale=.*trim=start=0\.25/s);
+  assert.match(plan.filterComplex, /split=3\[backgroundSource0\]/);
+  assert.match(
+    plan.filterComplex,
+    /\[background0\]\[mainBeforeForeground\]overlay=/,
+  );
+  assert.match(
+    plan.filterComplex,
+    /\[background1\]\[insertVideoForeground\]overlay=/,
+  );
+  assert.match(
+    plan.filterComplex,
+    /\[background2\]\[mainAfterForeground\]overlay=/,
+  );
+  assert.ok(
+    plan.filterComplex.indexOf('[2:0]scale=') <
+      plan.filterComplex.indexOf('[videoConcat]'),
+  );
+});
+
 test('decodes an earlier range independently and rejects a zero-frame span', () => {
   const internal = renderRequest('/tmp/main.mp4', '/tmp/main.mp4', {
     startMs: 0,

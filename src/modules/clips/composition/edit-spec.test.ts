@@ -4,6 +4,12 @@ import {
   EditSpecValidationError,
   validateEditSpecSnapshot,
 } from './edit-spec.js';
+import {
+  CompositionLayoutError,
+  createDefaultLayout,
+  resolveLayoutWindow,
+  validateCompositionLayout,
+} from './layout.js';
 
 const sha256 = '0'.repeat(64);
 const spec = () => ({
@@ -150,5 +156,243 @@ test('binds an insert snapshot to its three computed occurrences', () => {
   assert.throws(
     () => validateEditSpecSnapshot({ ...input, timeMap: shifted }),
     { field: 'editSpec.timeMap.1' },
+  );
+});
+
+test('resolves square geometry on full and scaled 9:16 profiles', () => {
+  const layout = createDefaultLayout('square');
+  assert.deepEqual(resolveLayoutWindow(layout, 1080, 1920), {
+    x: 90,
+    y: 360,
+    width: 900,
+    height: 900,
+  });
+  assert.equal(1920 - (360 + 900), 660);
+  assert.deepEqual(resolveLayoutWindow(layout, 360, 640), {
+    x: 30,
+    y: 120,
+    width: 300,
+    height: 300,
+  });
+});
+
+test('rejects normalized and physical window overflow', () => {
+  assert.throws(
+    () =>
+      validateCompositionLayout({
+        kind: 'square',
+        centerX: 0.5,
+        centerY: 0.9,
+        sizeByWidth: 5 / 6,
+        focusX: 0.5,
+        focusY: 0.5,
+        zoom: 1,
+        background: { kind: 'blur' },
+      }),
+    (error: unknown) =>
+      error instanceof CompositionLayoutError && error.field === 'window',
+  );
+  assert.throws(
+    () =>
+      resolveLayoutWindow(
+        {
+          kind: 'square',
+          centerX: 0.5,
+          centerY: 0.046875,
+          sizeByWidth: 1 / 6,
+          focusX: 0.5,
+          focusY: 0.5,
+          zoom: 1,
+          background: { kind: 'blur' },
+        },
+        1080,
+        1800,
+      ),
+    (error: unknown) =>
+      error instanceof CompositionLayoutError && error.field === 'window',
+  );
+});
+
+test('clamps only even-pixel rounding at a flush canvas edge', () => {
+  const layout = {
+    ...createDefaultLayout('contain'),
+    centerX: 180.5 / 360,
+    centerY: 0.5,
+    widthByWidth: 359 / 360,
+    heightByHeight: 1,
+  };
+  assert.deepEqual(resolveLayoutWindow(layout, 360, 640), {
+    x: 0,
+    y: 0,
+    width: 360,
+    height: 640,
+  });
+});
+
+test('accepts a fractional square flush with the canvas corner', () => {
+  const sizeByWidth = 0.01;
+  const layout = {
+    ...createDefaultLayout('square'),
+    centerX: sizeByWidth / 2,
+    centerY: (sizeByWidth * (9 / 16)) / 2,
+    sizeByWidth,
+  };
+  assert.deepEqual(resolveLayoutWindow(layout, 1080, 1920), {
+    x: 0,
+    y: 0,
+    width: 10,
+    height: 10,
+  });
+});
+
+test('validates and canonicalizes optional layout in an immutable snapshot', () => {
+  const input = {
+    ...spec(),
+    layout: {
+      kind: 'square',
+      centerX: 0.5,
+      centerY: 0.421875,
+      sizeByWidth: 5 / 6,
+      focusX: 0.5,
+      focusY: 0.5,
+      zoom: 1,
+      background: { kind: 'solid', color: '#abcdef' },
+    },
+  };
+  const snapshot = validateEditSpecSnapshot(input);
+  input.layout.background.color = '#000000';
+  assert.equal(
+    (snapshot.layout as { background: { color: string } }).background.color,
+    '#ABCDEF',
+  );
+  assert.throws(
+    () =>
+      validateEditSpecSnapshot({
+        ...spec(),
+        layout: { ...createDefaultLayout('cover'), zoom: 4.1 },
+      }),
+    (error: unknown) =>
+      error instanceof EditSpecValidationError &&
+      error.field === 'editSpec.layout.zoom',
+  );
+  assert.throws(
+    () => validateEditSpecSnapshot({ ...spec(), layout: null }),
+    (error: unknown) =>
+      error instanceof EditSpecValidationError &&
+      error.field === 'editSpec.layout',
+  );
+  assert.equal(validateEditSpecSnapshot(spec()).id, 'edit-1');
+});
+
+test('binds image and video backgrounds to accepted input files', () => {
+  const backgroundSha = 'a'.repeat(64);
+  const imageLayout = validateCompositionLayout({
+    ...createDefaultLayout('contain'),
+    background: {
+      kind: 'image',
+      artifactId: 'background-1',
+      sha256: backgroundSha.toUpperCase(),
+      fit: 'contain',
+      focusX: 0.25,
+      focusY: 0.75,
+    },
+  });
+  if (imageLayout.kind === 'cover') assert.fail('expected contain layout');
+  assert.deepEqual(imageLayout.background, {
+    kind: 'image',
+    artifactId: 'background-1',
+    sha256: backgroundSha,
+    fit: 'contain',
+    focusX: 0.25,
+    focusY: 0.75,
+  });
+
+  const videoLayout = {
+    ...createDefaultLayout('square'),
+    background: {
+      kind: 'video' as const,
+      artifactId: 'background-video-1',
+      sha256: backgroundSha,
+      fit: 'cover' as const,
+      focusX: 0.5,
+      focusY: 0.5,
+      startMs: 1250,
+      loop: false,
+    },
+  };
+  const inputFiles = [
+    ...spec().inputFiles,
+    { id: 'background-1', sha256: backgroundSha, sizeBytes: 20 },
+    { id: 'background-video-1', sha256: backgroundSha, sizeBytes: 30 },
+  ];
+  const snapshot = validateEditSpecSnapshot({
+    ...spec(),
+    inputFiles,
+    layout: videoLayout,
+  });
+  assert.deepEqual(snapshot.layout, videoLayout);
+  assert.throws(
+    () =>
+      validateEditSpecSnapshot({
+        ...spec(),
+        inputFiles: spec().inputFiles,
+        layout: videoLayout,
+      }),
+    (error: unknown) =>
+      error instanceof EditSpecValidationError &&
+      error.field === 'editSpec.layout.background.artifactId',
+  );
+  assert.throws(
+    () =>
+      validateEditSpecSnapshot({
+        ...spec(),
+        inputFiles: [
+          ...spec().inputFiles,
+          { id: 'background-video-1', sha256: 'b'.repeat(64), sizeBytes: 30 },
+        ],
+        layout: videoLayout,
+      }),
+    (error: unknown) =>
+      error instanceof EditSpecValidationError &&
+      error.field === 'editSpec.layout.background.sha256',
+  );
+});
+
+test('rejects invalid image and video background settings', () => {
+  assert.throws(
+    () =>
+      validateCompositionLayout({
+        ...createDefaultLayout('contain'),
+        background: {
+          kind: 'image',
+          artifactId: 'background-1',
+          sha256: 'a'.repeat(64),
+          fit: 'stretch',
+          focusX: 0.5,
+          focusY: 0.5,
+        },
+      }),
+    (error: unknown) =>
+      error instanceof CompositionLayoutError &&
+      error.field === 'background.fit',
+  );
+  assert.throws(
+    () =>
+      validateCompositionLayout({
+        ...createDefaultLayout('contain'),
+        background: {
+          kind: 'video',
+          artifactId: 'background-1',
+          sha256: 'a'.repeat(64),
+          fit: 'cover',
+          focusX: 0.5,
+          focusY: 0.5,
+          startMs: -1,
+          loop: true,
+        },
+      }),
+    (error: unknown) =>
+      error instanceof CompositionLayoutError &&
+      error.field === 'background.startMs',
   );
 });

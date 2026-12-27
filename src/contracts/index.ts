@@ -247,6 +247,7 @@ export function parseEditSpec(value: unknown): RecordValue {
     'inputFiles',
     'timeMap',
     'effects',
+    ...(Object.hasOwn(snapshot, 'layout') ? ['layout'] : []),
   ]);
   string(record.id, 'editSpec.id');
   ref(record.highlightRef, 'editSpec.highlightRef');

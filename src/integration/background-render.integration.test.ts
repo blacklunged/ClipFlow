@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { mkdtemp, readdir, rm } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -21,6 +21,7 @@ import { SqlWorkArtifactRepository } from '../infrastructure/storage/sql-work-ar
 import { ClipLibrary } from '../modules/clips/library/library.js';
 import { Mp4QualityChecker } from '../modules/clips/quality/mp4-quality.js';
 import {
+  WorkRenderError,
   type WorkRenderResources,
   WorkRenderService,
 } from '../modules/clips/render/work-render.js';
@@ -231,6 +232,17 @@ async function acceptSource(
   actorId: string,
   path: string,
 ): Promise<string> {
+  return acceptMedia(runtime, workId, actorId, path, 'video', 'source.mp4');
+}
+
+async function acceptMedia(
+  runtime: RenderRuntime,
+  workId: string,
+  actorId: string,
+  path: string,
+  role: 'video' | 'image',
+  filename: string,
+): Promise<string> {
   const staged = await stageObject(
     createReadStream(path),
     join(runtime.root, 'source-staging'),
@@ -238,13 +250,37 @@ async function acceptSource(
   const accepted = await runtime.intake.accept({
     workId,
     actorId,
-    role: 'video',
+    role,
     origin: 'upload',
     originRef: `source:${randomUUID()}`,
-    filename: 'source.mp4',
+    filename,
     staged,
   });
   return accepted.artifact.id;
+}
+
+async function createImage(root: string): Promise<string> {
+  const path = join(root, `background-${randomUUID()}.png`);
+  await new FfmpegExecutor(
+    'ffmpeg',
+    new MediaResourceManager({
+      minFreeBytes: 0,
+      lockDirectory: join(root, 'image-locks'),
+    }),
+  ).run([
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    '-y',
+    '-f',
+    'lavfi',
+    '-i',
+    'color=c=0x2478c2:s=240x426',
+    '-frames:v',
+    '1',
+    path,
+  ]);
+  return path;
 }
 
 function retryPolicy() {
@@ -377,6 +413,138 @@ test('background render retries after a late failure and keeps one final MP4', {
     );
     assert.ok((versions[0]?.snapshot.inputs ?? []).length > 0);
     assert.equal(versions[0]?.snapshot.captions, null);
+  } finally {
+    await db.end();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('render resolves image and video backgrounds from accepted work artifacts', {
+  skip: !databaseUrl,
+  timeout: 120_000,
+}, async () => {
+  if (!databaseUrl) throw new Error('TEST_DATABASE_URL required');
+  const db = postgres(databaseUrl);
+  const root = await mkdtemp(join(tmpdir(), 'clipflow-background-artifacts-'));
+  try {
+    const runtime = await createRuntime(db, root);
+    const workId = `work-${randomUUID()}`;
+    const actorId = 'operator-1';
+    await runtime.works.create(workId, 'Background artifacts', actorId);
+    const sourceArtifactId = await acceptSource(
+      runtime,
+      workId,
+      actorId,
+      await createSource(root, 2),
+    );
+    const backgroundArtifactId = await acceptMedia(
+      runtime,
+      workId,
+      actorId,
+      await createImage(root),
+      'image',
+      'background.png',
+    );
+    const links = await runtime.links.list(workId, actorId);
+    const source = links.find(
+      ({ artifact }) => artifact.id === sourceArtifactId,
+    );
+    const image = links.find(
+      ({ artifact }) => artifact.id === backgroundArtifactId,
+    );
+    assert.ok(source);
+    assert.ok(image);
+
+    const imageLayout = {
+      kind: 'contain' as const,
+      centerX: 0.5,
+      centerY: 0.5,
+      widthByWidth: 0.82,
+      heightByHeight: 0.82,
+      background: {
+        kind: 'image' as const,
+        artifactId: image.artifact.id,
+        sha256: image.artifact.sha256,
+        fit: 'contain' as const,
+        focusX: 0.25,
+        focusY: 0.75,
+      },
+    };
+    const rendered = await runtime.renders.render(workId, actorId, {
+      sourceArtifactId,
+      startMs: 0,
+      endMs: 500,
+      profile: 'vertical-360-preview',
+      layout: imageLayout,
+    });
+    assert.deepEqual(rendered.metadata.layout, imageLayout);
+    const editSpec = rendered.metadata.editSpec as {
+      inputFiles?: Array<{ id: string }>;
+    };
+    assert.deepEqual(
+      editSpec.inputFiles?.map(({ id }) => id).sort(),
+      [sourceArtifactId, backgroundArtifactId].sort(),
+    );
+
+    const videoLayout = {
+      ...imageLayout,
+      background: {
+        kind: 'video' as const,
+        artifactId: source.artifact.id,
+        sha256: source.artifact.sha256,
+        fit: 'cover' as const,
+        focusX: 0.5,
+        focusY: 0.5,
+        startMs: 100,
+        loop: false,
+      },
+    };
+    const videoRendered = await runtime.renders.render(workId, actorId, {
+      sourceArtifactId,
+      startMs: 0,
+      endMs: 500,
+      profile: 'vertical-360-preview',
+      layout: videoLayout,
+    });
+    assert.deepEqual(videoRendered.metadata.layout, videoLayout);
+
+    await assert.rejects(
+      () =>
+        runtime.renders.render(workId, actorId, {
+          sourceArtifactId,
+          startMs: 0,
+          endMs: 500,
+          profile: 'vertical-360-preview',
+          layout: {
+            ...imageLayout,
+            background: {
+              ...imageLayout.background,
+              sha256: 'f'.repeat(64),
+            },
+          },
+        }),
+      (error: unknown) =>
+        error instanceof WorkRenderError && error.code === 'INVALID_LAYOUT',
+    );
+    await assert.rejects(
+      () =>
+        runtime.renders.render(workId, actorId, {
+          sourceArtifactId,
+          startMs: 0,
+          endMs: 500,
+          profile: 'vertical-360-preview',
+          layout: {
+            ...imageLayout,
+            background: {
+              ...imageLayout.background,
+              artifactId: source.artifact.id,
+              sha256: source.artifact.sha256,
+            },
+          },
+        }),
+      (error: unknown) =>
+        error instanceof WorkRenderError && error.code === 'INVALID_LAYOUT',
+    );
   } finally {
     await db.end();
     await rm(root, { recursive: true, force: true });

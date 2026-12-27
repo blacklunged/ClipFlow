@@ -8,6 +8,10 @@ import { runBoundedProcess } from '../infrastructure/process/bounded-process.js'
 import type { BannerSettings } from '../modules/clips/composition/banner-settings.js';
 import type { InsertSettings } from '../modules/clips/composition/insert-settings.js';
 import type { InsertSpan } from '../modules/clips/composition/insert-timing.js';
+import {
+  type CompositionLayout,
+  createDefaultLayout,
+} from '../modules/clips/composition/layout.js';
 
 const base = process.env.TEST_API_URL;
 const token = process.env.TEST_OPERATOR_TOKEN;
@@ -489,6 +493,208 @@ async function withRenderWork(
     await rm(directory, { recursive: true, force: true });
   }
 }
+
+test('layout variants persist canonically and are bound to render idempotency', {
+  skip: !base || !token || !fixture,
+  timeout: 240_000,
+}, async () => {
+  await withRenderWork(fixture, async ({ post, session, sourceId, workId }) => {
+    if (!base) throw new Error('API settings required');
+    const input = {
+      sourceArtifactId: sourceId,
+      startMs: 0,
+      endMs: 1_000,
+      profile: 'vertical-360-preview',
+    };
+    const contain = {
+      kind: 'contain' as const,
+      centerX: 0.5,
+      centerY: 0.5,
+      widthByWidth: 0.72,
+      heightByHeight: 0.72,
+      background: { kind: 'solid', color: '#12ab34' },
+    } satisfies CompositionLayout;
+    const layouts: CompositionLayout[] = [
+      { kind: 'cover', zoom: 1.8, focusX: 0.63, focusY: 0.5 },
+      contain,
+      createDefaultLayout('square'),
+      createDefaultLayout('circle'),
+    ];
+    const artifactPath = `${base}/api/v1/artifacts`;
+    const listArtifacts = async (): Promise<unknown[]> => {
+      const response = await expectStatus(
+        await fetch(`${base}/api/v1/works/${workId}/artifacts`, {
+          headers: session.cookieHeaders,
+        }),
+        200,
+        'list work artifacts',
+      );
+      return (await response.json()) as unknown[];
+    };
+    const initialArtifactCount = (await listArtifacts()).length;
+    const variants: Array<{
+      runId: string;
+      id: string;
+      sha256: string;
+    }> = [];
+
+    for (const [index, layout] of layouts.entries()) {
+      const idempotencyKey = `api-a10-layout-${index + 1}`;
+      const acceptedResponse = await expectStatus(
+        await post('renders', { ...input, idempotencyKey, layout }, true),
+        202,
+        `accept layout variant ${index + 1}`,
+      );
+      const accepted = (await acceptedResponse.json()) as {
+        runId: string;
+        statusUrl: string;
+      };
+      let run: BannerRun | undefined;
+      const deadline = Date.now() + Math.max(timeoutMs, 90_000);
+      while (Date.now() < deadline) {
+        const response = await expectStatus(
+          await fetch(`${base}${accepted.statusUrl}`, {
+            headers: session.cookieHeaders,
+          }),
+          200,
+          `read layout variant ${index + 1}`,
+        );
+        run = (await response.json()) as BannerRun;
+        if (['succeeded', 'failed', 'cancelled'].includes(run.status)) break;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      assert.equal(
+        run?.status,
+        'succeeded',
+        `layout variant ${index + 1} failed: ${JSON.stringify(run)}`,
+      );
+      const ref = run?.steps[0]?.acceptedResultRef;
+      assert.ok(ref);
+      const artifactResponse = await expectStatus(
+        await fetch(`${artifactPath}/${ref.id}`, {
+          headers: session.cookieHeaders,
+        }),
+        200,
+        `read layout artifact ${index + 1}`,
+      );
+      const artifact = (await artifactResponse.json()) as {
+        sha256: string;
+        link: {
+          metadata: {
+            layout?: unknown;
+            quality?: { passed?: boolean };
+            boundaries?: { durationMs?: number };
+            captions?: unknown;
+          };
+        };
+      };
+      const expected =
+        layout.kind === 'contain' && layout.background.kind === 'solid'
+          ? {
+              ...layout,
+              background: {
+                ...layout.background,
+                color: layout.background.color.toUpperCase(),
+              },
+            }
+          : layout;
+      assert.deepEqual(artifact.link.metadata.layout, expected);
+      assert.equal(artifact.link.metadata.quality?.passed, true);
+      assert.equal(artifact.link.metadata.boundaries?.durationMs, 1_000);
+      assert.equal(artifact.link.metadata.captions, undefined);
+      variants.push({ runId: accepted.runId, ...ref, sha256: artifact.sha256 });
+    }
+
+    assert.equal(new Set(variants.map(({ id }) => id)).size, layouts.length);
+    assert.equal(
+      new Set(variants.map(({ sha256 }) => sha256)).size,
+      layouts.length,
+    );
+    assert.equal(
+      (await listArtifacts()).length,
+      initialArtifactCount + layouts.length,
+    );
+
+    const equivalentContain = {
+      background: { color: '#12AB34', kind: 'solid' as const },
+      heightByHeight: 0.72,
+      kind: 'contain' as const,
+      centerY: 0.5,
+      centerX: 0.5,
+      widthByWidth: 0.72,
+    };
+    const repeated = await expectStatus(
+      await post(
+        'renders',
+        {
+          ...input,
+          idempotencyKey: 'api-a10-layout-2',
+          layout: equivalentContain,
+        },
+        true,
+      ),
+      202,
+      'reuse canonical layout variant',
+    );
+    assert.equal(
+      ((await repeated.json()) as { runId: string }).runId,
+      variants[1]?.runId,
+    );
+    const synchronous = await expectStatus(
+      await post('renders', {
+        ...input,
+        idempotencyKey: 'api-a10-layout-2',
+        layout: equivalentContain,
+      }),
+      201,
+      'reuse layout variant synchronously',
+    );
+    assert.equal(
+      ((await synchronous.json()) as { artifact: { id: string } }).artifact.id,
+      variants[1]?.id,
+    );
+
+    const conflict = await expectStatus(
+      await post(
+        'renders',
+        {
+          ...input,
+          idempotencyKey: 'api-a10-layout-2',
+          layout: { ...contain, centerX: 0.48 },
+        },
+        true,
+      ),
+      409,
+      'reject changed layout with the same key',
+    );
+    assert.equal(
+      ((await conflict.json()) as { code?: string }).code,
+      'IDEMPOTENCY_CONFLICT',
+    );
+
+    const invalid = await expectStatus(
+      await post(
+        'renders',
+        {
+          ...input,
+          idempotencyKey: 'api-a10-invalid-layout',
+          layout: { ...createDefaultLayout('square'), centerX: 0 },
+        },
+        true,
+      ),
+      400,
+      'reject out-of-canvas layout before queue',
+    );
+    assert.equal(
+      ((await invalid.json()) as { code?: string }).code,
+      'INVALID_LAYOUT',
+    );
+    assert.equal(
+      (await listArtifacts()).length,
+      initialArtifactCount + layouts.length,
+    );
+  });
+});
 
 async function readBannerPixel(
   path: string,
