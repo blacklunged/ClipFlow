@@ -1,16 +1,14 @@
+import { BANNER_CANVAS } from '../../modules/clips/composition/banner-settings.js';
 import type {
   BannerRenderLayer,
   RenderProfile,
 } from '../../modules/clips/render/clip-renderer.js';
 
-const BANNER_CANVAS_WIDTH = 1080;
-const BANNER_CANVAS_HEIGHT = 1920;
-
 function finiteInteger(value: number, minimum: number): boolean {
   return Number.isSafeInteger(value) && value >= minimum;
 }
 
-export function validatePngBannerLayer(banner: BannerRenderLayer): void {
+export function validateBannerLayer(banner: BannerRenderLayer): void {
   if (!banner.inputPath.trim() || banner.inputPath.includes('\0'))
     throw new Error('INVALID_BANNER: inputPath');
   if (!finiteInteger(banner.streamIndex, 0))
@@ -27,8 +25,8 @@ export function validatePngBannerLayer(banner: BannerRenderLayer): void {
     !finiteInteger(y, 0) ||
     !finiteInteger(width, 1) ||
     !finiteInteger(height, 1) ||
-    x + width > BANNER_CANVAS_WIDTH ||
-    y + height > BANNER_CANVAS_HEIGHT
+    x + width > BANNER_CANVAS.width ||
+    y + height > BANNER_CANVAS.height
   )
     throw new Error('INVALID_BANNER: rect');
   if (banner.video !== undefined) {
@@ -55,18 +53,20 @@ function profileRect(
   banner: BannerRenderLayer,
   profile: RenderProfile,
 ): { x: number; y: number; width: number; height: number } {
-  const left = Math.round(
-    (banner.rect.x * profile.width) / BANNER_CANVAS_WIDTH,
+  const left = Math.min(
+    profile.width - 1,
+    Math.round((banner.rect.x * profile.width) / BANNER_CANVAS.width),
   );
-  const top = Math.round(
-    (banner.rect.y * profile.height) / BANNER_CANVAS_HEIGHT,
+  const top = Math.min(
+    profile.height - 1,
+    Math.round((banner.rect.y * profile.height) / BANNER_CANVAS.height),
   );
   const right = Math.round(
-    ((banner.rect.x + banner.rect.width) * profile.width) / BANNER_CANVAS_WIDTH,
+    ((banner.rect.x + banner.rect.width) * profile.width) / BANNER_CANVAS.width,
   );
   const bottom = Math.round(
     ((banner.rect.y + banner.rect.height) * profile.height) /
-      BANNER_CANVAS_HEIGHT,
+      BANNER_CANVAS.height,
   );
   return {
     x: left,
@@ -76,13 +76,13 @@ function profileRect(
   };
 }
 
-export function buildPngBannerOverlay(
+export function buildBannerOverlay(
   baseFilter: string,
   banner: BannerRenderLayer,
   profile: RenderProfile,
   subtitleFilename?: string,
 ): string {
-  validatePngBannerLayer(banner);
+  validateBannerLayer(banner);
   const { x, y, width, height } = profileRect(banner, profile);
   const startSeconds = banner.interval.startMs / 1000;
   const endSeconds = banner.interval.endMs / 1000;

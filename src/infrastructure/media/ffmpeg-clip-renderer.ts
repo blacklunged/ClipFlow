@@ -17,8 +17,8 @@ import {
   markTemporaryPathActive,
 } from '../process/temporary-artifacts.js';
 import {
-  buildPngBannerOverlay,
-  validatePngBannerLayer,
+  buildBannerOverlay,
+  validateBannerLayer,
 } from './ffmpeg-banner-overlay.js';
 import {
   type FfmpegExecutionOptions,
@@ -42,7 +42,11 @@ export class FfmpegClipRenderer {
 
   async render(request: RenderRequest): Promise<void> {
     validateRenderRequest(request);
-    if (request.banner) validatePngBannerLayer(request.banner);
+    if (request.banner) {
+      validateBannerLayer(request.banner);
+      if (request.banner.interval.endMs > request.endMs - request.startMs)
+        throw new Error('INVALID_BANNER: interval');
+    }
     await access(request.inputPath);
     if (request.subtitlePath) await access(request.subtitlePath);
     if (request.banner) await access(request.banner.inputPath);
@@ -113,7 +117,7 @@ export class FfmpegClipRenderer {
             video,
           );
           const videoFilter = request.banner
-            ? buildPngBannerOverlay(
+            ? buildBannerOverlay(
                 baseVideoFilter,
                 request.banner,
                 profile,

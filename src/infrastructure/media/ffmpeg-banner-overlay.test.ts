@@ -5,13 +5,13 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { RENDER_PROFILES } from '../../modules/clips/render/clip-renderer.js';
 import { runBoundedProcess } from '../process/bounded-process.js';
-import { buildPngBannerOverlay } from './ffmpeg-banner-overlay.js';
+import { buildBannerOverlay } from './ffmpeg-banner-overlay.js';
 import { FfmpegClipRenderer } from './ffmpeg-clip-renderer.js';
 import { FfmpegExecutor } from './ffmpeg-executor.js';
 import { FfprobeMediaProbe } from './ffprobe-media-probe.js';
 
 test('builds half-open PNG and keyed-video overlays before ASS', () => {
-  const graph = buildPngBannerOverlay(
+  const graph = buildBannerOverlay(
     'trim=start=0:end=1,fps=30',
     {
       inputPath: '/tmp/banner.png',
@@ -27,7 +27,7 @@ test('builds half-open PNG and keyed-video overlays before ASS', () => {
   assert.match(graph, /format=yuv444:alpha=straight/);
   assert.match(graph, /format=yuv420p,ass=captions\.ass\[v\]/);
   assert.match(graph, /scale=100:101:force_original_aspect_ratio=decrease/);
-  const keyedGraph = buildPngBannerOverlay(
+  const keyedGraph = buildBannerOverlay(
     'null',
     {
       inputPath: '/tmp/banner.mp4',
@@ -50,7 +50,7 @@ test('builds half-open PNG and keyed-video overlays before ASS', () => {
   assert.match(keyedGraph, /overlay=x=0:y=0/);
   assert.match(keyedGraph, /gte\(t,0\.2\)\*lt\(t,0\.9\)/);
   assert.match(
-    buildPngBannerOverlay(
+    buildBannerOverlay(
       'null',
       {
         inputPath: '/tmp/banner.png',
@@ -68,7 +68,7 @@ test('builds half-open PNG and keyed-video overlays before ASS', () => {
   );
   assert.throws(
     () =>
-      buildPngBannerOverlay(
+      buildBannerOverlay(
         'null',
         {
           inputPath: '/tmp/banner.png',
@@ -87,7 +87,7 @@ test('builds half-open PNG and keyed-video overlays before ASS', () => {
   ]) {
     assert.throws(
       () =>
-        buildPngBannerOverlay(
+        buildBannerOverlay(
           'null',
           {
             inputPath: '/tmp/banner.mp4',
