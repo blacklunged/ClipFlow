@@ -70,6 +70,7 @@ import {
 } from './infrastructure/process/temporary-artifacts.js';
 import { S3ObjectClient } from './infrastructure/storage/s3-object-client.js';
 import { SqlArtifactRegistry } from './infrastructure/storage/sql-artifact-registry.js';
+import { SqlCaptionWords } from './infrastructure/storage/sql-caption-words.js';
 import { SqlHighlightRepository } from './infrastructure/storage/sql-highlight-repository.js';
 import { SqlHighlightSourceCatalog } from './infrastructure/storage/sql-highlight-source-catalog.js';
 import {
@@ -91,9 +92,11 @@ import {
   BannerFrameService,
 } from './modules/clips/composition/banner-frame.js';
 import { BannerSettingsError } from './modules/clips/composition/banner-settings.js';
+import { InsertSettingsError } from './modules/clips/composition/insert-settings.js';
 import { Mp4QualityChecker } from './modules/clips/quality/mp4-quality.js';
 import {
   BannerCaptionOverlapError,
+  InsertCaptionBoundaryError,
   WorkRenderError,
   WorkRenderService,
 } from './modules/clips/render/work-render.js';
@@ -187,6 +190,12 @@ import { RecognitionError } from './modules/transcription/recognition-types.js';
 import { TranscriptionService } from './modules/transcription/service.js';
 
 function mapDomainError(error: unknown): never {
+  if (error instanceof InsertSettingsError)
+    throw new UnprocessableEntityException({
+      message: error.code,
+      code: error.code,
+      field: error.field,
+    });
   if (error instanceof BannerSettingsError)
     throw new BadRequestException({
       message: error.code,
@@ -195,7 +204,10 @@ function mapDomainError(error: unknown): never {
     });
   if (error instanceof BannerFrameNotFound)
     throw new NotFoundException(error.message);
-  if (error instanceof BannerCaptionOverlapError)
+  if (
+    error instanceof BannerCaptionOverlapError ||
+    error instanceof InsertCaptionBoundaryError
+  )
     throw new UnprocessableEntityException({
       message: error.code,
       code: error.code,
@@ -2024,7 +2036,12 @@ async function bootstrap(): Promise<void> {
     works,
     highlightSources,
   );
-  const transcripts = new TranscriptionService(works, links);
+  const transcripts = new TranscriptionService(
+    works,
+    links,
+    undefined,
+    new SqlCaptionWords(db),
+  );
   const runs = new PipelineRunService(db);
   const recognition = new BackgroundRecognitionService(
     runs,

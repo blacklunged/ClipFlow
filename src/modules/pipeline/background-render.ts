@@ -6,11 +6,17 @@ import {
   parseBannerSettings,
 } from '../clips/composition/banner-settings.js';
 import {
+  type InsertSettings,
+  InsertSettingsError,
+  parseInsertSettings,
+} from '../clips/composition/insert-settings.js';
+import {
   RENDER_PROFILES,
   type RenderProfileName,
 } from '../clips/render/clip-renderer.js';
 import {
   BannerCaptionOverlapError,
+  InsertCaptionBoundaryError,
   WorkRenderError,
   type WorkRenderService,
 } from '../clips/render/work-render.js';
@@ -42,6 +48,7 @@ interface BackgroundRenderPayload {
   profile: RenderProfileName;
   captions?: { transcriptId: string; revision: number };
   banner?: BannerSettings;
+  insertion?: InsertSettings;
   idempotencyKey: string | null;
 }
 
@@ -107,16 +114,24 @@ function parseRenderPayload(value: unknown): BackgroundRenderPayload {
       code: 'INVALID_RENDER_REQUEST',
     });
   let banner: BannerSettings | undefined;
-  if (payload.banner != null) {
-    try {
-      banner = parseBannerSettings(payload.banner);
-    } catch (error) {
-      if (!(error instanceof BannerSettingsError)) throw error;
-      throw new PipelineExecutionError({
-        category: 'permanent',
-        code: 'INVALID_RENDER_REQUEST',
-      });
-    }
+  let insertion: InsertSettings | undefined;
+  try {
+    if (payload.banner != null) banner = parseBannerSettings(payload.banner);
+    if (payload.insertion != null)
+      insertion = parseInsertSettings(payload.insertion);
+    if (banner && insertion) throw new InsertSettingsError('insertion');
+  } catch (error) {
+    if (
+      !(
+        error instanceof BannerSettingsError ||
+        error instanceof InsertSettingsError
+      )
+    )
+      throw error;
+    throw new PipelineExecutionError({
+      category: 'permanent',
+      code: 'INVALID_RENDER_REQUEST',
+    });
   }
   return {
     kind: 'render',
@@ -126,6 +141,7 @@ function parseRenderPayload(value: unknown): BackgroundRenderPayload {
     profile: payload.profile as RenderProfileName,
     ...(captions ? { captions } : {}),
     ...(banner ? { banner } : {}),
+    ...(insertion ? { insertion } : {}),
     idempotencyKey: payload.idempotencyKey as string | null,
   };
 }
@@ -152,6 +168,8 @@ function classifyRenderFailure(error: unknown): PipelineFailureReport {
   for (const current of errorCauseChain(error)) {
     if (
       current instanceof BannerSettingsError ||
+      current instanceof InsertSettingsError ||
+      current instanceof InsertCaptionBoundaryError ||
       current instanceof BannerCaptionOverlapError
     )
       return { category: 'validation', code: `RENDER_${current.code}` };
@@ -263,6 +281,7 @@ export class BackgroundRenderService {
       profile: parameters.profile,
       ...(parameters.captions ? { captions: parameters.captions } : {}),
       ...(parameters.banner ? { banner: parameters.banner } : {}),
+      ...(parameters.insertion ? { insertion: parameters.insertion } : {}),
       idempotencyKey,
     } satisfies BackgroundRenderPayload;
     const requestFingerprint = createHash('sha256')
@@ -280,6 +299,7 @@ export class BackgroundRenderService {
         ...new Set([
           parameters.sourceArtifactId,
           ...(parameters.banner ? [parameters.banner.material.artifactId] : []),
+          ...(parameters.insertion ? [parameters.insertion.artifactId] : []),
         ]),
       ].map((id) => ({ id, revision: 1 })),
     });
@@ -327,6 +347,7 @@ export class BackgroundRenderHandler {
           profile: request.profile,
           ...(request.captions ? { captions: request.captions } : {}),
           ...(request.banner ? { banner: request.banner } : {}),
+          ...(request.insertion ? { insertion: request.insertion } : {}),
           idempotencyKey,
         },
         context.signal,
