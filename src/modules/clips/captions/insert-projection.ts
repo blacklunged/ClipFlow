@@ -1,24 +1,20 @@
+import type {
+  TrustedCaptionCueWords,
+  TrustedCaptionWord,
+} from '../../transcription/caption-words.js';
 import type { TranscriptSegment } from '../../transcription/importers.js';
 import type { InsertMap, InsertSpan } from '../composition/insert-timing.js';
-
-export interface TrustedCaptionWord {
-  startMs: number;
-  endMs: number;
-  text: string;
-}
-
-export interface TrustedCaptionWords {
-  cueIndex: number;
-  words: readonly TrustedCaptionWord[];
-}
 
 export interface InsertCaptionConflict {
   cueIndex: number;
   role: InsertSpan['role'];
-  reason: 'CUE_STRADDLES_CUT' | 'CUE_STRADDLES_INSERT_BOUNDARY';
+  reason: 'UNTRUSTED_BOUNDARY' | 'BOUNDARY_INSIDE_WORD';
   boundarySourceMs: number;
   cueStartMs: number;
   cueEndMs: number;
+  suggestedAction: 'use_lead' | 'find_pause_or_manual_edit';
+  affectedWord?: TrustedCaptionWord;
+  suggestedLeadMs?: number;
 }
 
 export interface InsertCaptionProjection {
@@ -51,145 +47,210 @@ function projectIntoSpan(
   };
 }
 
-function trustedWordsForCue(
-  trustedWords: readonly TrustedCaptionWords[],
+function joinWordText(words: readonly TrustedCaptionWord[]): string {
+  let text = '';
+  for (const word of words) {
+    const token = normalizeText(word.text);
+    if (!token) continue;
+    const attachesLeft = /^[,.;:!?…%)\]}»]/u.test(token);
+    text += `${text && !attachesLeft ? ' ' : ''}${token}`;
+  }
+  return text;
+}
+
+function projectTrustedWords(
+  words: readonly TrustedCaptionWord[],
+  span: InsertSpan,
+): TranscriptSegment | undefined {
+  const contained = words
+    .filter(
+      (word) =>
+        word.startMs >= span.sourceStartMs && word.endMs <= span.sourceEndMs,
+    )
+    .sort((left, right) => left.startMs - right.startMs);
+  if (contained.length === 0) return undefined;
+  const firstWord = contained[0];
+  const lastWord = contained[contained.length - 1];
+  if (!firstWord || !lastWord) return undefined;
+  const text = joinWordText(contained);
+  return text
+    ? projectIntoSpan(
+        {
+          startMs: firstWord.startMs,
+          endMs: lastWord.endMs,
+          text,
+        },
+        span,
+      )
+    : undefined;
+}
+
+function wordsForCue(
+  trustedWords: readonly TrustedCaptionCueWords[],
   cueIndex: number,
 ): readonly TrustedCaptionWord[] | undefined {
   return trustedWords.find((entry) => entry.cueIndex === cueIndex)?.words;
 }
 
-/** Projects one source transcript onto the final timeline represented by an insert map. */
+function wordsMatchCueText(
+  cueText: string,
+  words: readonly TrustedCaptionWord[],
+): boolean {
+  return normalizeText(joinWordText(words)) === normalizeText(cueText);
+}
+
+function sourcePunchlineMs(map: InsertMap): number {
+  const main = map.spans.find((span) => span.role === 'main');
+  const insert = map.spans.find((span) => span.role === 'insert');
+  if (!main || !insert) return map.cutSourceMs;
+  const insertDurationMs = insert.outputEndMs - insert.outputStartMs;
+  return main.sourceStartMs + map.punchlineOutputMs - insertDurationMs;
+}
+
+/** Projects ready source cues onto the final timeline without inventing a cut inside a word. */
 export function projectInsertCaptions(
   cues: readonly TranscriptSegment[],
   map: InsertMap,
   insertCaptions: boolean,
-  trustedWords: readonly TrustedCaptionWords[] = [],
+  trustedWords: readonly TrustedCaptionCueWords[] = [],
 ): InsertCaptionProjection {
   const projected: TranscriptSegment[] = [];
   const conflicts: InsertCaptionConflict[] = [];
-  const mainInputFileId = map.spans.find(
-    (span) => span.role === 'main',
-  )?.inputFileId;
-  const spans = map.spans.filter(
-    (span) =>
-      span.role === 'main' ||
-      (insertCaptions && span.inputFileId === mainInputFileId),
-  );
+  const mainSpans = map.spans.filter((span) => span.role === 'main');
+  const insertSpan = map.spans.find((span) => span.role === 'insert');
+  const mainInputFileId = mainSpans[0]?.inputFileId;
+  const allowInsertSpan =
+    insertCaptions &&
+    insertSpan !== undefined &&
+    insertSpan.inputFileId === mainInputFileId;
+  const punchlineMs = sourcePunchlineMs(map);
+
+  function addConflict(conflict: InsertCaptionConflict): void {
+    if (
+      conflicts.some(
+        (existing) =>
+          existing.cueIndex === conflict.cueIndex &&
+          existing.role === conflict.role &&
+          existing.boundarySourceMs === conflict.boundarySourceMs,
+      )
+    )
+      return;
+    conflicts.push(conflict);
+  }
 
   cues.forEach((cue, cueIndex) => {
     const text = normalizeText(cue.text);
     if (!text) return;
-    const straddlesCut =
+    const cutInsideCue =
       cue.startMs < map.cutSourceMs && cue.endMs > map.cutSourceMs;
-    if (straddlesCut) {
-      const words = trustedWordsForCue(trustedWords, cueIndex);
-      conflicts.push({
-        cueIndex,
-        role: 'main',
-        reason: 'CUE_STRADDLES_CUT',
-        boundarySourceMs: map.cutSourceMs,
-        cueStartMs: cue.startMs,
-        cueEndMs: cue.endMs,
-      });
-      if (words?.length)
-        for (const word of words)
-          for (const span of spans.filter((item) => item.role === 'main')) {
-            if (
-              word.startMs < span.sourceStartMs ||
-              word.endMs > span.sourceEndMs
-            )
-              continue;
-            const result = projectIntoSpan(
-              { startMs: word.startMs, endMs: word.endMs, text: word.text },
-              span,
-            );
-            if (result) projected.push(result);
-          }
-      for (const span of spans.filter((item) => item.role === 'insert')) {
-        const overlaps =
-          cue.startMs < span.sourceEndMs && cue.endMs > span.sourceStartMs;
-        if (!overlaps) continue;
-        const crossesInsertBoundary =
-          cue.startMs < span.sourceStartMs || cue.endMs > span.sourceEndMs;
-        const words = trustedWordsForCue(trustedWords, cueIndex);
-        if (crossesInsertBoundary) {
-          const boundarySourceMs =
-            cue.startMs < span.sourceStartMs
-              ? span.sourceStartMs
-              : span.sourceEndMs;
-          conflicts.push({
+    const candidateWords = wordsForCue(trustedWords, cueIndex);
+    const words =
+      candidateWords && wordsMatchCueText(text, candidateWords)
+        ? candidateWords
+        : undefined;
+
+    if (cutInsideCue) {
+      if (!words?.length) {
+        addConflict({
+          cueIndex,
+          role: 'main',
+          reason: 'UNTRUSTED_BOUNDARY',
+          boundarySourceMs: map.cutSourceMs,
+          cueStartMs: cue.startMs,
+          cueEndMs: cue.endMs,
+          suggestedAction: 'find_pause_or_manual_edit',
+        });
+      } else {
+        const affectedWord = words.find(
+          (word) =>
+            word.startMs < map.cutSourceMs && word.endMs > map.cutSourceMs,
+        );
+        if (affectedWord) {
+          const suggestedLeadMs = punchlineMs - affectedWord.startMs;
+          const sceneStartMs = mainSpans[0]?.sourceStartMs ?? 0;
+          addConflict({
             cueIndex,
-            role: 'insert',
-            reason: 'CUE_STRADDLES_INSERT_BOUNDARY',
-            boundarySourceMs,
+            role: 'main',
+            reason: 'BOUNDARY_INSIDE_WORD',
+            boundarySourceMs: map.cutSourceMs,
             cueStartMs: cue.startMs,
             cueEndMs: cue.endMs,
+            suggestedAction:
+              suggestedLeadMs > 0 &&
+              affectedWord.startMs > sceneStartMs &&
+              affectedWord.startMs < punchlineMs
+                ? 'use_lead'
+                : 'find_pause_or_manual_edit',
+            affectedWord,
+            ...(suggestedLeadMs > 0 &&
+            affectedWord.startMs > sceneStartMs &&
+            affectedWord.startMs < punchlineMs
+              ? { suggestedLeadMs }
+              : {}),
           });
         }
-        if (words?.length) {
-          for (const word of words) {
-            if (
-              word.startMs < span.sourceStartMs ||
-              word.endMs > span.sourceEndMs
-            )
-              continue;
-            const result = projectIntoSpan(
-              { startMs: word.startMs, endMs: word.endMs, text: word.text },
-              span,
-            );
-            if (result) projected.push(result);
-          }
-        } else if (!crossesInsertBoundary) {
-          const result = projectIntoSpan(cue, span, text);
+      }
+
+      if (words?.length) {
+        for (const span of mainSpans) {
+          const result = projectTrustedWords(words, span);
           if (result) projected.push(result);
         }
       }
-      return;
+    } else {
+      for (const span of mainSpans) {
+        const result = projectIntoSpan(cue, span, text);
+        if (result) projected.push(result);
+      }
     }
 
-    for (const span of spans) {
-      if (span.role === 'insert') {
-        const overlaps =
-          cue.startMs < span.sourceEndMs && cue.endMs > span.sourceStartMs;
-        if (!overlaps) continue;
-        const crossesBoundary =
-          cue.startMs < span.sourceStartMs || cue.endMs > span.sourceEndMs;
-        const words = trustedWordsForCue(trustedWords, cueIndex);
-        if (crossesBoundary) {
-          conflicts.push({
-            cueIndex,
-            role: 'insert',
-            reason: 'CUE_STRADDLES_INSERT_BOUNDARY',
-            boundarySourceMs:
-              cue.startMs < span.sourceStartMs
-                ? span.sourceStartMs
-                : span.sourceEndMs,
-            cueStartMs: cue.startMs,
-            cueEndMs: cue.endMs,
-          });
-        }
-        if (words?.length) {
-          for (const word of words) {
-            if (
-              word.startMs < span.sourceStartMs ||
-              word.endMs > span.sourceEndMs
-            )
-              continue;
-            const result = projectIntoSpan(
-              { startMs: word.startMs, endMs: word.endMs, text: word.text },
-              span,
-            );
-            if (result) projected.push(result);
-          }
-        } else if (!crossesBoundary) {
-          const result = projectIntoSpan(cue, span, text);
-          if (result) projected.push(result);
-        }
-        continue;
-      }
-      const result = projectIntoSpan(cue, span, text);
+    if (!allowInsertSpan || !insertSpan) return;
+    if (
+      cue.startMs >= insertSpan.sourceEndMs ||
+      cue.endMs <= insertSpan.sourceStartMs
+    )
+      return;
+    const boundaries = [
+      insertSpan.sourceStartMs,
+      insertSpan.sourceEndMs,
+    ].filter((boundary) => cue.startMs < boundary && boundary < cue.endMs);
+    if (boundaries.length === 0) {
+      const result = projectIntoSpan(cue, insertSpan, text);
       if (result) projected.push(result);
+      return;
     }
+    if (!words?.length) {
+      for (const boundarySourceMs of boundaries)
+        addConflict({
+          cueIndex,
+          role: 'insert',
+          reason: 'UNTRUSTED_BOUNDARY',
+          boundarySourceMs,
+          cueStartMs: cue.startMs,
+          cueEndMs: cue.endMs,
+          suggestedAction: 'find_pause_or_manual_edit',
+        });
+      return;
+    }
+    for (const boundarySourceMs of boundaries) {
+      const affectedWord = words.find(
+        (word) =>
+          word.startMs < boundarySourceMs && word.endMs > boundarySourceMs,
+      );
+      if (affectedWord)
+        addConflict({
+          cueIndex,
+          role: 'insert',
+          reason: 'BOUNDARY_INSIDE_WORD',
+          boundarySourceMs,
+          cueStartMs: cue.startMs,
+          cueEndMs: cue.endMs,
+          suggestedAction: 'find_pause_or_manual_edit',
+          affectedWord,
+        });
+    }
+    const result = projectTrustedWords(words, insertSpan);
+    if (result) projected.push(result);
   });
 
   projected.sort(

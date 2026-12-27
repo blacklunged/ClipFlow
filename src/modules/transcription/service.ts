@@ -16,6 +16,10 @@ import type {
   ArtifactWithLink,
   WorkArtifactRepository,
 } from '../sources/work-artifacts.js';
+import type {
+  CaptionWordsPort,
+  TrustedCaptionCueWords,
+} from './caption-words.js';
 import { TranscriptionError } from './errors.js';
 import {
   parseTranscriptImport,
@@ -111,7 +115,35 @@ export class TranscriptionService {
     private readonly works: Pick<WorkRepository, 'get' | 'addManualResult'>,
     private readonly links: Pick<WorkArtifactRepository, 'list'>,
     private readonly newId: () => string = () => `transcript-${randomUUID()}`,
+    private readonly captionWords?: CaptionWordsPort,
   ) {}
+
+  async loadInsertCaptionSource(
+    workId: string,
+    actorId: string,
+    transcriptId: string,
+    revision: number,
+  ): Promise<{
+    transcript: TranscriptView;
+    trustedWords: readonly TrustedCaptionCueWords[];
+  }> {
+    const transcript = await this.get(workId, actorId, transcriptId, revision);
+    if (
+      !this.captionWords ||
+      transcript.revision !== 1 ||
+      !transcript.id.startsWith('transcript-')
+    )
+      return { transcript, trustedWords: [] };
+    const trustedWords = await this.captionWords.load({
+      workId,
+      actorId,
+      transcriptId: transcript.id,
+      revision: transcript.revision,
+      audioArtifactId: transcript.audioArtifactId,
+      cues: transcript.segments,
+    });
+    return { transcript, trustedWords };
+  }
 
   async list(workId: string, actorId: string): Promise<TranscriptView[]> {
     const work = await this.works.get(workId, actorId);
