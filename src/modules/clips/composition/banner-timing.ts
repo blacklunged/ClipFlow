@@ -40,7 +40,7 @@ export function resolveBannerInterval(
     if (scene.punchlineMs === undefined)
       throw new EditSpecValidationError('scene.punchlineMs');
     const punchlineMs = ms(scene.punchlineMs, 'scene.punchlineMs');
-    if (punchlineMs < sceneStartMs || punchlineMs > sceneEndMs)
+    if (punchlineMs < sceneStartMs || punchlineMs >= sceneEndMs)
       throw new EditSpecValidationError('scene.punchlineMs');
     const punchlineOffsetMs = punchlineMs - sceneStartMs;
     if (durationMs > punchlineOffsetMs)
