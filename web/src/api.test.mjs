@@ -11,6 +11,13 @@ import {
   TranscriptConflictError,
   uploadPercent,
 } from './api.ts';
+import {
+  buildClipReviewInput,
+  clipLibraryErrorText,
+  clipVersionStatusLabel,
+  sortClipVersionsNewestFirst,
+  verifiedReviewPreviewId,
+} from './clip-library.ts';
 
 test('session, create, import and export use cookie and CSRF', async () => {
   const calls = [];
@@ -1091,5 +1098,396 @@ test('transcript client imports, edits, exports and recovers conflicts', async (
       error instanceof TranscriptConflictError &&
       error.currentRevision === 3 &&
       error.current.revision === 3,
+  );
+});
+
+const clipSha256 = 'a'.repeat(64);
+const clipPreviewId = '11111111-1111-4111-8111-111111111111';
+
+function clipVersionFixture(overrides = {}) {
+  return {
+    id: 'version-1',
+    workId: 'work-1',
+    clipId: 'clip-1',
+    revision: 2,
+    linkId: 'link-1',
+    artifactId: 'artifact-1',
+    sha256: clipSha256,
+    sizeBytes: 1536,
+    filename: 'final.mp4',
+    actorId: 'operator-1',
+    provenance: {
+      kind: 'external',
+      author: 'Анна',
+      source: 'Внешний редактор',
+      changes: 'Исправлены титры',
+    },
+    reportId: 'report-1',
+    quality: {
+      passed: true,
+      observed: { durationMs: 12_000, videoCodec: 'h264' },
+      findings: [],
+    },
+    createdAt: '2026-12-27T10:00:00.000Z',
+    review: null,
+    ...overrides,
+  };
+}
+
+function clipReviewFixture(overrides = {}) {
+  return {
+    id: 'review-1',
+    versionId: 'version-1',
+    artifactId: 'artifact-1',
+    revision: 2,
+    sha256: clipSha256,
+    actorId: 'operator-1',
+    decision: 'rejected',
+    reason: 'Исправить титры',
+    previewId: clipPreviewId,
+    decidedAt: '2026-12-27T10:05:00.000Z',
+    snapshot: {
+      version: { id: 'version-1' },
+      provenance: { kind: 'external' },
+      render: {},
+      captions: null,
+    },
+    ...overrides,
+  };
+}
+
+test('clip library client lists, reads and reviews versions with CSRF', async () => {
+  const calls = [];
+  const version = clipVersionFixture();
+  const review = clipReviewFixture();
+  const api = new ClipFlowApi(async (path, init) => {
+    calls.push({ path, init });
+    if (path.includes('/clip-versions?query=')) return Response.json([version]);
+    if (path.endsWith('/clip-versions/version%2F1') && init.method === 'GET')
+      return Response.json(version);
+    if (path.endsWith('/clip-versions/version-1/reviews')) {
+      assert.equal(init.method, 'POST');
+      assert.equal(init.headers['X-CSRF-Token'], 'csrf-review');
+      return Response.json(review, { status: 201 });
+    }
+    throw new Error(`unexpected ${init.method} ${path}`);
+  });
+
+  const listed = await api.listClipVersions('work/1', ' Анна / клип ');
+  assert.deepEqual(listed, [version]);
+  const loaded = await api.getClipVersion('work/1', 'version/1');
+  assert.equal(loaded.id, 'version-1');
+  const reviewed = await api.reviewClipVersion(
+    'work/1',
+    'version-1',
+    {
+      decision: 'rejected',
+      reason: 'Исправить титры',
+      previewId: clipPreviewId,
+    },
+    'csrf-review',
+  );
+  assert.deepEqual(reviewed, review);
+
+  assert.equal(
+    calls[0].path,
+    `/api/v1/works/work%2F1/clip-versions?query=${encodeURIComponent('Анна / клип')}`,
+  );
+  assert.equal(calls[0].init.method, 'GET');
+  assert.equal(calls[0].init.headers['X-CSRF-Token'], undefined);
+  assert.equal(
+    calls[1].path,
+    '/api/v1/works/work%2F1/clip-versions/version%2F1',
+  );
+  assert.equal(
+    calls[2].path,
+    '/api/v1/works/work%2F1/clip-versions/version-1/reviews',
+  );
+  assert.equal(calls[2].init.credentials, 'include');
+  assert.deepEqual(JSON.parse(calls[2].init.body), {
+    decision: 'rejected',
+    reason: 'Исправить титры',
+    previewId: clipPreviewId,
+  });
+});
+
+test('clip preview returns checked MP4 and JPEG headers as blobs', async () => {
+  const calls = [];
+  const api = new ClipFlowApi(async (path, init) => {
+    calls.push({ path, init });
+    assert.equal(init.method, 'POST');
+    assert.equal(init.headers['X-CSRF-Token'], 'csrf-preview');
+    if (path.endsWith('/preview')) {
+      return new Response(new Uint8Array([1, 2, 3]), {
+        status: 200,
+        headers: {
+          'Content-Type': 'video/mp4',
+          'X-Clip-Version': 'version-1',
+          'X-Clip-Sha256': clipSha256,
+          'X-Review-Preview': clipPreviewId,
+        },
+      });
+    }
+    if (path.endsWith('/preview?positionMs=1200')) {
+      return new Response(new Uint8Array([4, 5]), {
+        status: 200,
+        headers: {
+          'Content-Type': 'image/jpeg',
+          'X-Clip-Version': 'version-1',
+          'X-Clip-Sha256': clipSha256,
+          'X-Frame-Time-Ms': '1190',
+        },
+      });
+    }
+    throw new Error(`unexpected ${path}`);
+  });
+
+  const video = await api.previewClipVersion('work-1', 'version-1', {
+    csrfToken: 'csrf-preview',
+    expectedSha256: clipSha256,
+  });
+  assert.equal(video.kind, 'video');
+  assert.equal(video.versionId, 'version-1');
+  assert.equal(video.sha256, clipSha256);
+  assert.equal(video.previewId, clipPreviewId);
+  assert.equal(video.frameTimeMs, null);
+  assert.equal(video.mediaType, 'video/mp4');
+  assert.deepEqual(
+    Array.from(new Uint8Array(await video.blob.arrayBuffer())),
+    [1, 2, 3],
+  );
+  assert.equal(
+    verifiedReviewPreviewId({ id: 'version-1', sha256: clipSha256 }, video),
+    clipPreviewId,
+  );
+  assert.equal(
+    verifiedReviewPreviewId({ id: 'version-2', sha256: clipSha256 }, video),
+    null,
+  );
+  assert.equal(
+    verifiedReviewPreviewId({ id: 'version-1', sha256: 'b'.repeat(64) }, video),
+    null,
+  );
+
+  const frame = await api.previewClipVersion('work-1', 'version-1', {
+    csrfToken: 'csrf-preview',
+    expectedSha256: clipSha256,
+    positionMs: 1200,
+  });
+  assert.equal(frame.kind, 'frame');
+  assert.equal(frame.previewId, null);
+  assert.equal(frame.frameTimeMs, 1190);
+  assert.equal(frame.mediaType, 'image/jpeg');
+  assert.deepEqual(
+    Array.from(new Uint8Array(await frame.blob.arrayBuffer())),
+    [4, 5],
+  );
+  assert.equal(
+    calls[0].path,
+    '/api/v1/works/work-1/clip-versions/version-1/preview',
+  );
+  assert.equal(
+    calls[1].path,
+    '/api/v1/works/work-1/clip-versions/version-1/preview?positionMs=1200',
+  );
+  assert.ok(calls.every((call) => call.init.credentials === 'include'));
+});
+
+test('clip preview rejects mismatched binary headers and surfaces review errors', async () => {
+  const invalidCases = [
+    {
+      name: 'version mismatch',
+      positionMs: undefined,
+      headers: {
+        'Content-Type': 'video/mp4',
+        'X-Clip-Version': 'version-other',
+        'X-Clip-Sha256': clipSha256,
+        'X-Review-Preview': clipPreviewId,
+      },
+      message: /другой версии/,
+    },
+    {
+      name: 'sha mismatch',
+      positionMs: undefined,
+      headers: {
+        'Content-Type': 'video/mp4',
+        'X-Clip-Version': 'version-1',
+        'X-Clip-Sha256': 'b'.repeat(64),
+        'X-Review-Preview': clipPreviewId,
+      },
+      message: /не совпадает/,
+    },
+    {
+      name: 'missing preview id',
+      positionMs: undefined,
+      headers: {
+        'Content-Type': 'video/mp4',
+        'X-Clip-Version': 'version-1',
+        'X-Clip-Sha256': clipSha256,
+      },
+      message: /идентификатор просмотра/,
+    },
+    {
+      name: 'missing frame time',
+      positionMs: 10,
+      headers: {
+        'Content-Type': 'image/jpeg',
+        'X-Clip-Version': 'version-1',
+        'X-Clip-Sha256': clipSha256,
+      },
+      message: /метку кадра/,
+    },
+  ];
+
+  for (const invalid of invalidCases) {
+    const api = new ClipFlowApi(
+      async () =>
+        new Response(new Uint8Array([1]), {
+          status: 200,
+          headers: invalid.headers,
+        }),
+    );
+    await assert.rejects(
+      api.previewClipVersion('work-1', 'version-1', {
+        csrfToken: 'csrf-preview',
+        expectedSha256: clipSha256,
+        positionMs: invalid.positionMs,
+      }),
+      (error) =>
+        error instanceof ApiError &&
+        error.code === 'INVALID_PREVIEW_RESPONSE' &&
+        invalid.message.test(error.message),
+      invalid.name,
+    );
+  }
+
+  const conflictApi = new ClipFlowApi(async () =>
+    Response.json({ message: 'REVIEW_CONFLICT' }, { status: 409 }),
+  );
+  await assert.rejects(
+    conflictApi.reviewClipVersion(
+      'work-1',
+      'version-1',
+      { decision: 'approved' },
+      'csrf-review',
+    ),
+    (error) => {
+      assert.ok(error instanceof ApiError);
+      assert.equal(error.status, 409);
+      assert.equal(error.code, 'REVIEW_CONFLICT');
+      assert.match(clipLibraryErrorText(error), /уже сохранено/);
+      return true;
+    },
+  );
+});
+
+test('clip version helpers keep newest versions first and show immutable states', () => {
+  const older = clipVersionFixture({
+    id: 'version-old',
+    createdAt: '2026-12-26T10:00:00.000Z',
+  });
+  const waiting = clipVersionFixture({
+    id: 'version-new',
+    createdAt: '2026-12-27T10:00:00.000Z',
+  });
+  const approved = clipVersionFixture({
+    id: 'version-approved',
+    review: clipReviewFixture({ decision: 'approved', reason: null }),
+  });
+  const rejected = clipVersionFixture({
+    id: 'version-rejected',
+    review: clipReviewFixture(),
+  });
+  const invalid = clipVersionFixture({
+    quality: {
+      passed: false,
+      observed: { durationMs: 12_000, videoCodec: 'h264' },
+      findings: [
+        { code: 'FULL_DECODE_FAILED', severity: 'error', message: 'bad' },
+      ],
+    },
+  });
+
+  assert.deepEqual(
+    sortClipVersionsNewestFirst([older, waiting]).map((item) => item.id),
+    ['version-new', 'version-old'],
+  );
+  assert.equal(clipVersionStatusLabel(waiting), 'Ожидает решения');
+  assert.equal(clipVersionStatusLabel(approved), 'Одобрен');
+  assert.equal(clipVersionStatusLabel(rejected), 'Возвращён');
+  assert.equal(clipVersionStatusLabel(invalid), 'Проверка не пройдена');
+
+  const preview = {
+    versionId: 'version-new',
+    sha256: clipSha256,
+    previewId: clipPreviewId,
+  };
+  assert.deepEqual(
+    buildClipReviewInput({
+      version: waiting,
+      decision: 'approved',
+      reason: '   ',
+      preview,
+    }),
+    { ok: true, input: { decision: 'approved', previewId: clipPreviewId } },
+  );
+  assert.deepEqual(
+    buildClipReviewInput({
+      version: waiting,
+      decision: 'approved',
+      reason: 'Проверено',
+      preview: { ...preview, versionId: 'version-other' },
+    }),
+    {
+      ok: false,
+      error:
+        'Сначала загрузите подтверждённый уменьшенный просмотр этой версии.',
+    },
+  );
+  assert.deepEqual(
+    buildClipReviewInput({
+      version: waiting,
+      decision: 'approved',
+      reason: '',
+      preview: null,
+    }),
+    {
+      ok: false,
+      error:
+        'Сначала загрузите подтверждённый уменьшенный просмотр этой версии.',
+    },
+  );
+  assert.deepEqual(
+    buildClipReviewInput({
+      version: waiting,
+      decision: 'rejected',
+      reason: 'Исправить титры',
+      preview: null,
+    }),
+    {
+      ok: true,
+      input: { decision: 'rejected', reason: 'Исправить титры' },
+    },
+  );
+  assert.deepEqual(
+    buildClipReviewInput({
+      version: waiting,
+      decision: 'rejected',
+      reason: '   ',
+      preview: null,
+    }),
+    { ok: false, error: 'Для возврата укажите непустую причину.' },
+  );
+  assert.deepEqual(
+    buildClipReviewInput({
+      version: invalid,
+      decision: 'approved',
+      reason: '',
+      preview: null,
+    }),
+    {
+      ok: false,
+      error: 'Одобрение недоступно: файл не прошёл техническую проверку.',
+    },
   );
 });
