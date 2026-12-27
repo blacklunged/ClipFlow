@@ -1,0 +1,176 @@
+import type { BannerTiming } from './banner-timing.js';
+
+export const BANNER_CANVAS = { width: 1080, height: 1920 } as const;
+
+export interface BannerRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface BannerKey {
+  color: string;
+  similarity: number;
+  blend: number;
+}
+
+type BannerMaterial =
+  | { kind: 'png' | 'frame'; artifactId: string }
+  | { kind: 'video'; artifactId: string; startMs: number; key: BannerKey };
+
+export interface BannerSettings {
+  material: BannerMaterial;
+  rect: BannerRect;
+  timing: BannerTiming;
+  punchlineMs?: number;
+}
+
+export class BannerSettingsError extends Error {
+  constructor(readonly field: string) {
+    super('INVALID_BANNER');
+  }
+}
+
+export function bannerObject(
+  value: unknown,
+  keys: readonly string[],
+  field: string,
+): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value))
+    throw new BannerSettingsError(field);
+  const extra = Object.keys(value).find((key) => !keys.includes(key));
+  if (extra) throw new BannerSettingsError(field);
+  return value as Record<string, unknown>;
+}
+
+export function bannerInteger(value: unknown, field: string, min = 0): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min)
+    throw new BannerSettingsError(field);
+  return value;
+}
+
+export function bannerArtifactId(value: unknown, field: string): string {
+  if (typeof value !== 'string' || !value.trim() || value.length > 256)
+    throw new BannerSettingsError(field);
+  return value.trim();
+}
+
+export function parseBannerRect(value: unknown, field: string): BannerRect {
+  const rect = bannerObject(value, ['x', 'y', 'width', 'height'], field);
+  return {
+    x: bannerInteger(rect.x, `${field}.x`),
+    y: bannerInteger(rect.y, `${field}.y`),
+    width: bannerInteger(rect.width, `${field}.width`, 1),
+    height: bannerInteger(rect.height, `${field}.height`, 1),
+  };
+}
+
+function keyNumber(value: unknown, min: number, field: string): number {
+  if (
+    typeof value !== 'number' ||
+    !Number.isFinite(value) ||
+    value < min ||
+    value > 1
+  )
+    throw new BannerSettingsError(field);
+  return value;
+}
+
+function parseMaterial(value: unknown): BannerMaterial {
+  const material = bannerObject(
+    value,
+    ['kind', 'artifactId', 'startMs', 'key'],
+    'banner.material',
+  );
+  const artifactId = bannerArtifactId(
+    material.artifactId,
+    'banner.material.artifactId',
+  );
+  if (material.kind === 'video') {
+    const key = bannerObject(
+      material.key,
+      ['color', 'similarity', 'blend'],
+      'banner.material.key',
+    );
+    if (typeof key.color !== 'string' || !/^[0-9a-f]{6}$/i.test(key.color))
+      throw new BannerSettingsError('banner.material.key.color');
+    return {
+      kind: 'video',
+      artifactId,
+      startMs: bannerInteger(material.startMs, 'banner.material.startMs'),
+      key: {
+        color: key.color.toLowerCase(),
+        similarity: keyNumber(
+          key.similarity,
+          0.01,
+          'banner.material.key.similarity',
+        ),
+        blend: keyNumber(key.blend, 0, 'banner.material.key.blend'),
+      },
+    };
+  }
+  if (
+    (material.kind === 'png' || material.kind === 'frame') &&
+    material.startMs === undefined &&
+    material.key === undefined
+  )
+    return { kind: material.kind, artifactId };
+  throw new BannerSettingsError('banner.material.kind');
+}
+
+function parseTiming(value: unknown): BannerTiming {
+  const timing = bannerObject(
+    value,
+    ['mode', 'startMs', 'endMs', 'durationMs'],
+    'banner.timing',
+  );
+  if (timing.mode === 'all' && Object.keys(timing).length === 1)
+    return { mode: 'all' };
+  if (timing.mode === 'interval' && timing.durationMs === undefined)
+    return {
+      mode: 'interval',
+      startMs: bannerInteger(timing.startMs, 'banner.timing.startMs'),
+      endMs: bannerInteger(timing.endMs, 'banner.timing.endMs', 1),
+    };
+  if (
+    timing.mode === 'beforePunchline' &&
+    timing.startMs === undefined &&
+    timing.endMs === undefined
+  )
+    return {
+      mode: 'beforePunchline',
+      durationMs: bannerInteger(
+        timing.durationMs,
+        'banner.timing.durationMs',
+        1,
+      ),
+    };
+  throw new BannerSettingsError('banner.timing.mode');
+}
+
+export function parseBannerSettings(value: unknown): BannerSettings {
+  const settings = bannerObject(
+    value,
+    ['material', 'rect', 'timing', 'punchlineMs'],
+    'banner',
+  );
+  const material = parseMaterial(settings.material);
+  const rect = parseBannerRect(settings.rect, 'banner.rect');
+  if (
+    rect.x + rect.width > BANNER_CANVAS.width ||
+    rect.y + rect.height > BANNER_CANVAS.height
+  )
+    throw new BannerSettingsError('banner.rect');
+  const timing = parseTiming(settings.timing);
+  if (timing.mode === 'beforePunchline')
+    return {
+      material,
+      rect,
+      timing,
+      punchlineMs: bannerInteger(settings.punchlineMs, 'banner.punchlineMs'),
+    };
+  if (settings.punchlineMs !== undefined)
+    throw new BannerSettingsError('banner.punchlineMs');
+  return { material, rect, timing };
+}
