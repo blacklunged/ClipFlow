@@ -1,10 +1,24 @@
 import { createHash } from 'node:crypto';
 import type { Sql } from 'postgres';
 import {
+  type BannerSettings,
+  BannerSettingsError,
+  parseBannerSettings,
+} from '../clips/composition/banner-settings.js';
+import {
+  type InsertSettings,
+  InsertSettingsError,
+  parseInsertSettings,
+} from '../clips/composition/insert-settings.js';
+import { layoutBackgroundArtifactId } from '../clips/composition/layout.js';
+import type { ClipLibrary } from '../clips/library/library.js';
+import {
   RENDER_PROFILES,
   type RenderProfileName,
 } from '../clips/render/clip-renderer.js';
 import {
+  BannerCaptionOverlapError,
+  InsertCaptionBoundaryError,
   parseRenderLayout,
   type RenderParameters,
   WorkRenderError,
@@ -21,6 +35,7 @@ import type { PipelineInputRef } from './step-state.js';
 import {
   PipelineExecutionError,
   type PipelineStepExecutionContext,
+  type PipelineStepOutput,
 } from './worker-runner.js';
 
 export interface BackgroundRenderAccepted {
@@ -38,6 +53,8 @@ interface BackgroundRenderPayload {
   profile: RenderProfileName;
   captions?: RenderParameters['captions'];
   layout?: RenderParameters['layout'];
+  banner?: BannerSettings;
+  insertion?: InsertSettings;
   idempotencyKey: string | null;
 }
 
@@ -102,17 +119,29 @@ function parseRenderPayload(value: unknown): BackgroundRenderPayload {
       category: 'permanent',
       code: 'INVALID_RENDER_REQUEST',
     });
+  let banner: BannerSettings | undefined;
+  let insertion: InsertSettings | undefined;
   const profile = payload.profile as RenderProfileName;
   let layout: RenderParameters['layout'];
   try {
     layout = parseRenderLayout(payload.layout, profile);
+    if (payload.banner != null) banner = parseBannerSettings(payload.banner);
+    if (payload.insertion != null)
+      insertion = parseInsertSettings(payload.insertion);
+    if (banner && insertion) throw new InsertSettingsError('insertion');
   } catch (error) {
-    if (error instanceof WorkRenderError && error.code === 'INVALID_LAYOUT')
-      throw new PipelineExecutionError({
-        category: 'permanent',
-        code: 'INVALID_RENDER_REQUEST',
-      });
-    throw error;
+    if (
+      !(
+        error instanceof BannerSettingsError ||
+        error instanceof InsertSettingsError ||
+        (error instanceof WorkRenderError && error.code === 'INVALID_LAYOUT')
+      )
+    )
+      throw error;
+    throw new PipelineExecutionError({
+      category: 'permanent',
+      code: 'INVALID_RENDER_REQUEST',
+    });
   }
   return {
     kind: 'render',
@@ -122,6 +151,8 @@ function parseRenderPayload(value: unknown): BackgroundRenderPayload {
     profile,
     ...(captions ? { captions } : {}),
     ...(layout ? { layout } : {}),
+    ...(banner ? { banner } : {}),
+    ...(insertion ? { insertion } : {}),
     idempotencyKey: payload.idempotencyKey as string | null,
   };
 }
@@ -146,6 +177,13 @@ function readErrorCode(error: unknown): string | null {
 
 function classifyRenderFailure(error: unknown): PipelineFailureReport {
   for (const current of errorCauseChain(error)) {
+    if (
+      current instanceof BannerSettingsError ||
+      current instanceof InsertSettingsError ||
+      current instanceof InsertCaptionBoundaryError ||
+      current instanceof BannerCaptionOverlapError
+    )
+      return { category: 'validation', code: `RENDER_${current.code}` };
     if (current instanceof WorkRenderError) {
       if (current.code === 'NOT_FOUND')
         return { category: 'permanent', code: 'RENDER_NOT_FOUND' };
@@ -262,7 +300,16 @@ export class BackgroundRenderService {
       requestKey: idempotencyKey ? `render:${idempotencyKey}` : null,
       requestFingerprint,
       requestPayload,
-      inputRefs: [{ id: parameters.sourceArtifactId, revision: 1 }],
+      inputRefs: [
+        ...new Set([
+          parameters.sourceArtifactId,
+          ...(layoutBackgroundArtifactId(parameters.layout)
+            ? [layoutBackgroundArtifactId(parameters.layout) as string]
+            : []),
+          ...(parameters.banner ? [parameters.banner.material.artifactId] : []),
+          ...(parameters.insertion ? [parameters.insertion.artifactId] : []),
+        ]),
+      ].map((id) => ({ id, revision: 1 })),
     });
     return {
       runId: created.run.id,
@@ -276,12 +323,16 @@ export class BackgroundRenderService {
 export class BackgroundRenderHandler {
   constructor(
     private readonly db: Sql,
-    private readonly renders: Pick<WorkRenderService, 'render'>,
+    private readonly renders: Pick<WorkRenderService, 'renderPending'>,
+    private readonly registrar?: Pick<
+      ClipLibrary,
+      'registerAcceptedInTransaction'
+    >,
   ) {}
 
   async execute(
     context: PipelineStepExecutionContext,
-  ): Promise<PipelineInputRef> {
+  ): Promise<PipelineInputRef & PipelineStepOutput> {
     const rows = await this.db<RenderRunRow[]>`
       SELECT r.work_id, r.initiator_id, r.request_payload
       FROM pipeline_steps s
@@ -298,7 +349,7 @@ export class BackgroundRenderHandler {
       request.idempotencyKey ?? `pipeline:${context.stepId}`;
 
     try {
-      const rendered = await this.renders.render(
+      const pending = await this.renders.renderPending(
         run.work_id,
         run.initiator_id,
         {
@@ -308,11 +359,25 @@ export class BackgroundRenderHandler {
           profile: request.profile,
           ...(request.captions ? { captions: request.captions } : {}),
           ...(request.layout ? { layout: request.layout } : {}),
+          ...(request.banner ? { banner: request.banner } : {}),
+          ...(request.insertion ? { insertion: request.insertion } : {}),
           idempotencyKey,
         },
         context.signal,
+        { producerStepId: context.stepId },
       );
-      return { id: rendered.artifact.id, revision: 1 };
+      const resultRef = { id: pending.result.artifact.id, revision: 1 };
+      return {
+        ...resultRef,
+        resultRef,
+        persist: async (tx) => {
+          if (!this.registrar) return;
+          await this.registrar.registerAcceptedInTransaction(
+            tx,
+            pending.registration,
+          );
+        },
+      };
     } catch (error) {
       throw asExecutionError(error, context.signal);
     }

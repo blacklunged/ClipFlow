@@ -1,5 +1,6 @@
 import { ClipyyyAsrAdapter } from './infrastructure/media/clipyyy-asr-adapter.js';
 import { FfmpegAudioExtractor } from './infrastructure/media/ffmpeg-audio-extractor.js';
+import { SqlCaptionWords } from './infrastructure/storage/sql-caption-words.js';
 import { SqlTranscriptCache } from './infrastructure/storage/sql-transcript-cache.js';
 import { BackgroundRecognitionHandler } from './modules/transcription/background-recognition.js';
 import 'reflect-metadata';
@@ -36,7 +37,11 @@ import {
 import { SqlUploadSessionRepository } from './infrastructure/storage/sql-upload-session-repository.js';
 import { SqlWorkArtifactRepository } from './infrastructure/storage/sql-work-artifact-repository.js';
 import { Mp4QualityChecker } from './modules/clips/quality/mp4-quality.js';
-import { WorkRenderService } from './modules/clips/render/work-render.js';
+import { ClipLibrary } from './modules/clips/library/library.js';
+import {
+  type WorkRenderResources,
+  WorkRenderService,
+} from './modules/clips/render/work-render.js';
 import { BackgroundCopyHandler } from './modules/pipeline/background-copy.js';
 import { BackgroundRemoteImportHandler } from './modules/pipeline/background-remote-import.js';
 import { BackgroundRenderHandler } from './modules/pipeline/background-render.js';
@@ -167,31 +172,40 @@ const uploads = new ChunkedUploadService(
 );
 const executor = new FfmpegExecutor(ffmpegBin);
 const mediaResources = getDefaultMediaResourceManager();
-const transcripts = new TranscriptionService(works, links);
+const transcripts = new TranscriptionService(
+  works,
+  links,
+  undefined,
+  new SqlCaptionWords(db),
+);
+const renderResources: WorkRenderResources = {
+  run: (operation, options) => mediaResources.run(operation, options),
+  cleanup: (rootDirectory: string) =>
+    cleanupOrphanedTemporaryDirectories({
+      rootDirectory,
+      kind: 'render',
+    }),
+  markActive: markTemporaryPathActive,
+};
+const checker = new Mp4QualityChecker(
+  probe,
+  decoder,
+  new FfmpegSilenceDetector(executor, { timeoutMs: ffmpegTimeoutMs }),
+);
+const library = new ClipLibrary(db, links, checker, renderResources.run);
 const renders = new WorkRenderService(
   new FfmpegClipRenderer(executor, probe, mediaResources),
-  new Mp4QualityChecker(
-    probe,
-    decoder,
-    new FfmpegSilenceDetector(executor, { timeoutMs: ffmpegTimeoutMs }),
-  ),
+  checker,
   works,
   links,
   intake,
   stagingDir,
-  {
-    run: (operation, options) => mediaResources.run(operation, options),
-    cleanup: (rootDirectory) =>
-      cleanupOrphanedTemporaryDirectories({
-        rootDirectory,
-        kind: 'render',
-      }),
-    markActive: markTemporaryPathActive,
-  },
+  renderResources,
   transcripts,
+  library,
 );
 const copy = new BackgroundCopyHandler(db, uploads);
-const render = new BackgroundRenderHandler(db, renders);
+const render = new BackgroundRenderHandler(db, renders, library);
 const remoteImport = new BackgroundRemoteImportHandler(
   remoteImports,
   remoteImporter,

@@ -1,9 +1,40 @@
+import type { BannerKey, BannerRect } from '../composition/banner-settings.js';
+import type { InsertSettings } from '../composition/insert-settings.js';
+import type { InsertMap } from '../composition/insert-timing.js';
 import {
+  type BackgroundFit,
   type CompositionLayout,
   CompositionLayoutError,
   resolveLayoutWindow,
   validateCompositionLayout,
 } from '../composition/layout.js';
+
+export interface InsertRenderLayer {
+  inputPath: string;
+  streamIndex: number;
+  audio: InsertSettings['audio'];
+  map: InsertMap;
+  chromaKey?: InsertSettings['chromaKey'];
+}
+
+export interface BannerRenderLayer {
+  inputPath: string;
+  streamIndex: number;
+  interval: { startMs: number; endMs: number };
+  rect: BannerRect;
+  video?: { startMs: number; key: BannerKey };
+}
+
+export interface BackgroundRenderLayer {
+  inputPath: string;
+  streamIndex: number;
+  kind: 'image' | 'video';
+  fit: BackgroundFit;
+  focusX: number;
+  focusY: number;
+  startMs?: number;
+  loop?: boolean;
+}
 
 export type RenderRequest = Readonly<{
   inputPath: string;
@@ -12,7 +43,10 @@ export type RenderRequest = Readonly<{
   endMs: number;
   profile?: RenderProfileName;
   layout?: CompositionLayout;
+  background?: BackgroundRenderLayer;
   subtitlePath?: string;
+  banner?: BannerRenderLayer;
+  insertion?: InsertRenderLayer;
   timeoutMs?: number;
   signal?: AbortSignal;
 }>;
@@ -25,8 +59,17 @@ export type RenderProfile = Readonly<{
   videoBitrate: string;
 }>;
 export type RenderVideoMetadata = Readonly<{ rotationDegrees: number | null }>;
+export interface InsertRenderTiming {
+  framesPerSecond: number;
+  entryFrame: number;
+  exitFrame: number;
+  outputFrames: number;
+}
+
 export interface ClipRenderAdapter {
-  render(request: RenderRequest): Promise<void>;
+  render(
+    request: RenderRequest,
+  ): Promise<void> | Promise<InsertRenderTiming | undefined>;
 }
 
 export const RENDER_PROFILES: Readonly<
@@ -55,14 +98,13 @@ export class RenderValidationError extends Error {
 export function validateRenderRequest(request: RenderRequest): void {
   if (!request.inputPath) throw new RenderValidationError('inputPath');
   if (!request.outputPath) throw new RenderValidationError('outputPath');
+  if (request.banner && request.insertion)
+    throw new RenderValidationError('insertion');
   if (!Number.isSafeInteger(request.startMs) || request.startMs < 0)
     throw new RenderValidationError('startMs');
   if (!Number.isSafeInteger(request.endMs) || request.endMs <= request.startMs)
     throw new RenderValidationError('endMs');
-  if (
-    request.profile !== undefined &&
-    !Object.hasOwn(RENDER_PROFILES, request.profile)
-  )
+  if (request.profile !== undefined && !(request.profile in RENDER_PROFILES))
     throw new RenderValidationError('profile');
   if (
     request.subtitlePath !== undefined &&
@@ -78,10 +120,65 @@ export function validateRenderRequest(request: RenderRequest): void {
         throw new RenderValidationError(`layout.${error.field}`);
       throw error;
     }
+    validateBackgroundConsistency(request.layout, request.background);
+  } else if (request.background !== undefined) {
+    throw new RenderValidationError('background');
   }
 }
 
-function rotationFilter(rotation: number | null): string {
+function validateBackgroundConsistency(
+  layout: CompositionLayout,
+  background: BackgroundRenderLayer | undefined,
+): void {
+  if (layout.kind === 'cover') {
+    if (background !== undefined) throw new RenderValidationError('background');
+    return;
+  }
+  const expected = layout.background.kind;
+  if (expected !== 'image' && expected !== 'video') {
+    if (background !== undefined) throw new RenderValidationError('background');
+    return;
+  }
+  if (!background || background.kind !== expected)
+    throw new RenderValidationError('background');
+  if (!background.inputPath.trim() || background.inputPath.includes('\0'))
+    throw new RenderValidationError('background.inputPath');
+  if (
+    !Number.isSafeInteger(background.streamIndex) ||
+    background.streamIndex < 0
+  )
+    throw new RenderValidationError('background.streamIndex');
+  if (background.fit !== 'cover' && background.fit !== 'contain')
+    throw new RenderValidationError('background.fit');
+  if (
+    !Number.isFinite(background.focusX) ||
+    background.focusX < 0 ||
+    background.focusX > 1
+  )
+    throw new RenderValidationError('background.focusX');
+  if (
+    !Number.isFinite(background.focusY) ||
+    background.focusY < 0 ||
+    background.focusY > 1
+  )
+    throw new RenderValidationError('background.focusY');
+  if (expected === 'video') {
+    if (
+      !Number.isSafeInteger(background.startMs) ||
+      (background.startMs as number) < 0
+    )
+      throw new RenderValidationError('background.startMs');
+    if (typeof background.loop !== 'boolean')
+      throw new RenderValidationError('background.loop');
+  } else if (
+    background.startMs !== undefined ||
+    background.loop !== undefined
+  ) {
+    throw new RenderValidationError('background');
+  }
+}
+
+export function rotationFilter(rotation: number | null): string {
   const degrees = (((rotation ?? 0) % 360) + 360) % 360;
   if (degrees === 90) return 'transpose=cclock';
   if (degrees === 180) return 'hflip,vflip';
@@ -96,7 +193,6 @@ export function buildVideoFilter(
   video: RenderVideoMetadata,
   layout?: CompositionLayout,
 ): string {
-  const prefix = buildVideoPrefixFilter(startMs, endMs, video);
   if (layout !== undefined) {
     let validated: CompositionLayout;
     try {
@@ -109,14 +205,14 @@ export function buildVideoFilter(
     if (validated.kind !== 'cover')
       throw new RenderValidationError('layout.kind');
     return [
-      prefix,
+      buildVideoPrefixFilter(startMs, endMs, video),
       buildFocusedVideoFilter(profile.width, profile.height, validated),
       'format=yuv420p',
       'fps=30',
     ].join(',');
   }
   return [
-    prefix,
+    buildVideoPrefixFilter(startMs, endMs, video),
     `scale=${profile.width}:${profile.height}:force_original_aspect_ratio=decrease`,
     `pad=${profile.width}:${profile.height}:(ow-iw)/2:(oh-ih)/2:color=black`,
     'setsar=1',

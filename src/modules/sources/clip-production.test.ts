@@ -4,6 +4,12 @@ import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
+import type {
+  ClipLibrary,
+  ClipVersion,
+  RegisterAcceptedClipVersionInput,
+} from '../clips/library/library.js';
+import type { Mp4QualityReport } from '../clips/quality/mp4-quality.js';
 import {
   LocalAcceptedObjects,
   type AcceptedObject,
@@ -202,7 +208,24 @@ async function withProduction(
     registry: MemoryRegistry;
     sourceArtifactId: string;
     root: string;
+    qualityChecks: { count: number };
+    registrations: RegisterAcceptedClipVersionInput[];
   }) => Promise<void>,
+  quality: Mp4QualityReport = {
+    passed: true,
+    observed: {
+      formatName: 'mov,mp4',
+      durationMs: 5000,
+      videoDurationMs: 5000,
+      audioDurationMs: null,
+      hasVideo: true,
+      hasAudio: false,
+      videoCodec: 'h264',
+      audioCodec: null,
+      audioSilent: null,
+    },
+    findings: [],
+  },
 ): Promise<void> {
   const root = await mkdtemp(join(tmpdir(), 'clipflow-clip-'));
   try {
@@ -214,6 +237,31 @@ async function withProduction(
       new LocalAcceptedObjects(join(root, 'objects'), registry),
       links,
     );
+    const qualityChecks = { count: 0 };
+    const registrations: RegisterAcceptedClipVersionInput[] = [];
+    const registered = new Map<
+      string,
+      { version: ClipVersion; reused: boolean }
+    >();
+    const checker = {
+      async inspect() {
+        qualityChecks.count += 1;
+        return quality;
+      },
+    };
+    const registrar: Pick<ClipLibrary, 'registerAccepted'> = {
+      async registerAccepted(input: RegisterAcceptedClipVersionInput) {
+        registrations.push(input);
+        const prior = registered.get(input.linkId);
+        if (prior) return { version: prior.version, reused: true };
+        const created = {
+          version: { id: `version-${input.linkId}` } as ClipVersion,
+          reused: false,
+        };
+        registered.set(input.linkId, created);
+        return created;
+      },
+    };
     const service = new ClipProductionService(
       engine,
       { hasWork: async () => true },
@@ -222,8 +270,18 @@ async function withProduction(
       join(root, 'staging'),
       join(root, 'jobs'),
       join(root, 'models'),
+      checker,
+      registrar,
     );
-    await run({ service, links, registry, sourceArtifactId, root });
+    await run({
+      service,
+      links,
+      registry,
+      sourceArtifactId,
+      root,
+      qualityChecks,
+      registrations,
+    });
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -234,7 +292,14 @@ describe('clip production service', () => {
     const engine = fakeEngine((request) => writeClip(request, 'first clip'));
     await withProduction(
       engine,
-      async ({ service, links, sourceArtifactId, root }) => {
+      async ({
+        service,
+        links,
+        sourceArtifactId,
+        root,
+        qualityChecks,
+        registrations,
+      }) => {
         const result = await service.produce({
           workId: 'work-1',
           actorId: 'operator-1',
@@ -253,9 +318,118 @@ describe('clip production service', () => {
           endMs: 6000,
           durationMs: 5000,
         });
+        assert.equal(qualityChecks.count, 1);
+        assert.equal(registrations.length, 1);
+        const registration = registrations[0];
+        assert.ok(registration);
+        assert.equal(registration.provenance.kind, 'clipyyy');
+        assert.equal(registration.snapshot.profile, null);
+        assert.deepEqual(registration.snapshot.captions, null);
+        assert.equal(registration.snapshot.inputs?.length, 1);
+        assert.equal(
+          JSON.stringify(registration.snapshot.render).includes('storageKey'),
+          false,
+        );
+        const registeredInput = registration.snapshot.inputs?.[0] as
+          | { sizeBytes?: unknown }
+          | undefined;
+        assert.ok(registeredInput);
+        assert.deepEqual(registration.snapshot.render?.editSpec, {
+          schemaVersion: 1,
+          kind: 'editSpec',
+          sourceArtifactId,
+          outputDurationMs: 5000,
+          profileRef: null,
+          inputFiles: [
+            {
+              id: sourceArtifactId,
+              sha256: result.link.metadata.sourceSha256,
+              sizeBytes: registeredInput.sizeBytes,
+            },
+          ],
+          timeMap: [
+            {
+              inputFileId: sourceArtifactId,
+              sourceStartMs: 1000,
+              sourceEndMs: 6000,
+              outputStartMs: 0,
+              outputEndMs: 5000,
+            },
+          ],
+          effects: [],
+        });
+        assert.equal(
+          registration.snapshot.render?.sourceSha256,
+          result.link.metadata.sourceSha256,
+        );
+        assert.equal(
+          registration.snapshot.render?.requestedModel,
+          PRIMARY_CLIP_MODEL,
+        );
+        assert.equal(registration.snapshot.render?.fallbackModel, null);
+        assert.deepEqual(registration.snapshot.render?.options, {
+          count: 1,
+          minSeconds: 5,
+          maxSeconds: 30,
+          aspect: '9:16',
+          language: 'auto',
+          whisperModel: 'small',
+        });
+        assert.match(
+          String(registration.snapshot.render?.requestFingerprint),
+          /^[0-9a-f]{64}$/,
+        );
         assert.equal(links.values.size, 2);
         const jobs = await readdir(join(root, 'jobs')).catch(() => []);
         assert.deepEqual(jobs, []);
+      },
+    );
+  });
+
+  it('rejects an engine clip that fails the shared quality check', async () => {
+    const engine = fakeEngine((request) => writeClip(request, 'bad clip'));
+    await withProduction(
+      engine,
+      async ({
+        service,
+        links,
+        sourceArtifactId,
+        qualityChecks,
+        registrations,
+      }) => {
+        await assert.rejects(
+          () =>
+            service.produce({
+              workId: 'work-1',
+              actorId: 'operator-1',
+              sourceArtifactId,
+            }),
+          (error: unknown) =>
+            error instanceof ClipProductionError &&
+            error.code === 'QUALITY_CHECK_FAILED' &&
+            error.quality?.passed === false,
+        );
+        assert.equal(engine.requests.length, 1);
+        assert.equal(qualityChecks.count, 1);
+        assert.equal(registrations.length, 0);
+        assert.equal(links.values.size, 1);
+      },
+      {
+        passed: false,
+        observed: {
+          formatName: 'mov,mp4',
+          durationMs: 5000,
+          videoDurationMs: 5000,
+          audioDurationMs: null,
+          hasVideo: true,
+          hasAudio: false,
+          videoCodec: 'h264',
+          audioCodec: null,
+          audioSilent: null,
+        },
+        findings: [
+          { code: 'FULL_DECODE_FAILED', severity: 'error', message: 'failed' },
+        ],
       },
     );
   });
@@ -268,7 +442,15 @@ describe('clip production service', () => {
     });
     await withProduction(
       engine,
-      async ({ service, links, registry, root, sourceArtifactId }) => {
+      async ({
+        service,
+        links,
+        registry,
+        root,
+        sourceArtifactId,
+        qualityChecks,
+        registrations,
+      }) => {
         const first = await service.produce({
           workId: 'work-1',
           actorId: 'operator-1',
@@ -283,7 +465,32 @@ describe('clip production service', () => {
         });
         assert.equal(repeated.reused, true);
         assert.equal(repeated.artifact.id, first.artifact.id);
+        assert.equal(repeated.version?.id, first.version?.id);
+        assert.equal(qualityChecks.count, 1);
+        assert.equal(registrations.length, 2);
         assert.equal(engine.requests.length, 1);
+
+        for (const conflict of [
+          { model: FALLBACK_CLIP_MODEL },
+          { fallbackModel: FALLBACK_CLIP_MODEL },
+          { options: { count: 2 } },
+        ]) {
+          await assert.rejects(
+            () =>
+              service.produce({
+                workId: 'work-1',
+                actorId: 'operator-1',
+                sourceArtifactId,
+                idempotencyKey: 'request-1',
+                ...conflict,
+              }),
+            (error: unknown) =>
+              error instanceof ClipProductionError &&
+              error.code === 'IDEMPOTENCY_CONFLICT',
+          );
+        }
+        assert.equal(engine.requests.length, 1);
+        assert.equal(qualityChecks.count, 1);
 
         const second = await service.produce({
           workId: 'work-1',

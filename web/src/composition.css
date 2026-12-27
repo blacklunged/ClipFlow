@@ -191,6 +191,24 @@
   margin: 0;
   padding: 2px;
 }
+.composition-background-source {
+  display: grid;
+  flex: 1 0 100%;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 16px;
+  padding-top: 8px;
+  border-top: 1px solid #e4eaef;
+}
+.composition-background-source > label {
+  display: grid;
+  align-items: start;
+  gap: 5px;
+}
+.composition-background-source select,
+.composition-background-source input[type="number"] {
+  width: 100%;
+  margin: 0;
+}
 .composition-dimensions {
   color: #31546c;
   font-size: 13px;

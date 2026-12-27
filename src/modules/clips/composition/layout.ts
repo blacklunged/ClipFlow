@@ -1,5 +1,26 @@
+export type BackgroundFit = 'cover' | 'contain';
+
 export type LayoutBackground =
-  { kind: 'blur' } | { kind: 'solid'; color: string };
+  | { kind: 'blur' }
+  | { kind: 'solid'; color: string }
+  | {
+      kind: 'image';
+      artifactId: string;
+      sha256: string;
+      fit: BackgroundFit;
+      focusX: number;
+      focusY: number;
+    }
+  | {
+      kind: 'video';
+      artifactId: string;
+      sha256: string;
+      fit: BackgroundFit;
+      focusX: number;
+      focusY: number;
+      startMs: number;
+      loop: boolean;
+    };
 
 export type CompositionLayout =
   | {
@@ -79,6 +100,29 @@ function zoomValue(value: unknown, field: string): number {
   return value;
 }
 
+function artifactId(value: unknown, field: string): string {
+  if (typeof value !== 'string' || !value.trim() || value.length > 256)
+    return fail(field);
+  return value.trim();
+}
+
+function sha256(value: unknown, field: string): string {
+  if (typeof value !== 'string' || !/^[0-9a-fA-F]{64}$/.test(value))
+    return fail(field);
+  return value.toLowerCase();
+}
+
+function backgroundFit(value: unknown, field: string): BackgroundFit {
+  if (value !== 'cover' && value !== 'contain') return fail(field);
+  return value;
+}
+
+function nonNegativeInteger(value: unknown, field: string): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0)
+    return fail(field);
+  return value;
+}
+
 function backgroundValue(value: unknown): LayoutBackground {
   const background = record(value, 'background');
   if (background.kind === 'blur') {
@@ -93,6 +137,48 @@ function backgroundValue(value: unknown): LayoutBackground {
     )
       return fail('background.color');
     return { kind: 'solid', color: background.color.toUpperCase() };
+  }
+  if (background.kind === 'image') {
+    exactKeys(
+      background,
+      ['kind', 'artifactId', 'sha256', 'fit', 'focusX', 'focusY'],
+      'background',
+    );
+    return {
+      kind: 'image',
+      artifactId: artifactId(background.artifactId, 'background.artifactId'),
+      sha256: sha256(background.sha256, 'background.sha256'),
+      fit: backgroundFit(background.fit, 'background.fit'),
+      focusX: unit(background.focusX, 'background.focusX'),
+      focusY: unit(background.focusY, 'background.focusY'),
+    };
+  }
+  if (background.kind === 'video') {
+    exactKeys(
+      background,
+      [
+        'kind',
+        'artifactId',
+        'sha256',
+        'fit',
+        'focusX',
+        'focusY',
+        'startMs',
+        'loop',
+      ],
+      'background',
+    );
+    if (typeof background.loop !== 'boolean') return fail('background.loop');
+    return {
+      kind: 'video',
+      artifactId: artifactId(background.artifactId, 'background.artifactId'),
+      sha256: sha256(background.sha256, 'background.sha256'),
+      fit: backgroundFit(background.fit, 'background.fit'),
+      focusX: unit(background.focusX, 'background.focusX'),
+      focusY: unit(background.focusY, 'background.focusY'),
+      startMs: nonNegativeInteger(background.startMs, 'background.startMs'),
+      loop: background.loop,
+    };
   }
   return fail('background.kind');
 }
@@ -217,6 +303,16 @@ export function validateCompositionLayout(input: unknown): CompositionLayout {
     };
   }
   return fail('kind');
+}
+
+export function layoutBackgroundArtifactId(
+  layout: CompositionLayout | undefined,
+): string | undefined {
+  if (!layout || layout.kind === 'cover') return undefined;
+  const { background } = layout;
+  return background.kind === 'image' || background.kind === 'video'
+    ? background.artifactId
+    : undefined;
 }
 
 export type LayoutWindow = {

@@ -1,30 +1,72 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import {
   type AcceptedMedia,
   type MediaIntake,
   MediaIntakeError,
 } from '../../sources/media-intake.js';
+import {
+  type NormalizedMediaProbe,
+  primaryVideo,
+} from '../../sources/media-probe.js';
 import { stageObject } from '../../sources/stage-object.js';
 import type {
   ArtifactWithLink,
   WorkArtifactRepository,
 } from '../../sources/work-artifacts.js';
 import { TranscriptionError } from '../../transcription/errors.js';
+import type { TranscriptSegment } from '../../transcription/importers.js';
+import type { TranscriptionService } from '../../transcription/service.js';
+import { CaptionLayoutError, generateAss } from '../captions/ass.js';
+import {
+  type BannerCaptionConflict,
+  findBannerCaptionOverlap,
+} from '../captions/banner-overlap.js';
+import {
+  type InsertCaptionConflict,
+  projectInsertCaptions,
+} from '../captions/insert-projection.js';
+import {
+  type BannerSettings,
+  BannerSettingsError,
+  parseBannerSettings,
+} from '../composition/banner-settings.js';
+import { resolveBannerInterval } from '../composition/banner-timing.js';
+import {
+  EditSpecValidationError,
+  validateEditSpecSnapshot,
+} from '../composition/edit-spec.js';
+import {
+  type InsertSettings,
+  InsertSettingsError,
+  parseInsertSettings,
+  resolveInsertTiming,
+} from '../composition/insert-settings.js';
 import {
   type CompositionLayout,
   CompositionLayoutError,
   resolveLayoutWindow,
   validateCompositionLayout,
 } from '../composition/layout.js';
+import {
+  type ClipLibrary,
+  type ClipVersion,
+  LibraryError,
+  type RegisterAcceptedClipVersionInput,
+} from '../library/library.js';
 import type {
   Mp4QualityChecker,
   Mp4QualityReport,
 } from '../quality/mp4-quality.js';
 import {
+  type BackgroundRenderLayer,
+  type BannerRenderLayer,
   type ClipRenderAdapter,
+  type InsertRenderLayer,
+  type InsertRenderTiming,
   RENDER_PROFILES,
   type RenderProfileName,
 } from './clip-renderer.js';
@@ -36,6 +78,8 @@ export interface RenderParameters {
   profile: RenderProfileName;
   captions?: RenderCaptionReference;
   layout?: CompositionLayout;
+  banner?: BannerSettings;
+  insertion?: InsertSettings;
 }
 
 export interface RenderCaptionReference {
@@ -51,11 +95,26 @@ export interface PreparedRenderRequest {
 interface ResolvedRenderRequest extends PreparedRenderRequest {
   source: ArtifactWithLink | null;
   prior: ArtifactWithLink | null;
+  background?: { layer: BackgroundRenderLayer; asset: ArtifactWithLink };
+  banner?: { layer: BannerRenderLayer; asset: ArtifactWithLink };
+  insertion?: {
+    layer: InsertRenderLayer;
+    asset: ArtifactWithLink;
+    repeatsScene: boolean;
+    captions: InsertSettings['captions'];
+  };
+  checkedCaptions?: string;
 }
 
-interface WorkRenderResult extends AcceptedMedia {
+export interface WorkRenderResult extends AcceptedMedia {
   profile: RenderProfileName;
   quality: Mp4QualityReport;
+  version?: ClipVersion;
+}
+
+export interface WorkRenderPendingResult {
+  result: WorkRenderResult;
+  registration: RegisterAcceptedClipVersionInput;
 }
 
 type ErrorCode =
@@ -78,6 +137,22 @@ export class WorkRenderError extends Error {
     options?: ErrorOptions,
   ) {
     super(code, options);
+  }
+}
+
+export class BannerCaptionOverlapError extends Error {
+  readonly code = 'CAPTION_BANNER_OVERLAP';
+
+  constructor(readonly conflict: BannerCaptionConflict) {
+    super('CAPTION_BANNER_OVERLAP');
+  }
+}
+
+export class InsertCaptionBoundaryError extends Error {
+  readonly code = 'CAPTION_INSERT_BOUNDARY';
+
+  constructor(readonly conflict: InsertCaptionConflict) {
+    super('CAPTION_INSERT_BOUNDARY');
   }
 }
 
@@ -109,6 +184,15 @@ export function parseRenderLayout(
 
 function parseRequest(body: unknown) {
   if (
+    body &&
+    typeof body === 'object' &&
+    'banner' in body &&
+    body.banner != null &&
+    'insertion' in body &&
+    body.insertion != null
+  )
+    throw new BannerSettingsError('banner', 'BANNER_INSERTION_CONFLICT');
+  if (
     !body ||
     typeof body !== 'object' ||
     Array.isArray(body) ||
@@ -121,6 +205,8 @@ function parseRequest(body: unknown) {
           'profile',
           'captions',
           'layout',
+          'banner',
+          'insertion',
           'idempotencyKey',
         ].includes(key),
     )
@@ -133,6 +219,8 @@ function parseRequest(body: unknown) {
     profile,
     captions: rawCaptions,
     layout: rawLayout,
+    banner: rawBanner,
+    insertion: rawInsertion,
     idempotencyKey,
   } = body as Record<string, unknown>;
   if (typeof sourceArtifactId !== 'string' || !sourceArtifactId.trim())
@@ -195,6 +283,10 @@ function parseRequest(body: unknown) {
     profile: profileName,
     ...(captions ? { captions } : {}),
     ...(layout ? { layout } : {}),
+    ...(rawBanner != null ? { banner: parseBannerSettings(rawBanner) } : {}),
+    ...(rawInsertion != null
+      ? { insertion: parseInsertSettings(rawInsertion) }
+      : {}),
   };
   return { parameters, idempotencyKey: idempotencyKey?.trim() };
 }
@@ -209,7 +301,9 @@ function assertSameParameters(
     previous.endMs !== requested.endMs ||
     previous.profile !== requested.profile ||
     !sameCaptionReference(previous.captions, requested.captions) ||
-    !sameLayout(previous.layout, requested.layout)
+    !sameLayout(previous.layout, requested.layout) ||
+    !isDeepStrictEqual(previous.banner ?? undefined, requested.banner) ||
+    !isDeepStrictEqual(previous.insertion ?? undefined, requested.insertion)
   )
     throw new WorkRenderError('IDEMPOTENCY_CONFLICT');
 }
@@ -221,7 +315,6 @@ function sameLayout(
   if (previous === undefined || requested === undefined)
     return previous === requested;
   try {
-    // PostgreSQL JSONB does not preserve the original order of object keys.
     return (
       JSON.stringify(validateCompositionLayout(previous)) ===
       JSON.stringify(requested)
@@ -247,13 +340,331 @@ function sameCaptionReference(
 }
 
 export interface RenderCaptionSource {
+  loadInsertCaptionSource?: TranscriptionService['loadInsertCaptionSource'];
   export(
     workId: string,
     actorId: string,
     transcriptId: string,
     format: 'ass',
     options: { revision: number; startMs: number; endMs: number },
-  ): Promise<{ content: string; cues: readonly unknown[] }>;
+  ): Promise<{ content: string; cues: readonly TranscriptSegment[] }>;
+}
+
+function resolveBanner(
+  settings: BannerSettings,
+  parameters: RenderParameters,
+  links: readonly ArtifactWithLink[],
+): NonNullable<ResolvedRenderRequest['banner']> {
+  const { material, rect } = settings;
+  const asset = links.find(({ artifact, link }) => {
+    if (artifact.id !== material.artifactId) return false;
+    if (material.kind === 'video')
+      return link.role === 'video' && artifact.mediaType?.startsWith('video/');
+    return (
+      link.role === 'image' &&
+      artifact.mediaType === 'image/png' &&
+      (material.kind === 'png' ||
+        (link.origin === 'render' && Boolean(link.metadata.bannerFrame)))
+    );
+  });
+  if (!asset) throw new WorkRenderError('NOT_FOUND');
+  const video = primaryVideo(
+    asset.link.metadata.probe as NormalizedMediaProbe | undefined,
+  );
+  if (!video) throw new BannerSettingsError('banner.material.artifactId');
+  let interval: BannerRenderLayer['interval'];
+  try {
+    interval = resolveBannerInterval(settings.timing, {
+      startMs: parameters.startMs,
+      endMs: parameters.endMs,
+      punchlineMs: settings.punchlineMs,
+    });
+  } catch (error) {
+    if (error instanceof EditSpecValidationError)
+      throw new BannerSettingsError(
+        `banner.${error.field.replace(/^scene\./, '')}`,
+      );
+    throw error;
+  }
+  const layer: BannerRenderLayer = {
+    inputPath: asset.artifact.storageKey,
+    streamIndex: video.index,
+    rect,
+    interval,
+  };
+  if (material.kind === 'video') {
+    const length = interval.endMs - interval.startMs;
+    if (!video.durationMs || length > video.durationMs - material.startMs)
+      throw new BannerSettingsError(
+        'banner.material.startMs',
+        'BANNER_VIDEO_TOO_SHORT',
+      );
+    layer.video = { startMs: material.startMs, key: material.key };
+  }
+  return { layer, asset };
+}
+
+function resolveInsertion(
+  settings: InsertSettings,
+  parameters: RenderParameters,
+  links: readonly ArtifactWithLink[],
+): NonNullable<ResolvedRenderRequest['insertion']> {
+  const asset = links.find(
+    ({ artifact, link }) =>
+      artifact.id === settings.artifactId &&
+      link.role === 'video' &&
+      artifact.mediaType?.startsWith('video/'),
+  );
+  if (!asset) throw new InsertSettingsError('insertion.artifactId');
+  const probe = asset.link.metadata.probe as NormalizedMediaProbe | undefined;
+  const video = primaryVideo(probe);
+  if (!probe || !video) throw new InsertSettingsError('insertion.artifactId');
+  if (settings.captions === 'source' && !parameters.captions)
+    throw new InsertSettingsError('insertion.captions');
+  const { map, repeatsScene } = resolveInsertTiming(
+    settings,
+    {
+      artifactId: parameters.sourceArtifactId,
+      startMs: parameters.startMs,
+      endMs: parameters.endMs,
+    },
+    {
+      durationMs:
+        video.durationMs === null
+          ? (probe.durationMs ?? 0)
+          : Math.min(
+              probe.durationMs ?? Number.MAX_SAFE_INTEGER,
+              video.durationMs +
+                Math.max(
+                  0,
+                  (video.startTimeMs ?? 0) - (probe.startTimeMs ?? 0),
+                ),
+            ),
+      hasAudio: probe.streams.some(({ kind }) => kind === 'audio'),
+    },
+  );
+  return {
+    asset,
+    repeatsScene,
+    captions: settings.captions,
+    layer: {
+      inputPath: asset.artifact.storageKey,
+      streamIndex: video.index,
+      audio: settings.audio,
+      map,
+      ...(settings.chromaKey ? { chromaKey: settings.chromaKey } : {}),
+    },
+  };
+}
+
+function resolveLayoutBackground(
+  layout: CompositionLayout | undefined,
+  links: readonly ArtifactWithLink[],
+  outputDurationMs: number,
+): ResolvedRenderRequest['background'] {
+  if (!layout || layout.kind === 'cover') return undefined;
+  const background = layout.background;
+  if (background.kind !== 'image' && background.kind !== 'video')
+    return undefined;
+  const expectedRole = background.kind === 'image' ? 'image' : 'video';
+  const asset = links.find(
+    ({ artifact, link }) =>
+      artifact.id === background.artifactId &&
+      artifact.sha256 === background.sha256 &&
+      link.role === expectedRole &&
+      artifact.mediaType?.startsWith(`${expectedRole}/`),
+  );
+  if (!asset) throw new WorkRenderError('INVALID_LAYOUT');
+  const probe = asset.link.metadata.probe as NormalizedMediaProbe | undefined;
+  const video = primaryVideo(probe);
+  if (!probe || !video) throw new WorkRenderError('INVALID_LAYOUT');
+  if (background.kind === 'image') {
+    if (!video.width || !video.height)
+      throw new WorkRenderError('INVALID_LAYOUT');
+    return {
+      asset,
+      layer: {
+        inputPath: asset.artifact.storageKey,
+        streamIndex: video.index,
+        kind: 'image',
+        fit: background.fit,
+        focusX: background.focusX,
+        focusY: background.focusY,
+      },
+    };
+  }
+
+  const durationMs = video.durationMs ?? probe.durationMs;
+  if (
+    durationMs === null ||
+    !Number.isSafeInteger(durationMs) ||
+    durationMs <= 0 ||
+    background.startMs >= durationMs ||
+    (!background.loop && background.startMs + outputDurationMs > durationMs)
+  )
+    throw new WorkRenderError('INVALID_LAYOUT');
+  return {
+    asset,
+    layer: {
+      inputPath: asset.artifact.storageKey,
+      streamIndex: video.index,
+      kind: 'video',
+      fit: background.fit,
+      focusX: background.focusX,
+      focusY: background.focusY,
+      startMs: background.startMs,
+      loop: background.loop,
+    },
+  };
+}
+
+function editSpecInputFiles(
+  source: ArtifactWithLink,
+  ...assets: Array<ArtifactWithLink | undefined>
+) {
+  const byId = new Map<string, ArtifactWithLink>();
+  for (const asset of [source, ...assets]) {
+    if (asset) byId.set(asset.artifact.id, asset);
+  }
+  return [...byId.values()].map(({ artifact }) => ({
+    id: artifact.id,
+    sha256: artifact.sha256,
+    sizeBytes: artifact.sizeBytes,
+  }));
+}
+
+function insertionEditSpec(
+  parameters: RenderParameters,
+  source: ArtifactWithLink,
+  insertion: NonNullable<ResolvedRenderRequest['insertion']>,
+  background: ResolvedRenderRequest['background'],
+) {
+  const { map } = insertion.layer;
+  return validateEditSpecSnapshot({
+    schemaVersion: 1,
+    kind: 'editSpec',
+    sourceArtifactId: source.artifact.id,
+    outputDurationMs: map.outputDurationMs,
+    profileRef: parameters.profile,
+    inputFiles: editSpecInputFiles(source, insertion.asset, background?.asset),
+    ...(parameters.layout ? { layout: parameters.layout } : {}),
+    timeMap: map.spans,
+    effects: [
+      {
+        kind: 'insert',
+        settings: parameters.insertion,
+        cutSourceMs: map.cutSourceMs,
+        punchlineOutputMs: map.punchlineOutputMs,
+      },
+      ...(parameters.captions
+        ? [{ kind: 'captions', ...parameters.captions }]
+        : []),
+    ],
+  });
+}
+
+function bannerEditSpec(
+  parameters: RenderParameters,
+  source: ArtifactWithLink,
+  banner: NonNullable<ResolvedRenderRequest['banner']>,
+  background: ResolvedRenderRequest['background'],
+) {
+  const { startMs, endMs, profile, captions } = parameters;
+  const outputDurationMs = endMs - startMs;
+  const sourceArtifactId = source.artifact.id;
+  return validateEditSpecSnapshot({
+    schemaVersion: 1,
+    kind: 'editSpec',
+    sourceArtifactId,
+    outputDurationMs,
+    profileRef: profile,
+    inputFiles: editSpecInputFiles(source, banner.asset, background?.asset),
+    ...(parameters.layout ? { layout: parameters.layout } : {}),
+    timeMap: [
+      {
+        inputFileId: sourceArtifactId,
+        sourceStartMs: startMs,
+        sourceEndMs: endMs,
+        outputStartMs: 0,
+        outputEndMs: outputDurationMs,
+      },
+    ],
+    effects: [
+      {
+        kind: 'banner',
+        settings: parameters.banner,
+        interval: banner.layer.interval,
+      },
+      ...(captions ? [{ kind: 'captions', ...captions }] : []),
+    ],
+  });
+}
+
+function basicEditSpec(
+  parameters: RenderParameters,
+  source: ArtifactWithLink,
+  background: ResolvedRenderRequest['background'],
+) {
+  const { startMs, endMs, profile, captions } = parameters;
+  const outputDurationMs = endMs - startMs;
+  return validateEditSpecSnapshot({
+    schemaVersion: 1,
+    kind: 'editSpec',
+    sourceArtifactId: source.artifact.id,
+    outputDurationMs,
+    profileRef: profile,
+    inputFiles: editSpecInputFiles(source, background?.asset),
+    ...(parameters.layout ? { layout: parameters.layout } : {}),
+    timeMap: [
+      {
+        inputFileId: source.artifact.id,
+        sourceStartMs: startMs,
+        sourceEndMs: endMs,
+        outputStartMs: 0,
+        outputEndMs: outputDurationMs,
+      },
+    ],
+    effects: captions ? [{ kind: 'captions', ...captions }] : [],
+  });
+}
+
+function snapshotInputs(metadata: Record<string, unknown>) {
+  const editSpec = metadata.editSpec;
+  if (!editSpec || typeof editSpec !== 'object' || Array.isArray(editSpec))
+    return [];
+  const files = (editSpec as Record<string, unknown>).inputFiles;
+  if (!Array.isArray(files)) return [];
+  return files.flatMap((file) => {
+    if (!file || typeof file !== 'object' || Array.isArray(file)) return [];
+    const value = file as Record<string, unknown>;
+    if (
+      typeof value.id !== 'string' ||
+      typeof value.sha256 !== 'string' ||
+      typeof value.sizeBytes !== 'number'
+    )
+      return [];
+    return [
+      {
+        artifactId: value.id,
+        sha256: value.sha256,
+        sizeBytes: value.sizeBytes,
+      },
+    ];
+  });
+}
+
+function captionReference(value: unknown): RenderCaptionReference | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const captions = value as Record<string, unknown>;
+  if (
+    typeof captions.transcriptId !== 'string' ||
+    typeof captions.revision !== 'number'
+  )
+    return null;
+  return {
+    transcriptId: captions.transcriptId,
+    revision: captions.revision,
+  };
 }
 
 export class WorkRenderService {
@@ -261,7 +672,7 @@ export class WorkRenderService {
     string,
     {
       parameters: RenderParameters;
-      result: Promise<WorkRenderResult>;
+      result: Promise<WorkRenderPendingResult>;
     }
   >();
 
@@ -276,6 +687,7 @@ export class WorkRenderService {
     private readonly stagingDirectory: string,
     private readonly resources: WorkRenderResources,
     private readonly captions?: RenderCaptionSource,
+    private readonly registrar?: Pick<ClipLibrary, 'registerAccepted'>,
   ) {}
 
   async prepare(
@@ -297,9 +709,36 @@ export class WorkRenderService {
     body: unknown,
     signal?: AbortSignal,
   ): Promise<WorkRenderResult> {
-    const { source, parameters, idempotencyKey, prior } =
-      await this.resolveRequest(workId, actorId, body);
-    if (prior) return this.reuse(prior, parameters);
+    const pending = await this.renderPending(workId, actorId, body, signal);
+    return this.register(pending);
+  }
+
+  async renderPending(
+    workId: string,
+    actorId: string,
+    body: unknown,
+    signal?: AbortSignal,
+    options: { producerStepId?: string | null } = {},
+  ): Promise<WorkRenderPendingResult> {
+    const {
+      source,
+      parameters,
+      idempotencyKey,
+      prior,
+      banner,
+      insertion,
+      background,
+      checkedCaptions,
+    } = await this.resolveRequest(workId, actorId, body);
+    const producerStepId = options.producerStepId ?? null;
+    if (prior)
+      return this.pendingFromMedia(
+        workId,
+        actorId,
+        prior,
+        parameters,
+        producerStepId,
+      );
     if (!source) throw new WorkRenderError('NOT_FOUND');
 
     const originRef = idempotencyKey
@@ -309,7 +748,11 @@ export class WorkRenderService {
     const active = this.active.get(activeKey);
     if (active) {
       assertSameParameters(active.parameters, parameters);
-      return { ...(await active.result), reused: true };
+      const pending = await active.result;
+      return {
+        ...pending,
+        result: { ...pending.result, reused: true },
+      };
     }
     const result = this.renderAndAccept(
       workId,
@@ -317,13 +760,37 @@ export class WorkRenderService {
       source,
       originRef,
       parameters,
+      banner,
+      insertion,
+      background,
+      checkedCaptions,
       signal,
+      producerStepId,
     );
     this.active.set(activeKey, { parameters, result });
     try {
       return await result;
     } finally {
       this.active.delete(activeKey);
+    }
+  }
+
+  private async register(
+    pending: WorkRenderPendingResult,
+  ): Promise<WorkRenderResult> {
+    if (!this.registrar) return pending.result;
+    try {
+      const registered = await this.registrar.registerAccepted(
+        pending.registration,
+      );
+      return { ...pending.result, version: registered.version };
+    } catch (error) {
+      if (
+        error instanceof LibraryError &&
+        error.code === 'REGISTRATION_CONFLICT'
+      )
+        throw new WorkRenderError('IDEMPOTENCY_CONFLICT');
+      throw error;
     }
   }
 
@@ -347,7 +814,8 @@ export class WorkRenderService {
       }
     }
 
-    const linked = (await this.links.list(workId, actorId)).filter(
+    const links = await this.links.list(workId, actorId);
+    const linked = links.filter(
       (item) => item.artifact.id === parameters.sourceArtifactId,
     );
     if (!linked.length) throw new WorkRenderError('NOT_FOUND');
@@ -372,22 +840,192 @@ export class WorkRenderService {
         return { parameters, idempotencyKey, source: null, prior };
       }
     }
-    return { parameters, idempotencyKey, source, prior: null };
+    const banner = parameters.banner
+      ? resolveBanner(parameters.banner, parameters, links)
+      : undefined;
+    const insertion = parameters.insertion
+      ? resolveInsertion(parameters.insertion, parameters, links)
+      : undefined;
+    const background = resolveLayoutBackground(
+      parameters.layout,
+      links,
+      insertion?.layer.map.outputDurationMs ??
+        parameters.endMs - parameters.startMs,
+    );
+    let checkedCaptions: string | undefined;
+    if (banner && parameters.captions) {
+      const exported = await this.exportCaptions(
+        workId,
+        actorId,
+        parameters,
+        parameters.captions,
+      );
+      const conflict = findBannerCaptionOverlap(
+        banner.layer.rect,
+        banner.layer.interval,
+        exported.cues,
+      );
+      if (conflict) throw new BannerCaptionOverlapError(conflict);
+      checkedCaptions = exported.content;
+    }
+    if (insertion && parameters.captions) {
+      checkedCaptions = await this.exportInsertCaptions(
+        workId,
+        actorId,
+        parameters.captions,
+        insertion,
+        source,
+        links,
+      );
+    }
+    return {
+      parameters,
+      idempotencyKey,
+      source,
+      prior: null,
+      banner,
+      insertion,
+      background,
+      checkedCaptions,
+    };
   }
 
-  private reuse(
-    prior: ArtifactWithLink,
+  private async pendingFromMedia(
+    workId: string,
+    actorId: string,
+    media: ArtifactWithLink,
     parameters: RenderParameters,
-  ): WorkRenderResult {
-    const metadata = prior.link.metadata;
+    producerStepId: string | null,
+  ): Promise<WorkRenderPendingResult> {
+    const metadata = media.link.metadata;
     assertSameParameters(metadata, parameters);
+    const quality = metadata.quality as Mp4QualityReport | undefined;
+    if (!quality) throw new WorkRenderError('INVALID_REQUEST');
+    let renderMetadata = metadata;
+    if (typeof renderMetadata.profile !== 'string')
+      renderMetadata = { ...renderMetadata, profile: parameters.profile };
+    if (
+      !renderMetadata.editSpec ||
+      typeof renderMetadata.editSpec !== 'object' ||
+      Array.isArray(renderMetadata.editSpec)
+    ) {
+      const links = await this.links.list(workId, actorId);
+      const source = links.find(
+        ({ artifact, link }) =>
+          artifact.id === parameters.sourceArtifactId && link.role === 'video',
+      );
+      if (!source) throw new WorkRenderError('NOT_FOUND');
+      const background = resolveLayoutBackground(
+        parameters.layout,
+        links,
+        parameters.endMs - parameters.startMs,
+      );
+      renderMetadata = {
+        ...renderMetadata,
+        editSpec: basicEditSpec(parameters, source, background),
+      };
+    }
     return {
-      ...prior,
-      reused: true,
-      metadata,
-      profile: parameters.profile,
-      quality: metadata.quality as Mp4QualityReport,
+      result: {
+        ...media,
+        reused: 'reused' in media ? Boolean(media.reused) : true,
+        metadata,
+        profile: parameters.profile,
+        quality,
+      },
+      registration: {
+        workId,
+        actorId,
+        linkId: media.link.id,
+        artifactId: media.artifact.id,
+        sha256: media.artifact.sha256,
+        sizeBytes: media.artifact.sizeBytes,
+        clipId: null,
+        producerStepId,
+        provenance: { kind: 'render' },
+        quality,
+        snapshot: {
+          profile: parameters.profile,
+          render: renderMetadata,
+          inputs: snapshotInputs(renderMetadata),
+          captions:
+            captionReference(metadata.captions) ?? parameters.captions ?? null,
+        },
+      },
     };
+  }
+
+  private async exportCaptions(
+    workId: string,
+    actorId: string,
+    parameters: RenderParameters,
+    captions: RenderCaptionReference,
+  ) {
+    if (!this.captions) throw new WorkRenderError('INVALID_REQUEST');
+    const exported = await this.captions.export(
+      workId,
+      actorId,
+      captions.transcriptId,
+      'ass',
+      {
+        revision: captions.revision,
+        startMs: parameters.startMs,
+        endMs: parameters.endMs,
+      },
+    );
+    if (exported.cues.length === 0)
+      throw new TranscriptionError('CAPTIONS_EMPTY_IN_RANGE', 'captions');
+    return exported;
+  }
+
+  private async exportInsertCaptions(
+    workId: string,
+    actorId: string,
+    captions: RenderCaptionReference,
+    insertion: NonNullable<ResolvedRenderRequest['insertion']>,
+    source: ArtifactWithLink,
+    links: readonly ArtifactWithLink[],
+  ): Promise<string> {
+    if (!this.captions?.loadInsertCaptionSource)
+      throw new WorkRenderError('INVALID_REQUEST');
+    const { transcript, trustedWords } =
+      await this.captions.loadInsertCaptionSource(
+        workId,
+        actorId,
+        captions.transcriptId,
+        captions.revision,
+      );
+    const sameSource =
+      transcript.audioArtifactId === source.artifact.id ||
+      links.some(
+        ({ artifact, link }) =>
+          artifact.id === transcript.audioArtifactId &&
+          link.origin === 'extractedAudio' &&
+          link.metadata.sourceArtifactId === source.artifact.id &&
+          link.metadata.sourceSha256 === source.artifact.sha256,
+      );
+    if (!sameSource) throw new InsertSettingsError('captions.transcriptId');
+    const { cues, conflicts } = projectInsertCaptions(
+      transcript.segments,
+      insertion.layer.map,
+      insertion.captions === 'source',
+      trustedWords,
+    );
+    const conflict = conflicts[0];
+    if (conflict) throw new InsertCaptionBoundaryError(conflict);
+    if (!cues.length)
+      throw new TranscriptionError('CAPTIONS_EMPTY_IN_RANGE', 'captions');
+    try {
+      return generateAss(cues);
+    } catch (error) {
+      if (!(error instanceof CaptionLayoutError)) throw error;
+      throw new TranscriptionError(
+        'CAPTION_TOO_WIDE',
+        'segments',
+        { segmentIndex: error.segmentIndex },
+        { cause: error },
+      );
+    }
   }
 
   private async renderAndAccept(
@@ -396,8 +1034,13 @@ export class WorkRenderService {
     source: ArtifactWithLink,
     originRef: string,
     parameters: RenderParameters,
+    banner: ResolvedRenderRequest['banner'],
+    insertion: ResolvedRenderRequest['insertion'],
+    background: ResolvedRenderRequest['background'],
+    checkedCaptions: string | undefined,
     signal?: AbortSignal,
-  ): Promise<WorkRenderResult> {
+    producerStepId: string | null = null,
+  ): Promise<WorkRenderPendingResult> {
     return this.resources.run(
       async () => {
         await mkdir(this.stagingDirectory, { recursive: true, mode: 0o700 });
@@ -406,53 +1049,61 @@ export class WorkRenderService {
         const releaseActive = this.resources.markActive(directory);
         const filename = 'render.mp4';
         const outputPath = join(directory, filename);
-        const { startMs, endMs, profile, captions, layout } = parameters;
+        const { startMs, endMs, profile, captions } = parameters;
         try {
           let subtitlePath: string | undefined;
+          let assSha256: string | undefined;
           if (captions) {
-            if (!this.captions) throw new WorkRenderError('INVALID_REQUEST');
-            const exported = await this.captions.export(
-              workId,
-              actorId,
-              captions.transcriptId,
-              'ass',
-              {
-                revision: captions.revision,
-                startMs,
-                endMs,
-              },
-            );
-            if (exported.cues.length === 0)
-              throw new TranscriptionError(
-                'CAPTIONS_EMPTY_IN_RANGE',
-                'captions',
-              );
+            const content =
+              checkedCaptions ??
+              (await this.exportCaptions(workId, actorId, parameters, captions))
+                .content;
+            assSha256 = createHash('sha256')
+              .update(content, 'utf8')
+              .digest('hex');
             subtitlePath = join(directory, 'captions.ass');
-            await writeFile(subtitlePath, exported.content, {
+            await writeFile(subtitlePath, content, {
               encoding: 'utf8',
               mode: 0o600,
             });
           }
+          const editSpec = banner
+            ? bannerEditSpec(parameters, source, banner, background)
+            : insertion
+              ? insertionEditSpec(parameters, source, insertion, background)
+              : basicEditSpec(parameters, source, background);
+          let timing: InsertRenderTiming | undefined;
           try {
-            await this.renderer.render({
+            const observed = await this.renderer.render({
               inputPath: source.artifact.storageKey,
               outputPath,
               startMs,
               endMs,
               profile,
-              ...(layout ? { layout } : {}),
+              ...(parameters.layout ? { layout: parameters.layout } : {}),
+              ...(background ? { background: background.layer } : {}),
               ...(subtitlePath ? { subtitlePath } : {}),
+              ...(banner ? { banner: banner.layer } : {}),
+              ...(insertion ? { insertion: insertion.layer } : {}),
               signal,
             });
+            if (observed) timing = observed;
           } catch (error) {
             throw new WorkRenderError('RENDER_FAILED', undefined, {
               cause: error,
             });
           }
-          const durationMs = endMs - startMs;
+          const durationMs =
+            insertion?.layer.map.outputDurationMs ?? endMs - startMs;
           const quality = await this.qualityChecker.inspect(
             outputPath,
-            { allowedVideoCodecs: ['h264'], durationMs },
+            {
+              allowedVideoCodecs: ['h264'],
+              durationMs,
+              ...(insertion
+                ? { durationToleranceMs: Math.ceil(1000 / 30) }
+                : {}),
+            },
             signal,
           );
           if (!quality.passed) {
@@ -485,17 +1136,37 @@ export class WorkRenderService {
               staged,
               metadata: {
                 ...parameters,
+                editSpec,
+                ...(assSha256 ? { assSha256 } : {}),
+                ...(banner ? { bannerInterval: banner.layer.interval } : {}),
+                ...(insertion
+                  ? {
+                      ...(timing ? { insertionVideoTiming: timing } : {}),
+                      insertionInterval: {
+                        startMs: insertion.layer.map.spans[1].outputStartMs,
+                        endMs: insertion.layer.map.spans[1].outputEndMs,
+                      },
+                    }
+                  : {}),
                 sourceSha256: source.artifact.sha256,
                 boundaries: { startMs, endMs, durationMs },
                 quality,
-                warnings: quality.findings
-                  .filter(({ severity }) => severity === 'warning')
-                  .map(({ code }) => code),
+                warnings: [
+                  ...(insertion?.repeatsScene ? ['INSERT_REPEATS_SCENE'] : []),
+                  ...quality.findings
+                    .filter(({ severity }) => severity === 'warning')
+                    .map(({ code }) => code),
+                ],
               },
               signal,
             });
-            if (media.reused) return this.reuse(media, parameters);
-            return { ...media, profile, quality };
+            return this.pendingFromMedia(
+              workId,
+              actorId,
+              media,
+              parameters,
+              producerStepId ?? null,
+            );
           } catch (error) {
             if (
               error instanceof MediaIntakeError &&
@@ -506,7 +1177,14 @@ export class WorkRenderService {
                 'render',
                 originRef,
               );
-              if (prior) return this.reuse(prior, parameters);
+              if (prior)
+                return this.pendingFromMedia(
+                  workId,
+                  actorId,
+                  prior,
+                  parameters,
+                  producerStepId ?? null,
+                );
             }
             throw error;
           }

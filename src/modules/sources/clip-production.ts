@@ -1,10 +1,28 @@
 import { createReadStream } from 'node:fs';
 import { mkdir, rm } from 'node:fs/promises';
 import { basename, join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { validateEditSpecSnapshot } from '../clips/composition/edit-spec.js';
+import {
+  LibraryError,
+  type ClipLibrary,
+  type ClipVersion,
+  type RegisterAcceptedClipVersionInput,
+} from '../clips/library/library.js';
+import type {
+  Mp4QualityChecker,
+  Mp4QualityReport,
+} from '../clips/quality/mp4-quality.js';
 import { stageObject } from './stage-object.js';
-import type { AcceptedMedia, MediaIntake } from './media-intake.js';
-import type { WorkArtifactRepository } from './work-artifacts.js';
+import {
+  type AcceptedMedia,
+  type MediaIntake,
+  MediaIntakeError,
+} from './media-intake.js';
+import type {
+  ArtifactWithLink,
+  WorkArtifactRepository,
+} from './work-artifacts.js';
 
 export const PRIMARY_CLIP_MODEL = 'moonshotai/kimi-k3.1-pro';
 export const FALLBACK_CLIP_MODEL = 'minimax/minimax-m4';
@@ -95,12 +113,14 @@ export type ClipProductionErrorCode =
   | 'INVALID_OPTIONS'
   | 'INVALID_IDEMPOTENCY_KEY'
   | 'IDEMPOTENCY_CONFLICT'
+  | 'QUALITY_CHECK_FAILED'
   | 'CLIP_ENGINE_FAILED';
 
 export class ClipProductionError extends Error {
   constructor(
     readonly code: ClipProductionErrorCode,
     readonly detail?: string,
+    readonly quality?: Mp4QualityReport,
   ) {
     super(detail ? `${code}: ${detail}` : code);
   }
@@ -119,6 +139,8 @@ export interface ClipProductionInput {
 
 export interface ClipProductionResult extends AcceptedMedia {
   reused: boolean;
+  quality?: Mp4QualityReport;
+  version?: ClipVersion;
   engine: ClipEngineResult['engine'];
   runId: string | null;
   requestedModel: string;
@@ -174,6 +196,142 @@ function validateOptions(
   return { count, minSeconds, maxSeconds, aspect, language, whisperModel };
 }
 
+function requestFingerprint(input: {
+  sourceArtifactId: string;
+  sourceSha256: string;
+  requestedModel: ClipModel;
+  fallbackModel: ClipModel | undefined;
+  options: ClipEngineOptions;
+}): string {
+  return createHash('sha256')
+    .update(
+      JSON.stringify({
+        version: 1,
+        operation: 'clipyyy',
+        engineRevision: CLIPYYY_REVISION,
+        sourceArtifactId: input.sourceArtifactId,
+        sourceSha256: input.sourceSha256,
+        requestedModel: input.requestedModel,
+        fallbackModel: input.fallbackModel ?? null,
+        options: input.options,
+      }),
+      'utf8',
+    )
+    .digest('hex');
+}
+
+function clipEditSpec(source: ArtifactWithLink, clip: ProducedClip) {
+  return validateEditSpecSnapshot({
+    schemaVersion: 1,
+    kind: 'editSpec',
+    sourceArtifactId: source.artifact.id,
+    outputDurationMs: clip.durationMs,
+    profileRef: null,
+    inputFiles: [
+      {
+        id: source.artifact.id,
+        sha256: source.artifact.sha256,
+        sizeBytes: source.artifact.sizeBytes,
+      },
+    ],
+    timeMap: [
+      {
+        inputFileId: source.artifact.id,
+        sourceStartMs: clip.startMs,
+        sourceEndMs: clip.endMs,
+        outputStartMs: 0,
+        outputEndMs: clip.durationMs,
+      },
+    ],
+    effects: [],
+  });
+}
+
+function metadataEditSpec(
+  source: ArtifactWithLink,
+  metadata: Record<string, unknown>,
+) {
+  const existing = metadata.editSpec;
+  if (existing && typeof existing === 'object' && !Array.isArray(existing))
+    return existing;
+  const boundaries = metadata.boundaries;
+  if (
+    !boundaries ||
+    typeof boundaries !== 'object' ||
+    Array.isArray(boundaries)
+  )
+    throw new ClipProductionError(
+      'CLIP_ENGINE_FAILED',
+      'clip boundaries missing',
+    );
+  const values = boundaries as Record<string, unknown>;
+  if (
+    typeof values.startMs !== 'number' ||
+    typeof values.endMs !== 'number' ||
+    typeof values.durationMs !== 'number'
+  )
+    throw new ClipProductionError(
+      'CLIP_ENGINE_FAILED',
+      'clip boundaries invalid',
+    );
+  return clipEditSpec(source, {
+    filePath: source.artifact.storageKey,
+    title: '',
+    postTitle: '',
+    caption: '',
+    hashtags: [],
+    startMs: values.startMs,
+    endMs: values.endMs,
+    durationMs: values.durationMs,
+  });
+}
+
+function clipResult(
+  media: AcceptedMedia,
+  quality: Mp4QualityReport | undefined,
+  version: ClipVersion | undefined,
+  fallback: {
+    requestedModel: string;
+    model: string;
+    runId: string | null;
+  },
+): ClipProductionResult {
+  const metadata = media.link.metadata;
+  const reportedEngine = metadata.engine as
+    | ClipEngineResult['engine']
+    | undefined;
+  return {
+    ...media,
+    reused: media.reused,
+    ...(quality ? { quality } : {}),
+    ...(version ? { version } : {}),
+    engine: reportedEngine ?? {
+      name: 'clipyyy',
+      version: 'unknown',
+      revision: CLIPYYY_REVISION,
+    },
+    runId: fallback.runId,
+    requestedModel: String(metadata.requestedModel ?? fallback.requestedModel),
+    model: String(metadata.model ?? fallback.model),
+    provider: String(metadata.provider ?? 'unknown'),
+    cost: (metadata.cost as ClipCost | undefined) ?? { status: 'unknown' },
+  };
+}
+
+function storedQuality(value: unknown): Mp4QualityReport | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value))
+    return undefined;
+  const quality = value as Partial<Mp4QualityReport>;
+  if (
+    typeof quality.passed !== 'boolean' ||
+    !quality.observed ||
+    typeof quality.observed !== 'object' ||
+    !Array.isArray(quality.findings)
+  )
+    return undefined;
+  return quality as Mp4QualityReport;
+}
+
 /** Runs a media engine, then preserves its output as a validated Work artifact. */
 export class ClipProductionService {
   constructor(
@@ -184,6 +342,8 @@ export class ClipProductionService {
     private readonly stagingDirectory: string,
     private readonly jobsDirectory: string,
     private readonly modelCacheDirectory: string,
+    private readonly qualityChecker?: Pick<Mp4QualityChecker, 'inspect'>,
+    private readonly registrar?: Pick<ClipLibrary, 'registerAccepted'>,
   ) {}
 
   async produce(input: ClipProductionInput): Promise<ClipProductionResult> {
@@ -219,50 +379,27 @@ export class ClipProductionService {
     const originRef = input.idempotencyKey
       ? `clipyyy:key:${input.idempotencyKey.trim()}`
       : null;
+    const fingerprint = requestFingerprint({
+      sourceArtifactId: source.artifact.id,
+      sourceSha256: source.artifact.sha256,
+      requestedModel,
+      fallbackModel,
+      options,
+    });
     if (originRef) {
       const prior = await this.links.findByOrigin(
         input.workId,
         'clipyyy',
         originRef,
       );
-      if (prior) {
-        const priorSource = prior.link.metadata.sourceArtifactId;
-        if (priorSource !== undefined && priorSource !== input.sourceArtifactId)
-          throw new ClipProductionError(
-            'IDEMPOTENCY_CONFLICT',
-            'idempotency key belongs to another source',
-          );
-        return {
-          ...prior,
-          reused: true,
-          metadata: prior.link.metadata,
-          engine: {
-            name: 'clipyyy',
-            version: String(
-              (
-                prior.link.metadata.engine as
-                  | Record<string, unknown>
-                  | undefined
-              )?.version ?? 'unknown',
-            ),
-            revision: CLIPYYY_REVISION,
-          },
-          runId: null,
-          requestedModel: String(
-            (prior.link.metadata.requestedModel as string | undefined) ??
-              requestedModel,
-          ),
-          model: String(
-            (prior.link.metadata.model as string | undefined) ?? requestedModel,
-          ),
-          provider: String(
-            (prior.link.metadata.provider as string | undefined) ?? 'unknown',
-          ),
-          cost: (prior.link.metadata.cost as ClipCost | undefined) ?? {
-            status: 'unknown',
-          },
-        };
-      }
+      if (prior)
+        return this.reusePrior({
+          prior,
+          source,
+          fingerprint,
+          requestedModel,
+          signal: input.signal,
+        });
     }
 
     const jobDirectory = join(this.jobsDirectory, randomUUID());
@@ -294,6 +431,11 @@ export class ClipProductionService {
           'CLIP_ENGINE_FAILED',
           'engine returned no clips',
         );
+      const quality = await this.inspect(
+        clip.filePath,
+        clip.durationMs,
+        input.signal,
+      );
       const staged = await stageObject(
         createReadStream(clip.filePath),
         this.stagingDirectory,
@@ -307,8 +449,11 @@ export class ClipProductionService {
         sourceSha256: source.artifact.sha256,
         requestedModel,
         model: result.model,
+        fallbackModel: fallbackModel ?? null,
+        options,
         provider: result.provider,
         cost: result.cost,
+        requestFingerprint: fingerprint,
         boundaries: {
           startMs: clip.startMs,
           endMs: clip.endMs,
@@ -318,31 +463,189 @@ export class ClipProductionService {
         postTitle: clip.postTitle,
         caption: clip.caption,
         hashtags: clip.hashtags,
+        editSpec: clipEditSpec(source, clip),
+        ...(quality ? { quality } : {}),
       };
-      const media = await this.intake.accept({
-        workId: input.workId,
-        actorId: input.actorId,
-        role: 'clip',
-        origin: 'clipyyy',
-        originRef: originRef ?? `clipyyy:run:${result.runId}`,
-        filename,
-        staged,
-        metadata,
-        signal: input.signal,
-      });
-      return {
-        ...media,
-        engine: result.engine,
-        runId: result.runId,
-        requestedModel,
-        model: result.model,
-        provider: result.provider,
-        cost: result.cost,
-      };
+      try {
+        const media = await this.intake.accept({
+          workId: input.workId,
+          actorId: input.actorId,
+          role: 'clip',
+          origin: 'clipyyy',
+          originRef: originRef ?? `clipyyy:run:${result.runId}`,
+          filename,
+          staged,
+          metadata,
+          signal: input.signal,
+        });
+        const actualQuality = storedQuality(media.metadata.quality) ?? quality;
+        const version = await this.registerAccepted(
+          source,
+          media,
+          actualQuality,
+          options,
+        );
+        return clipResult(media, actualQuality, version, {
+          requestedModel,
+          model: result.model,
+          runId: result.runId,
+        });
+      } catch (error) {
+        if (
+          originRef &&
+          error instanceof MediaIntakeError &&
+          error.code === 'IDEMPOTENCY_CONFLICT'
+        ) {
+          const prior = await this.links.findByOrigin(
+            input.workId,
+            'clipyyy',
+            originRef,
+          );
+          if (prior)
+            return this.reusePrior({
+              prior,
+              source,
+              fingerprint,
+              requestedModel,
+              signal: input.signal,
+            });
+        }
+        throw error;
+      }
     } finally {
       await rm(jobDirectory, { recursive: true, force: true }).catch(
         () => undefined,
       );
+    }
+  }
+
+  private async reusePrior(input: {
+    prior: ArtifactWithLink;
+    source: ArtifactWithLink;
+    fingerprint: string;
+    requestedModel: string;
+    signal?: AbortSignal;
+  }): Promise<ClipProductionResult> {
+    const metadata = input.prior.link.metadata;
+    const priorSource = metadata.sourceArtifactId;
+    const storedFingerprint = metadata.requestFingerprint;
+    if (
+      (priorSource !== undefined && priorSource !== input.source.artifact.id) ||
+      (storedFingerprint !== undefined &&
+        storedFingerprint !== input.fingerprint)
+    )
+      throw new ClipProductionError(
+        'IDEMPOTENCY_CONFLICT',
+        'idempotency key belongs to another request',
+      );
+    const accepted: AcceptedMedia = {
+      ...input.prior,
+      reused: true,
+      metadata,
+    };
+    const boundaries = metadata.boundaries as
+      | { durationMs?: unknown }
+      | undefined;
+    const quality =
+      storedQuality(metadata.quality) ??
+      (await this.inspect(
+        input.prior.artifact.storageKey,
+        typeof boundaries?.durationMs === 'number'
+          ? boundaries.durationMs
+          : undefined,
+        input.signal,
+      ));
+    const version = await this.registerAccepted(
+      input.source,
+      accepted,
+      quality,
+      metadata.options as ClipEngineOptions | undefined,
+    );
+    return clipResult(accepted, quality, version, {
+      requestedModel: input.requestedModel,
+      model: input.requestedModel,
+      runId: null,
+    });
+  }
+
+  private async inspect(
+    path: string,
+    durationMs: number | undefined,
+    signal?: AbortSignal,
+  ): Promise<Mp4QualityReport | undefined> {
+    if (!this.qualityChecker) return undefined;
+    const quality = await this.qualityChecker.inspect(
+      path,
+      {
+        allowedVideoCodecs: ['h264'],
+        ...(durationMs === undefined ? {} : { durationMs }),
+      },
+      signal,
+    );
+    if (!quality.passed)
+      throw new ClipProductionError(
+        'QUALITY_CHECK_FAILED',
+        'clip quality check failed',
+        quality,
+      );
+    return quality;
+  }
+
+  private async registerAccepted(
+    source: ArtifactWithLink,
+    media: AcceptedMedia,
+    quality: Mp4QualityReport | undefined,
+    options: ClipEngineOptions | undefined,
+  ): Promise<ClipVersion | undefined> {
+    if (!this.registrar) return undefined;
+    if (!quality)
+      throw new ClipProductionError(
+        'QUALITY_CHECK_FAILED',
+        'clip quality report is required',
+      );
+    const metadata = media.link.metadata;
+    const render = {
+      ...metadata,
+      ...(options ? { options } : {}),
+      editSpec: metadataEditSpec(source, metadata),
+      quality,
+    };
+    const registration: RegisterAcceptedClipVersionInput = {
+      workId: media.link.workId,
+      actorId: media.link.actorId,
+      linkId: media.link.id,
+      artifactId: media.artifact.id,
+      sha256: media.artifact.sha256,
+      sizeBytes: media.artifact.sizeBytes,
+      clipId: null,
+      producerStepId: null,
+      provenance: { kind: 'clipyyy' },
+      quality,
+      snapshot: {
+        profile: null,
+        render,
+        inputs: [
+          {
+            artifactId: source.artifact.id,
+            sha256: source.artifact.sha256,
+            sizeBytes: source.artifact.sizeBytes,
+          },
+        ],
+        captions: null,
+      },
+    };
+    try {
+      return (await this.registrar.registerAccepted(registration)).version;
+    } catch (error) {
+      if (
+        error instanceof LibraryError &&
+        error.code === 'REGISTRATION_CONFLICT'
+      )
+        throw new ClipProductionError(
+          'IDEMPOTENCY_CONFLICT',
+          'clip registration conflicts with the existing delivery',
+        );
+      throw error;
     }
   }
 

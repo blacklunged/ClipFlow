@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { mkdtemp, readdir, rm } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -18,8 +18,13 @@ import {
 } from '../infrastructure/process/temporary-artifacts.js';
 import { SqlArtifactRegistry } from '../infrastructure/storage/sql-artifact-registry.js';
 import { SqlWorkArtifactRepository } from '../infrastructure/storage/sql-work-artifact-repository.js';
+import { ClipLibrary } from '../modules/clips/library/library.js';
 import { Mp4QualityChecker } from '../modules/clips/quality/mp4-quality.js';
-import { WorkRenderService } from '../modules/clips/render/work-render.js';
+import {
+  WorkRenderError,
+  type WorkRenderResources,
+  WorkRenderService,
+} from '../modules/clips/render/work-render.js';
 import {
   BackgroundRenderHandler,
   BackgroundRenderService,
@@ -96,8 +101,10 @@ interface RenderRuntime {
   works: WorkRepository;
   links: SqlWorkArtifactRepository;
   intake: MediaIntake;
+  library: ClipLibrary;
   renders: WorkRenderService;
   renderCalls: { count: number };
+  qualityChecks: { count: number };
   backgroundRenders: BackgroundRenderService;
   runs: PipelineRunService;
 }
@@ -159,7 +166,34 @@ async function createRuntime(
   const validator = new RoleMediaValidator(probe, decoder);
   const intake = new MediaIntake(validator, objects, links);
   const renderCalls = { count: 0 };
+  const qualityChecks = { count: 0 };
   const renderer = new FfmpegClipRenderer(executor, probe, mediaResources);
+  const checker = new Mp4QualityChecker(
+    probe,
+    decoder,
+    new FfmpegSilenceDetector(executor, { timeoutMs: 30_000 }),
+  );
+  const sharedChecker: Pick<Mp4QualityChecker, 'inspect'> = {
+    inspect(filePath, expected, signal) {
+      qualityChecks.count += 1;
+      return checker.inspect(filePath, expected, signal);
+    },
+  };
+  const renderResources: WorkRenderResources = {
+    run: (operation, options) => mediaResources.run(operation, options),
+    cleanup: (rootDirectory: string) =>
+      cleanupOrphanedTemporaryDirectories({
+        rootDirectory,
+        kind: 'render',
+      }),
+    markActive: markTemporaryPathActive,
+  };
+  const library = new ClipLibrary(
+    db,
+    links,
+    sharedChecker,
+    renderResources.run,
+  );
   const renders = new WorkRenderService(
     {
       async render(request) {
@@ -167,24 +201,14 @@ async function createRuntime(
         return renderer.render(request);
       },
     },
-    new Mp4QualityChecker(
-      probe,
-      decoder,
-      new FfmpegSilenceDetector(executor, { timeoutMs: 30_000 }),
-    ),
+    sharedChecker,
     works,
     links,
     intake,
     join(root, 'staging'),
-    {
-      run: (operation, options) => mediaResources.run(operation, options),
-      cleanup: (rootDirectory) =>
-        cleanupOrphanedTemporaryDirectories({
-          rootDirectory,
-          kind: 'render',
-        }),
-      markActive: markTemporaryPathActive,
-    },
+    renderResources,
+    undefined,
+    library,
   );
   const runs = new PipelineRunService(db);
   return {
@@ -193,8 +217,10 @@ async function createRuntime(
     works,
     links,
     intake,
+    library,
     renders,
     renderCalls,
+    qualityChecks,
     backgroundRenders: new BackgroundRenderService(renders, runs),
     runs,
   };
@@ -206,6 +232,17 @@ async function acceptSource(
   actorId: string,
   path: string,
 ): Promise<string> {
+  return acceptMedia(runtime, workId, actorId, path, 'video', 'source.mp4');
+}
+
+async function acceptMedia(
+  runtime: RenderRuntime,
+  workId: string,
+  actorId: string,
+  path: string,
+  role: 'video' | 'image',
+  filename: string,
+): Promise<string> {
   const staged = await stageObject(
     createReadStream(path),
     join(runtime.root, 'source-staging'),
@@ -213,13 +250,37 @@ async function acceptSource(
   const accepted = await runtime.intake.accept({
     workId,
     actorId,
-    role: 'video',
+    role,
     origin: 'upload',
     originRef: `source:${randomUUID()}`,
-    filename: 'source.mp4',
+    filename,
     staged,
   });
   return accepted.artifact.id;
+}
+
+async function createImage(root: string): Promise<string> {
+  const path = join(root, `background-${randomUUID()}.png`);
+  await new FfmpegExecutor(
+    'ffmpeg',
+    new MediaResourceManager({
+      minFreeBytes: 0,
+      lockDirectory: join(root, 'image-locks'),
+    }),
+  ).run([
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    '-y',
+    '-f',
+    'lavfi',
+    '-i',
+    'color=c=0x2478c2:s=240x426',
+    '-frames:v',
+    '1',
+    path,
+  ]);
+  return path;
 }
 
 function retryPolicy() {
@@ -258,7 +319,11 @@ test('background render retries after a late failure and keeps one final MP4', {
       profile: 'vertical-360-preview',
     });
 
-    const actual = new BackgroundRenderHandler(db, runtime.renders);
+    const actual = new BackgroundRenderHandler(
+      db,
+      runtime.renders,
+      runtime.library,
+    );
     let handlerCalls = 0;
     const flakyHandler = {
       async execute(
@@ -300,6 +365,7 @@ test('background render retries after a late failure and keeps one final MP4', {
     assert.equal(second.outcome, 'succeeded');
     assert.equal(handlerCalls, 2);
     assert.equal(runtime.renderCalls.count, 1);
+    assert.equal(runtime.qualityChecks.count, 1);
 
     const finished = await runtime.runs.get(accepted.runId, actorId);
     assert.equal(finished?.status, 'succeeded');
@@ -316,6 +382,168 @@ test('background render retries after a late failure and keeps one final MP4', {
     assert.equal(
       renders[0]?.origin_ref,
       `render:key:pipeline:${accepted.stepId}`,
+    );
+    const versions = await db<
+      {
+        linkId: string;
+        artifactId: string;
+        producerStepId: string | null;
+        provenance: { kind?: string };
+        snapshot: {
+          inputs?: unknown[];
+          captions?: unknown;
+          render?: { editSpec?: { inputFiles?: unknown[] } };
+        };
+        reviewId: string | null;
+      }[]
+    >`
+      SELECT v.link_id AS "linkId", v.artifact_id AS "artifactId",
+        v.producer_step_id AS "producerStepId", v.provenance, v.snapshot,
+        r.id AS "reviewId"
+      FROM clip_versions v
+      LEFT JOIN clip_reviews r ON r.version_id = v.id
+      WHERE v.work_id = ${workId}`;
+    assert.equal(versions.length, 1);
+    assert.equal(versions[0]?.artifactId, resultRef.id);
+    assert.equal(versions[0]?.producerStepId, accepted.stepId);
+    assert.equal(versions[0]?.provenance.kind, 'render');
+    assert.equal(versions[0]?.reviewId, null);
+    assert.ok(
+      (versions[0]?.snapshot.render?.editSpec?.inputFiles ?? []).length > 0,
+    );
+    assert.ok((versions[0]?.snapshot.inputs ?? []).length > 0);
+    assert.equal(versions[0]?.snapshot.captions, null);
+  } finally {
+    await db.end();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('render resolves image and video backgrounds from accepted work artifacts', {
+  skip: !databaseUrl,
+  timeout: 120_000,
+}, async () => {
+  if (!databaseUrl) throw new Error('TEST_DATABASE_URL required');
+  const db = postgres(databaseUrl);
+  const root = await mkdtemp(join(tmpdir(), 'clipflow-background-artifacts-'));
+  try {
+    const runtime = await createRuntime(db, root);
+    const workId = `work-${randomUUID()}`;
+    const actorId = 'operator-1';
+    await runtime.works.create(workId, 'Background artifacts', actorId);
+    const sourceArtifactId = await acceptSource(
+      runtime,
+      workId,
+      actorId,
+      await createSource(root, 2),
+    );
+    const backgroundArtifactId = await acceptMedia(
+      runtime,
+      workId,
+      actorId,
+      await createImage(root),
+      'image',
+      'background.png',
+    );
+    const links = await runtime.links.list(workId, actorId);
+    const source = links.find(
+      ({ artifact }) => artifact.id === sourceArtifactId,
+    );
+    const image = links.find(
+      ({ artifact }) => artifact.id === backgroundArtifactId,
+    );
+    assert.ok(source);
+    assert.ok(image);
+
+    const imageLayout = {
+      kind: 'contain' as const,
+      centerX: 0.5,
+      centerY: 0.5,
+      widthByWidth: 0.82,
+      heightByHeight: 0.82,
+      background: {
+        kind: 'image' as const,
+        artifactId: image.artifact.id,
+        sha256: image.artifact.sha256,
+        fit: 'contain' as const,
+        focusX: 0.25,
+        focusY: 0.75,
+      },
+    };
+    const rendered = await runtime.renders.render(workId, actorId, {
+      sourceArtifactId,
+      startMs: 0,
+      endMs: 500,
+      profile: 'vertical-360-preview',
+      layout: imageLayout,
+    });
+    assert.deepEqual(rendered.metadata.layout, imageLayout);
+    const editSpec = rendered.metadata.editSpec as {
+      inputFiles?: Array<{ id: string }>;
+    };
+    assert.deepEqual(
+      editSpec.inputFiles?.map(({ id }) => id).sort(),
+      [sourceArtifactId, backgroundArtifactId].sort(),
+    );
+
+    const videoLayout = {
+      ...imageLayout,
+      background: {
+        kind: 'video' as const,
+        artifactId: source.artifact.id,
+        sha256: source.artifact.sha256,
+        fit: 'cover' as const,
+        focusX: 0.5,
+        focusY: 0.5,
+        startMs: 100,
+        loop: false,
+      },
+    };
+    const videoRendered = await runtime.renders.render(workId, actorId, {
+      sourceArtifactId,
+      startMs: 0,
+      endMs: 500,
+      profile: 'vertical-360-preview',
+      layout: videoLayout,
+    });
+    assert.deepEqual(videoRendered.metadata.layout, videoLayout);
+
+    await assert.rejects(
+      () =>
+        runtime.renders.render(workId, actorId, {
+          sourceArtifactId,
+          startMs: 0,
+          endMs: 500,
+          profile: 'vertical-360-preview',
+          layout: {
+            ...imageLayout,
+            background: {
+              ...imageLayout.background,
+              sha256: 'f'.repeat(64),
+            },
+          },
+        }),
+      (error: unknown) =>
+        error instanceof WorkRenderError && error.code === 'INVALID_LAYOUT',
+    );
+    await assert.rejects(
+      () =>
+        runtime.renders.render(workId, actorId, {
+          sourceArtifactId,
+          startMs: 0,
+          endMs: 500,
+          profile: 'vertical-360-preview',
+          layout: {
+            ...imageLayout,
+            background: {
+              ...imageLayout.background,
+              artifactId: source.artifact.id,
+              sha256: source.artifact.sha256,
+            },
+          },
+        }),
+      (error: unknown) =>
+        error instanceof WorkRenderError && error.code === 'INVALID_LAYOUT',
     );
   } finally {
     await db.end();
@@ -352,7 +580,11 @@ test('cancelling a render step interrupts FFmpeg and leaves no accepted artifact
     });
     const state = new PipelineStepStateService(db, undefined, clock);
     const started = deferred();
-    const actual = new BackgroundRenderHandler(db, runtime.renders);
+    const actual = new BackgroundRenderHandler(
+      db,
+      runtime.renders,
+      runtime.library,
+    );
     const runner = new PipelineWorkerRunner(db, {
       workerId: 'worker-cancel',
       handlers: {
@@ -424,7 +656,11 @@ test('late expired render worker cannot replace an accepted MP4', {
       profile: 'vertical-360-preview',
     });
     const state = new PipelineStepStateService(db, undefined, clock);
-    const actual = new BackgroundRenderHandler(db, runtime.renders);
+    const actual = new BackgroundRenderHandler(
+      db,
+      runtime.renders,
+      runtime.library,
+    );
     const oldStarted = deferred();
     const oldRunner = new PipelineWorkerRunner(db, {
       workerId: 'worker-old',
@@ -484,6 +720,11 @@ test('late expired render worker cannot replace an accepted MP4', {
       WHERE work_id = ${workId} AND origin = 'render'`;
     assert.equal(renders.length, 1);
     assert.equal(renders[0]?.artifact_id, acceptedRef.id);
+    const [{ count: versionCount }] = await db<{ count: number }[]>`
+      SELECT count(*)::int AS count FROM clip_versions
+      WHERE work_id = ${workId}`;
+    assert.equal(versionCount, 1);
+    assert.equal(runtime.qualityChecks.count, 1);
   } finally {
     releaseOld.resolve();
     await oldExecution?.catch(() => undefined);

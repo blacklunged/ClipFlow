@@ -1,7 +1,21 @@
+/// <reference types="node" />
+
+import type { BannerFrameInput } from '../../src/modules/clips/composition/banner-frame.js';
+import type {
+  BannerRect,
+  BannerSettings,
+} from '../../src/modules/clips/composition/banner-settings.js';
+import type { InsertSettings } from '../../src/modules/clips/composition/insert-settings.js';
 import type { CompositionLayout } from '../../src/modules/clips/composition/layout.js';
 import type { RenderProfileName } from '../../src/modules/clips/render/clip-renderer.js';
 
-export type { RenderProfileName };
+export type {
+  BannerFrameInput,
+  BannerRect,
+  BannerSettings,
+  InsertSettings,
+  RenderProfileName,
+};
 
 export interface SessionView {
   actorId: string;
@@ -48,6 +62,73 @@ export interface WorkArtifactLink {
 export interface WorkArtifactView {
   artifact: ArtifactView;
   link: WorkArtifactLink;
+}
+
+export interface ClipProvenance {
+  kind: 'external' | 'render' | 'clipyyy';
+  [key: string]: unknown;
+}
+
+export interface ClipReviewSnapshot {
+  version: Record<string, unknown>;
+  provenance: Record<string, unknown>;
+  render: Record<string, unknown>;
+  captions: { transcriptId: string; revision: number } | null;
+}
+
+export interface ClipReviewView {
+  id: string;
+  versionId: string;
+  artifactId: string;
+  revision: number;
+  sha256: string;
+  actorId: string;
+  decision: 'approved' | 'rejected';
+  reason: string | null;
+  previewId: string | null;
+  decidedAt: string;
+  snapshot: ClipReviewSnapshot;
+}
+
+export interface ClipVersionView {
+  id: string;
+  workId: string;
+  clipId: string;
+  revision: number;
+  linkId: string;
+  artifactId: string;
+  sha256: string;
+  sizeBytes: number;
+  filename: string;
+  actorId: string;
+  provenance: ClipProvenance;
+  reportId: string;
+  quality: Mp4QualityReport;
+  createdAt: string;
+  review: ClipReviewView | null;
+}
+
+export interface ClipReviewInput {
+  decision: 'approved' | 'rejected';
+  reason?: string | null;
+  previewId?: string | null;
+}
+
+export interface ClipVersionPreviewInput {
+  csrfToken: string;
+  expectedSha256: string;
+  positionMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface ClipVersionPreviewView {
+  kind: 'video' | 'frame';
+  versionId: string;
+  sha256: string;
+  previewId: string | null;
+  frameTimeMs: number | null;
+  mediaType: string;
+  blob: Blob;
 }
 
 export interface UploadSessionView {
@@ -180,6 +261,8 @@ export interface RenderInput {
   profile?: RenderProfileName;
   captions?: RenderCaptionReference | null;
   layout?: CompositionLayout;
+  banner?: BannerSettings;
+  insertion?: InsertSettings;
   idempotencyKey?: string;
 }
 
@@ -679,6 +762,26 @@ function objectValue(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const API_CODE_MESSAGE = /^[A-Z][A-Z0-9_]{1,63}$/;
+
+function rethrowClipLibraryError(error: unknown): never {
+  if (
+    error instanceof ApiError &&
+    error.code === null &&
+    API_CODE_MESSAGE.test(error.message)
+  )
+    throw new ApiError(
+      error.message,
+      error.status,
+      error.message,
+      error.retryable,
+      error.payload,
+    );
+  throw error;
+}
+
 function sourceFromUnknown(value: unknown): RemoteSourceView | null {
   const source = objectValue(value);
   if (
@@ -896,6 +999,157 @@ export class ClipFlowApi {
   }
   listArtifacts(workId: string): Promise<WorkArtifactView[]> {
     return this.json(`/works/${encodeURIComponent(workId)}/artifacts`, 'GET');
+  }
+  async listClipVersions(
+    workId: string,
+    query?: string,
+    signal?: AbortSignal,
+  ): Promise<ClipVersionView[]> {
+    const normalized = query?.trim();
+    const suffix = normalized ? `?query=${encodeURIComponent(normalized)}` : '';
+    try {
+      return await this.json(
+        `/works/${encodeURIComponent(workId)}/clip-versions${suffix}`,
+        'GET',
+        undefined,
+        undefined,
+        signal,
+      );
+    } catch (error) {
+      return rethrowClipLibraryError(error);
+    }
+  }
+  async getClipVersion(
+    workId: string,
+    versionId: string,
+    signal?: AbortSignal,
+  ): Promise<ClipVersionView> {
+    try {
+      return await this.json(
+        `/works/${encodeURIComponent(workId)}/clip-versions/${encodeURIComponent(versionId)}`,
+        'GET',
+        undefined,
+        undefined,
+        signal,
+      );
+    } catch (error) {
+      return rethrowClipLibraryError(error);
+    }
+  }
+  async reviewClipVersion(
+    workId: string,
+    versionId: string,
+    input: ClipReviewInput,
+    csrfToken: string,
+    signal?: AbortSignal,
+  ): Promise<ClipReviewView> {
+    try {
+      return await this.json(
+        `/works/${encodeURIComponent(workId)}/clip-versions/${encodeURIComponent(versionId)}/reviews`,
+        'POST',
+        {
+          decision: input.decision,
+          ...(input.reason === undefined ? {} : { reason: input.reason }),
+          ...(input.previewId === undefined
+            ? {}
+            : { previewId: input.previewId }),
+        },
+        csrfToken,
+        signal,
+      );
+    } catch (error) {
+      return rethrowClipLibraryError(error);
+    }
+  }
+  async previewClipVersion(
+    workId: string,
+    versionId: string,
+    input: ClipVersionPreviewInput,
+  ): Promise<ClipVersionPreviewView> {
+    const expectedSha256 = input.expectedSha256.toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(expectedSha256))
+      throw new Error('Ожидаемый SHA-256 версии некорректен.');
+    if (
+      input.positionMs !== undefined &&
+      (!Number.isSafeInteger(input.positionMs) || input.positionMs < 0)
+    )
+      throw new Error(
+        'Позиция кадра должна быть неотрицательным целым числом.',
+      );
+
+    const kind = input.positionMs === undefined ? 'video' : 'frame';
+    const query =
+      input.positionMs === undefined ? '' : `?positionMs=${input.positionMs}`;
+    let response: Response;
+    try {
+      response = await this.send(
+        `/works/${encodeURIComponent(workId)}/clip-versions/${encodeURIComponent(versionId)}/preview${query}`,
+        {
+          method: 'POST',
+          signal: input.signal,
+          headers: { 'X-CSRF-Token': input.csrfToken },
+        },
+      );
+    } catch (error) {
+      return rethrowClipLibraryError(error);
+    }
+    const mediaType =
+      response.headers
+        .get('Content-Type')
+        ?.split(';', 1)[0]
+        ?.trim()
+        .toLowerCase() ?? '';
+    const responseVersion =
+      response.headers.get('X-Clip-Version')?.trim() ?? '';
+    const responseSha =
+      response.headers.get('X-Clip-Sha256')?.trim().toLowerCase() ?? '';
+    const responsePreview =
+      response.headers.get('X-Review-Preview')?.trim().toLowerCase() ?? null;
+    const frameHeader = response.headers.get('X-Frame-Time-Ms')?.trim() ?? null;
+    const invalid = (message: string): never => {
+      throw new ApiError(
+        message,
+        response.status,
+        'INVALID_PREVIEW_RESPONSE',
+        false,
+        null,
+      );
+    };
+    if (responseVersion !== versionId)
+      return invalid('Сервер вернул просмотр другой версии.');
+    if (!/^[0-9a-f]{64}$/.test(responseSha))
+      return invalid('Сервер не подтвердил SHA-256 версии.');
+    if (responseSha !== expectedSha256)
+      return invalid('SHA-256 просмотра не совпадает с выбранной версией.');
+    if (mediaType !== (kind === 'video' ? 'video/mp4' : 'image/jpeg'))
+      return invalid(
+        kind === 'video'
+          ? 'Сервер вернул не MP4 для уменьшенного просмотра.'
+          : 'Сервер вернул не JPEG для кадра.',
+      );
+    if (responsePreview !== null && !UUID_PATTERN.test(responsePreview))
+      return invalid('Сервер вернул некорректный идентификатор просмотра.');
+    let frameTimeMs: number | null = null;
+    if (frameHeader !== null) {
+      if (!/^\d+$/.test(frameHeader))
+        return invalid('Сервер вернул некорректную метку кадра.');
+      frameTimeMs = Number(frameHeader);
+      if (!Number.isSafeInteger(frameTimeMs))
+        return invalid('Метка кадра выходит за допустимый диапазон.');
+    }
+    if (kind === 'video' && responsePreview === null)
+      return invalid('Сервер не вернул идентификатор просмотра.');
+    if (kind === 'frame' && frameTimeMs === null)
+      return invalid('Сервер не вернул фактическую метку кадра.');
+    return {
+      kind,
+      versionId: responseVersion,
+      sha256: responseSha,
+      previewId: responsePreview,
+      frameTimeMs,
+      mediaType,
+      blob: await response.blob(),
+    };
   }
   listSources(
     workId: string,
@@ -1547,6 +1801,20 @@ export class ClipFlowApi {
   ): Promise<RenderResultView> {
     return this.json(
       `/works/${encodeURIComponent(workId)}/renders`,
+      'POST',
+      input,
+      csrfToken,
+      signal,
+    );
+  }
+  createBannerFrame(
+    workId: string,
+    input: BannerFrameInput,
+    csrfToken: string,
+    signal?: AbortSignal,
+  ): Promise<AcceptedMediaView> {
+    return this.json(
+      `/works/${encodeURIComponent(workId)}/banner-frames`,
       'POST',
       input,
       csrfToken,

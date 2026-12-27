@@ -1,16 +1,23 @@
-import { CompositionLayoutError, validateCompositionLayout } from './layout.js';
+import { BannerSettingsError, parseBannerSettings } from './banner-settings.js';
+import { resolveBannerInterval } from './banner-timing.js';
+import { EditSpecValidationError } from './edit-spec-error.js';
+import { InsertSettingsError, parseInsertSettings } from './insert-settings.js';
+import { buildInsertMap } from './insert-timing.js';
+import {
+  type CompositionLayout,
+  CompositionLayoutError,
+  validateCompositionLayout,
+} from './layout.js';
+
+export { EditSpecValidationError } from './edit-spec-error.js';
 
 export const SUPPORTED_EFFECTS = new Set([
   'blurBackground',
   'crop',
   'captions',
+  'banner',
+  'insert',
 ]);
-
-export class EditSpecValidationError extends Error {
-  constructor(readonly field: string) {
-    super(`INVALID_EDIT_SPEC: ${field}`);
-  }
-}
 
 export type EditSpecSnapshot = Readonly<Record<string, unknown>>;
 
@@ -47,7 +54,7 @@ function cloneAndFreeze(value: unknown): unknown {
 
 export function validateEditSpecSnapshot(value: unknown): EditSpecSnapshot {
   const spec = record(value, 'editSpec');
-  let layout: ReturnType<typeof validateCompositionLayout> | undefined;
+  let layout: CompositionLayout | undefined;
   if (Object.hasOwn(spec, 'layout')) {
     try {
       layout = validateCompositionLayout(spec.layout);
@@ -68,6 +75,7 @@ export function validateEditSpecSnapshot(value: unknown): EditSpecSnapshot {
   if (!Array.isArray(files) || files.length === 0)
     return fail('editSpec.inputFiles');
   const ids = new Set<string>();
+  const fileSha256 = new Map<string, string>();
   for (const [index, item] of files.entries()) {
     const field = `editSpec.inputFiles.${index}`;
     const file = record(item, field);
@@ -82,6 +90,7 @@ export function validateEditSpecSnapshot(value: unknown): EditSpecSnapshot {
     const id = text(file.id, `${field}.id`);
     if (ids.has(id)) return fail(`${field}.id`);
     ids.add(id);
+    fileSha256.set(id, file.sha256 as string);
     if (typeof file.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(file.sha256))
       return fail(`${field}.sha256`);
     if (!Number.isSafeInteger(file.sizeBytes) || (file.sizeBytes as number) < 0)
@@ -92,6 +101,17 @@ export function validateEditSpecSnapshot(value: unknown): EditSpecSnapshot {
     !ids.has(spec.sourceArtifactId)
   )
     return fail('editSpec.sourceArtifactId');
+  if (
+    layout &&
+    layout.kind !== 'cover' &&
+    (layout.background.kind === 'image' || layout.background.kind === 'video')
+  ) {
+    const background = layout.background;
+    if (!ids.has(background.artifactId))
+      return fail('editSpec.layout.background.artifactId');
+    if (fileSha256.get(background.artifactId) !== background.sha256)
+      return fail('editSpec.layout.background.sha256');
+  }
   const duration = ms(spec.outputDurationMs, 'editSpec.outputDurationMs');
   if (duration <= 0) return fail('editSpec.outputDurationMs');
   const map = spec.timeMap;
@@ -114,13 +134,90 @@ export function validateEditSpecSnapshot(value: unknown): EditSpecSnapshot {
   }
   if (output !== duration) return fail('editSpec.timeMap');
   if (!Array.isArray(spec.effects)) return fail('editSpec.effects');
-  for (const [index, effect] of spec.effects.entries()) {
-    const kind = text(
-      record(effect, `editSpec.effects.${index}`).kind,
-      `editSpec.effects.${index}.kind`,
-    );
-    if (!SUPPORTED_EFFECTS.has(kind))
-      return fail(`editSpec.effects.${index}.kind`);
+  let hasBanner = false;
+  let hasInsert = false;
+  for (const [index, item] of spec.effects.entries()) {
+    const field = `editSpec.effects.${index}`;
+    const effect = record(item, field);
+    const kind = text(effect.kind, `${field}.kind`);
+    if (!SUPPORTED_EFFECTS.has(kind)) return fail(`${field}.kind`);
+    if (kind === 'insert') {
+      if (hasInsert || hasBanner || map.length !== 3) return fail(field);
+      hasInsert = true;
+      const first = record(map[0], 'editSpec.timeMap.0');
+      const last = record(map[2], 'editSpec.timeMap.2');
+      try {
+        const settings = parseInsertSettings(effect.settings);
+        if (!ids.has(settings.artifactId))
+          return fail(`${field}.settings.artifactId`);
+        if (
+          settings.captions === 'source' &&
+          settings.artifactId !== spec.sourceArtifactId
+        )
+          return fail(`${field}.settings.captions`);
+        const expected = buildInsertMap(
+          {
+            artifactId: spec.sourceArtifactId,
+            startMs: first.sourceStartMs as number,
+            endMs: last.sourceEndMs as number,
+            punchlineMs: settings.punchlineMs,
+          },
+          settings,
+        );
+        if (expected.cutSourceMs !== effect.cutSourceMs)
+          return fail(`${field}.cutSourceMs`);
+        if (expected.punchlineOutputMs !== effect.punchlineOutputMs)
+          return fail(`${field}.punchlineOutputMs`);
+        for (const [index, span] of expected.spans.entries()) {
+          const actual = record(map[index], `editSpec.timeMap.${index}`);
+          if (
+            Object.entries(span).some(([key, value]) => actual[key] !== value)
+          )
+            return fail(`editSpec.timeMap.${index}`);
+        }
+      } catch (error) {
+        if (
+          error instanceof InsertSettingsError ||
+          (error instanceof EditSpecValidationError &&
+            !error.field.startsWith('editSpec.'))
+        )
+          return fail(
+            `${field}.settings.${error.field.split('.').slice(1).join('.')}`,
+          );
+        throw error;
+      }
+    }
+    if (kind !== 'banner') continue;
+    if (hasBanner || map.length !== 1) return fail(field);
+    hasBanner = true;
+    const segment = record(map[0], 'editSpec.timeMap.0');
+    if (segment.inputFileId !== spec.sourceArtifactId)
+      return fail('editSpec.timeMap.0.inputFileId');
+    try {
+      const settings = parseBannerSettings(effect.settings);
+      if (!ids.has(settings.material.artifactId))
+        return fail(`${field}.settings.material.artifactId`);
+      const expected = resolveBannerInterval(settings.timing, {
+        startMs: segment.sourceStartMs as number,
+        endMs: segment.sourceEndMs as number,
+        punchlineMs: settings.punchlineMs,
+      });
+      const interval = record(effect.interval, `${field}.interval`);
+      if (
+        interval.startMs !== expected.startMs ||
+        interval.endMs !== expected.endMs
+      )
+        return fail(`${field}.interval`);
+    } catch (error) {
+      if (error instanceof BannerSettingsError)
+        return fail(`${field}.settings.${error.field}`);
+      if (
+        error instanceof EditSpecValidationError &&
+        !error.field.startsWith('editSpec.')
+      )
+        return fail(`${field}.settings.${error.field}`);
+      throw error;
+    }
   }
   const snapshot = { ...spec };
   if (layout) snapshot.layout = layout;

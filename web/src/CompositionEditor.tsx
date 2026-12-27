@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import {
+  type BackgroundFit,
   type CompositionLayout,
   CompositionLayoutError,
   createDefaultLayout,
@@ -8,6 +9,7 @@ import {
   resolveLayoutWindow,
   validateCompositionLayout,
 } from '../../src/modules/clips/composition/layout.ts';
+import type { WorkArtifactView } from './api.js';
 import {
   type CompositionGuide,
   type CompositionGuideVisibility,
@@ -30,6 +32,7 @@ export type CompositionEditorProps = {
   canvasHeight: number;
   activeVariantId: string;
   onActivate: (id: string) => void;
+  artifacts: readonly WorkArtifactView[];
 };
 
 const PRESETS: { kind: LayoutKind; label: string }[] = [
@@ -111,11 +114,22 @@ export function CompositionEditor({
   canvasHeight,
   activeVariantId,
   onActivate,
+  artifacts,
 }: CompositionEditorProps) {
   const [guides, setGuides] = useState<CompositionGuideVisibility>(
     createCompositionGuideVisibility,
   );
   const active = variants.find((variant) => variant.id === activeVariantId);
+  const activeBackground =
+    active && active.layout.kind !== 'cover' ? active.layout.background : null;
+  const imageArtifacts = artifacts.filter(
+    ({ artifact, link }) =>
+      link.role === 'image' && artifact.mediaType?.startsWith('image/'),
+  );
+  const videoArtifacts = artifacts.filter(
+    ({ artifact, link }) =>
+      link.role === 'video' && artifact.mediaType?.startsWith('video/'),
+  );
   const checked = useMemo(() => {
     if (!active) return { error: null, window: null };
     try {
@@ -144,6 +158,41 @@ export function CompositionEditor({
     replaceActive((layout) =>
       layout.kind === 'cover' ? layout : { ...layout, background },
     );
+  };
+
+  const selectArtifactBackground = (
+    kind: 'image' | 'video',
+    artifactId?: string,
+  ) => {
+    const options = kind === 'image' ? imageArtifacts : videoArtifacts;
+    const selected =
+      options.find(({ artifact }) => artifact.id === artifactId) ?? options[0];
+    if (!selected) return;
+    const current =
+      active?.layout.kind === 'cover' ? null : active?.layout.background;
+    if (kind === 'image') {
+      const sameKind = current?.kind === 'image' ? current : null;
+      setBackground({
+        kind,
+        artifactId: selected.artifact.id,
+        sha256: selected.artifact.sha256,
+        fit: sameKind?.fit ?? 'cover',
+        focusX: sameKind?.focusX ?? 0.5,
+        focusY: sameKind?.focusY ?? 0.5,
+      });
+      return;
+    }
+    const sameKind = current?.kind === 'video' ? current : null;
+    setBackground({
+      kind,
+      artifactId: selected.artifact.id,
+      sha256: selected.artifact.sha256,
+      fit: sameKind?.fit ?? 'cover',
+      focusX: sameKind?.focusX ?? 0.5,
+      focusY: sameKind?.focusY ?? 0.5,
+      startMs: sameKind?.startMs ?? 0,
+      loop: sameKind?.loop ?? true,
+    });
   };
 
   const windowStyle = checked.window
@@ -373,14 +422,14 @@ export function CompositionEditor({
               ))}
             </div>
 
-            {active.layout.kind !== 'cover' && (
+            {activeBackground && (
               <fieldset className="composition-background">
                 <legend>Фон окна</legend>
                 <label>
                   <input
                     type="radio"
                     name={`composition-background-${active.id}`}
-                    checked={active.layout.background.kind === 'blur'}
+                    checked={activeBackground.kind === 'blur'}
                     disabled={disabled}
                     onChange={() => setBackground({ kind: 'blur' })}
                   />
@@ -390,7 +439,7 @@ export function CompositionEditor({
                   <input
                     type="radio"
                     name={`composition-background-${active.id}`}
-                    checked={active.layout.background.kind === 'solid'}
+                    checked={activeBackground.kind === 'solid'}
                     disabled={disabled}
                     onChange={() =>
                       setBackground({ kind: 'solid', color: '#202830' })
@@ -398,11 +447,31 @@ export function CompositionEditor({
                   />
                   Сплошной цвет
                 </label>
-                {active.layout.background.kind === 'solid' && (
+                <label>
+                  <input
+                    type="radio"
+                    name={`composition-background-${active.id}`}
+                    checked={activeBackground.kind === 'image'}
+                    disabled={disabled || imageArtifacts.length === 0}
+                    onChange={() => selectArtifactBackground('image')}
+                  />
+                  Изображение
+                </label>
+                <label>
+                  <input
+                    type="radio"
+                    name={`composition-background-${active.id}`}
+                    checked={activeBackground.kind === 'video'}
+                    disabled={disabled || videoArtifacts.length === 0}
+                    onChange={() => selectArtifactBackground('video')}
+                  />
+                  Видео
+                </label>
+                {activeBackground.kind === 'solid' && (
                   <input
                     aria-label="Цвет фона"
                     type="color"
-                    value={active.layout.background.color}
+                    value={activeBackground.color}
                     disabled={disabled}
                     onChange={(event) =>
                       setBackground({
@@ -411,6 +480,108 @@ export function CompositionEditor({
                       })
                     }
                   />
+                )}
+                {(activeBackground.kind === 'image' ||
+                  activeBackground.kind === 'video') && (
+                  <div className="composition-background-source">
+                    <label>
+                      Файл фона
+                      <select
+                        value={activeBackground.artifactId}
+                        disabled={disabled}
+                        onChange={(event) =>
+                          selectArtifactBackground(
+                            activeBackground.kind,
+                            event.currentTarget.value,
+                          )
+                        }
+                      >
+                        {(activeBackground.kind === 'image'
+                          ? imageArtifacts
+                          : videoArtifacts
+                        ).map(({ artifact, link }) => (
+                          <option key={link.id} value={artifact.id}>
+                            {link.filename}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label>
+                      Вписывание фона
+                      <select
+                        value={activeBackground.fit}
+                        disabled={disabled}
+                        onChange={(event) =>
+                          setBackground({
+                            ...activeBackground,
+                            fit: event.currentTarget.value as BackgroundFit,
+                          })
+                        }
+                      >
+                        <option value="cover">Заполнить и обрезать</option>
+                        <option value="contain">Вписать целиком</option>
+                      </select>
+                    </label>
+                    <NumberControl
+                      label="Фокус фона по X"
+                      value={activeBackground.focusX}
+                      disabled={disabled}
+                      onChange={(focusX) =>
+                        setBackground({
+                          ...activeBackground,
+                          focusX,
+                        })
+                      }
+                    />
+                    <NumberControl
+                      label="Фокус фона по Y"
+                      value={activeBackground.focusY}
+                      disabled={disabled}
+                      onChange={(focusY) =>
+                        setBackground({
+                          ...activeBackground,
+                          focusY,
+                        })
+                      }
+                    />
+                    {activeBackground.kind === 'video' && (
+                      <>
+                        <label>
+                          Начало фонового видео, мс
+                          <input
+                            type="number"
+                            min="0"
+                            step="1"
+                            value={activeBackground.startMs}
+                            disabled={disabled}
+                            onChange={(event) =>
+                              setBackground({
+                                ...activeBackground,
+                                startMs: Math.max(
+                                  0,
+                                  Math.round(Number(event.currentTarget.value)),
+                                ),
+                              })
+                            }
+                          />
+                        </label>
+                        <label>
+                          <input
+                            type="checkbox"
+                            checked={activeBackground.loop}
+                            disabled={disabled}
+                            onChange={(event) =>
+                              setBackground({
+                                ...activeBackground,
+                                loop: event.currentTarget.checked,
+                              })
+                            }
+                          />
+                          Повторять фоновое видео
+                        </label>
+                      </>
+                    )}
+                  </div>
                 )}
               </fieldset>
             )}

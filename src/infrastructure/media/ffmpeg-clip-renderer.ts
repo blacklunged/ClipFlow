@@ -1,18 +1,21 @@
 import { access, copyFile, mkdir, mkdtemp, rename, rm } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
-import { resolveLayoutWindow } from '../../modules/clips/composition/layout.js';
+import { dirname, join, resolve } from 'node:path';
 import {
+  type BackgroundRenderLayer,
   buildAudioFilter,
-  buildFocusedVideoFilter,
   buildVideoFilter,
   buildVideoPrefixFilter,
+  type InsertRenderTiming,
   RENDER_PROFILES,
   type RenderProfile,
   type RenderRequest,
-  type RenderVideoMetadata,
   validateRenderRequest,
 } from '../../modules/clips/render/clip-renderer.js';
-import type { MediaProbe } from '../../modules/sources/media-probe.js';
+import type {
+  MediaProbe,
+  MediaStreamSummary,
+  NormalizedMediaProbe,
+} from '../../modules/sources/media-probe.js';
 import {
   getDefaultMediaResourceManager,
   type MediaResourceManager,
@@ -22,9 +25,19 @@ import {
   markTemporaryPathActive,
 } from '../process/temporary-artifacts.js';
 import {
+  buildBannerOverlay,
+  buildBannerOverlayFromLabel,
+  validateBannerLayer,
+} from './ffmpeg-banner-overlay.js';
+import {
+  buildBackgroundSegments,
+  buildCanvasSegmentFilters,
+} from './ffmpeg-composition.js';
+import {
   type FfmpegExecutionOptions,
   FfmpegExecutor,
 } from './ffmpeg-executor.js';
+import { buildInsertJoinPlan } from './ffmpeg-insert-join.js';
 import { FfprobeMediaProbe } from './ffprobe-media-probe.js';
 
 export interface FfmpegRunner {
@@ -34,51 +47,124 @@ export interface FfmpegRunner {
   ): Promise<unknown>;
 }
 
-function buildVideoGraph(
+function backgroundInputIndex(request: RenderRequest): number | undefined {
+  if (!request.background) return undefined;
+  return request.banner || request.insertion ? 2 : 1;
+}
+
+function backgroundInputArgs(background: BackgroundRenderLayer): string[] {
+  return [
+    ...(background.kind === 'video' && background.loop
+      ? ['-stream_loop', '-1']
+      : []),
+    ...(background.kind === 'image' ? ['-loop', '1', '-framerate', '30'] : []),
+    '-noautorotate',
+    '-i',
+    resolve(background.inputPath),
+  ];
+}
+
+function selectedStream(
+  probe: NormalizedMediaProbe,
+  streamIndex: number | undefined,
+  missingCode: string,
+): MediaStreamSummary {
+  const stream = probe.streams.find(
+    (candidate) =>
+      candidate.kind === 'video' &&
+      (streamIndex === undefined || candidate.index === streamIndex) &&
+      !candidate.attachedPicture,
+  );
+  if (!stream) throw new Error(missingCode);
+  return stream;
+}
+
+function validateBackgroundDuration(
+  background: BackgroundRenderLayer,
+  stream: MediaStreamSummary,
+  durationMs: number,
+): void {
+  if (background.kind !== 'video' || background.loop) return;
+  const available = stream.durationMs;
+  if (available === null || (background.startMs ?? 0) + durationMs > available)
+    throw new Error('BACKGROUND_VIDEO_TOO_SHORT');
+}
+
+function noInsertionVideoComplex(
   request: RenderRequest,
   profile: RenderProfile,
-  video: RenderVideoMetadata,
+  video: MediaStreamSummary,
+  backgroundStream: MediaStreamSummary | undefined,
+  subtitleFilename: string | undefined,
 ): string {
-  const { startMs, endMs, layout } = request;
-  if (!layout || layout.kind === 'cover')
-    return `[0:v:0]${buildVideoFilter(profile, startMs, endMs, video, layout)}`;
-  const { x, y, width, height } = resolveLayoutWindow(
-    layout,
-    profile.width,
-    profile.height,
+  if (!request.layout) {
+    const baseVideoFilter = buildVideoFilter(
+      profile,
+      request.startMs,
+      request.endMs,
+      video,
+    );
+    if (request.banner)
+      return buildBannerOverlay(
+        baseVideoFilter,
+        request.banner,
+        profile,
+        subtitleFilename,
+      );
+    return `[0:${video.index}]${baseVideoFilter}${subtitleFilename ? `,ass=${subtitleFilename}` : ''}[v]`;
+  }
+
+  const durationMs = request.endMs - request.startMs;
+  const outputFrames = Math.max(1, Math.ceil((durationMs * 30) / 1000));
+  const filters: string[] = [];
+  let backgroundLabel: string | undefined;
+  if (
+    request.layout.kind !== 'cover' &&
+    (request.layout.background.kind === 'image' ||
+      request.layout.background.kind === 'video')
+  ) {
+    const inputIndex = backgroundInputIndex(request);
+    if (!request.background || !backgroundStream || inputIndex === undefined)
+      throw new Error('BACKGROUND_STREAM_MISSING');
+    const prepared = buildBackgroundSegments(
+      inputIndex,
+      backgroundStream,
+      request.background,
+      profile,
+      durationMs,
+      [outputFrames],
+    );
+    filters.push(...prepared.filters);
+    backgroundLabel = prepared.labels[0];
+  }
+
+  filters.push(
+    `[0:${video.index}]${buildVideoPrefixFilter(request.startMs, request.endMs, video)},fps=30[mainNormalized]`,
+    ...buildCanvasSegmentFilters({
+      contentLabel: 'mainNormalized',
+      stream: { ...video, rotationDegrees: null, sampleAspectRatio: '1:1' },
+      profile,
+      outputLabel: 'base',
+      layout: request.layout,
+      backgroundLabel,
+    }),
   );
-  const prefix = `[0:v:0]${buildVideoPrefixFilter(startMs, endMs, video)},fps=30`;
-  const background = layout.background;
-  const graph =
-    background.kind === 'blur'
-      ? [
-          `${prefix},split[main][blurInput]`,
-          `[blurInput]${buildFocusedVideoFilter(360, 640, { focusX: 0.5, focusY: 0.5, zoom: 1 })},boxblur=12:2:6:2,scale=${profile.width}:${profile.height},setsar=1[background]`,
-        ]
-      : [
-          `${prefix}[main]`,
-          `color=c=0x${background.color.slice(1)}:s=${profile.width}x${profile.height}:r=30[background]`,
-        ];
-  const foreground =
-    layout.kind === 'contain'
-      ? `scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1`
-      : buildFocusedVideoFilter(width, height, layout);
-  if (layout.kind === 'circle') {
-    const center = (width - 1) / 2;
-    const edge = width / 2 + 0.5;
-    // The alpha plane is constant and alphamerge repeats its last frame.
-    graph.push(
-      `[main]${foreground},format=yuv444p[circleInput]`,
-      `color=c=black:s=${width}x${height}:r=30,format=gray,trim=end_frame=1,geq=lum='255*clip(${edge}-hypot(X-${center},Y-${center}),0,1)'[mask]`,
-      '[circleInput][mask]alphamerge[foreground]',
+  if (request.banner) {
+    filters.push(
+      buildBannerOverlayFromLabel(
+        'base',
+        request.banner,
+        profile,
+        subtitleFilename,
+        1,
+      ),
     );
   } else {
-    graph.push(`[main]${foreground}[foreground]`);
+    filters.push(
+      `[base]${subtitleFilename ? `ass=${subtitleFilename},` : ''}format=yuv420p[v]`,
+    );
   }
-  graph.push(
-    `[background][foreground]overlay=x='${x}+(${width}-overlay_w)/2':y='${y}+(${height}-overlay_h)/2':eval=init:shortest=1:format=yuv444,format=yuv420p`,
-  );
-  return graph.join(';');
+  return filters.join(';');
 }
 
 export class FfmpegClipRenderer {
@@ -88,11 +174,21 @@ export class FfmpegClipRenderer {
     private readonly resources: MediaResourceManager = getDefaultMediaResourceManager(),
   ) {}
 
-  async render(request: RenderRequest): Promise<void> {
+  async render(
+    request: RenderRequest,
+  ): Promise<InsertRenderTiming | undefined> {
     validateRenderRequest(request);
+    if (request.banner) {
+      validateBannerLayer(request.banner);
+      if (request.banner.interval.endMs > request.endMs - request.startMs)
+        throw new Error('INVALID_BANNER: interval');
+    }
     await access(request.inputPath);
     if (request.subtitlePath) await access(request.subtitlePath);
-    await this.resources.run(
+    if (request.banner) await access(request.banner.inputPath);
+    if (request.insertion) await access(request.insertion.inputPath);
+    if (request.background) await access(request.background.inputPath);
+    return this.resources.run(
       async () => {
         const profile =
           RENDER_PROFILES[request.profile ?? 'vertical-360-preview'];
@@ -100,10 +196,81 @@ export class FfmpegClipRenderer {
           request.inputPath,
           request.signal,
         );
-        const video = inputProbe.streams.find(
-          (stream) => stream.kind === 'video',
+        const video = selectedStream(
+          inputProbe,
+          undefined,
+          'VIDEO_STREAM_MISSING',
         );
-        if (!video) throw new Error('VIDEO_STREAM_MISSING');
+        let backgroundStream: MediaStreamSummary | undefined;
+        if (request.background) {
+          const backgroundProbe = await this.probe.probe(
+            request.background.inputPath,
+            request.signal,
+          );
+          backgroundStream = selectedStream(
+            backgroundProbe,
+            request.background.streamIndex,
+            'BACKGROUND_VIDEO_STREAM_MISSING',
+          );
+          validateBackgroundDuration(
+            request.background,
+            backgroundStream,
+            request.insertion?.map.outputDurationMs ??
+              request.endMs - request.startMs,
+          );
+        }
+        let insertionProbe = inputProbe;
+        let insertPlan: ReturnType<typeof buildInsertJoinPlan> | undefined;
+        if (request.insertion) {
+          if (
+            resolve(request.insertion.inputPath) !== resolve(request.inputPath)
+          )
+            insertionProbe = await this.probe.probe(
+              request.insertion.inputPath,
+              request.signal,
+            );
+          insertPlan = buildInsertJoinPlan(
+            request,
+            inputProbe,
+            insertionProbe,
+            profile,
+            request.subtitlePath ? 'captions.ass' : undefined,
+            request.layout
+              ? {
+                  layout: request.layout,
+                  ...(request.background
+                    ? { background: request.background }
+                    : {}),
+                  ...(backgroundInputIndex(request) !== undefined
+                    ? { backgroundInputIndex: backgroundInputIndex(request) }
+                    : {}),
+                  ...(backgroundStream ? { backgroundStream } : {}),
+                }
+              : undefined,
+          );
+        }
+        if (request.banner?.video) {
+          const bannerProbe = await this.probe.probe(
+            request.banner.inputPath,
+            request.signal,
+          );
+          const bannerVideo = bannerProbe.streams.find(
+            (stream) =>
+              stream.kind === 'video' &&
+              stream.index === request.banner?.streamIndex &&
+              !stream.attachedPicture,
+          );
+          if (!bannerVideo) throw new Error('BANNER_VIDEO_STREAM_MISSING');
+          const requiredDurationMs =
+            request.banner.video.startMs +
+            request.banner.interval.endMs -
+            request.banner.interval.startMs;
+          if (
+            bannerVideo.durationMs === null ||
+            bannerVideo.durationMs < requiredDurationMs
+          )
+            throw new Error('BANNER_VIDEO_TOO_SHORT');
+        }
         const outputParent = dirname(request.outputPath);
         await mkdir(outputParent, { recursive: true });
         await cleanupOrphanedTemporaryDirectories({
@@ -115,32 +282,68 @@ export class FfmpegClipRenderer {
         );
         const releaseActive = markTemporaryPathActive(outputDirectory);
         const temporaryOutput = join(outputDirectory, 'result.mp4');
-        let subtitleFilename: string | null = null;
-        if (request.subtitlePath) {
-          subtitleFilename = 'captions.ass';
-          await copyFile(
-            request.subtitlePath,
-            join(outputDirectory, subtitleFilename),
-          );
-        }
-        const hasAudio = inputProbe.streams.some(
-          (stream) => stream.kind === 'audio',
-        );
-        const timeoutMs =
-          request.timeoutMs ??
-          (profile.name === 'vertical-1080-v1' ? 600000 : 120000);
         try {
+          let subtitleFilename: string | null = null;
+          if (request.subtitlePath) {
+            subtitleFilename = 'captions.ass';
+            await copyFile(
+              request.subtitlePath,
+              join(outputDirectory, subtitleFilename),
+            );
+          }
+          const hasAudio = inputProbe.streams.some(
+            (stream) => stream.kind === 'audio',
+          );
+          const timeoutMs =
+            request.timeoutMs ??
+            (profile.name === 'vertical-1080-v1' ? 600000 : 120000);
+          const outputVideoFilter = insertPlan
+            ? insertPlan.filterComplex
+            : noInsertionVideoComplex(
+                request,
+                profile,
+                video,
+                backgroundStream,
+                subtitleFilename ?? undefined,
+              );
+          const bannerInputArgs = request.banner
+            ? [
+                ...(request.banner.video ? [] : ['-framerate', '30']),
+                '-i',
+                request.banner.inputPath,
+              ]
+            : [];
+          const backgroundArgs = request.background
+            ? backgroundInputArgs(request.background)
+            : [];
+          const filterComplex = request.insertion
+            ? outputVideoFilter
+            : `${outputVideoFilter};${hasAudio ? `[0:a:0]${buildAudioFilter(request.startMs, request.endMs)}[a]` : `${buildAudioFilter(request.startMs, request.endMs, false)}[a]`}`;
           await this.executor.run(
             [
               '-hide_banner',
               '-nostdin',
               '-y',
               '-noautorotate',
+              ...(request.insertion ? ['-threads', '2'] : []),
               '-i',
-              request.inputPath,
-              ...(request.layout ? ['-filter_complex_threads', '2'] : []),
+              resolve(request.inputPath),
+              ...bannerInputArgs,
+              ...(request.insertion
+                ? [
+                    '-noautorotate',
+                    '-threads',
+                    '2',
+                    '-i',
+                    resolve(request.insertion.inputPath),
+                  ]
+                : []),
+              ...backgroundArgs,
+              ...(request.insertion
+                ? ['-filter_threads', '2', '-filter_complex_threads', '2']
+                : []),
               '-filter_complex',
-              `${buildVideoGraph(request, profile, video)}${subtitleFilename ? `,ass=${subtitleFilename}` : ''}[v];${hasAudio ? `[0:a:0]${buildAudioFilter(request.startMs, request.endMs)}[a]` : `${buildAudioFilter(request.startMs, request.endMs, false)}[a]`}`,
+              filterComplex,
               '-map',
               '[v]',
               '-map',
@@ -149,12 +352,16 @@ export class FfmpegClipRenderer {
               'libx264',
               '-preset',
               'medium',
+              ...(request.insertion ? ['-threads', '2'] : []),
               '-b:v',
               profile.videoBitrate,
               '-pix_fmt',
               'yuv420p',
               '-r',
               '30',
+              ...(insertPlan
+                ? ['-frames:v', String(insertPlan.outputFrames)]
+                : []),
               '-c:a',
               'aac',
               '-ar',
@@ -174,6 +381,14 @@ export class FfmpegClipRenderer {
             },
           );
           await rename(temporaryOutput, request.outputPath);
+          if (insertPlan)
+            return {
+              framesPerSecond: 30,
+              entryFrame: insertPlan.entryFrame,
+              exitFrame: insertPlan.exitFrame,
+              outputFrames: insertPlan.outputFrames,
+            };
+          return undefined;
         } finally {
           releaseActive();
           await rm(outputDirectory, { recursive: true, force: true });

@@ -756,6 +756,236 @@ test('circle preserves the background in corners and a smooth, equal diameter', 
   }
 });
 
+test('renders the supplied image as a looping background for the full output', {
+  skip: !process.env.TEST_BACKGROUND_IMAGE,
+  timeout: 120_000,
+}, async () => {
+  const backgroundImage = process.env.TEST_BACKGROUND_IMAGE;
+  if (!backgroundImage) throw new Error('TEST_BACKGROUND_IMAGE required');
+  const directory = await mkdtemp(join(tmpdir(), 'clipflow-real-background-'));
+  const source = join(directory, 'source.mp4');
+  const output = join(directory, 'image-background.mp4');
+  const executor = new FfmpegExecutor();
+  const probeService = new FfprobeMediaProbe();
+  try {
+    await executor.run([
+      '-hide_banner',
+      '-nostdin',
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'testsrc2=size=640x360:rate=30',
+      '-f',
+      'lavfi',
+      '-i',
+      'sine=frequency=440:sample_rate=48000',
+      '-t',
+      '1.5',
+      '-c:v',
+      'libx264',
+      '-pix_fmt',
+      'yuv420p',
+      '-c:a',
+      'aac',
+      source,
+    ]);
+    await new FfmpegClipRenderer(executor, probeService).render({
+      inputPath: source,
+      outputPath: output,
+      startMs: 0,
+      endMs: 1500,
+      profile: 'vertical-360-preview',
+      layout: {
+        kind: 'contain',
+        centerX: 0.5,
+        centerY: 0.5,
+        widthByWidth: 0.82,
+        heightByHeight: 0.82,
+        background: {
+          kind: 'image',
+          artifactId: 'supplied-background',
+          sha256:
+            '9d394ac43bb35620b06b780a2c806212948146aee3d0392b2a4b1ef4fc9775ae',
+          fit: 'cover',
+          focusX: 0.5,
+          focusY: 0.5,
+        },
+      },
+      background: {
+        inputPath: backgroundImage,
+        streamIndex: 0,
+        kind: 'image',
+        fit: 'cover',
+        focusX: 0.5,
+        focusY: 0.5,
+      },
+    });
+
+    const outputProbe = await probeService.probe(output);
+    assert.deepEqual(
+      outputProbe.streams
+        .filter(({ kind }) => kind === 'video')
+        .map(({ width, height, frameRate }) => ({ width, height, frameRate })),
+      [{ width: 360, height: 640, frameRate: 30 }],
+    );
+    assert.equal(
+      outputProbe.streams.filter(({ kind }) => kind === 'audio').length,
+      1,
+    );
+    assert.ok(Math.abs((outputProbe.durationMs ?? 0) - 1500) <= 80);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('loops a video background, ignores its audio, and rejects an uncovered tail', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'clipflow-video-background-'));
+  const source = join(directory, 'source.mp4');
+  const background = join(directory, 'background.mp4');
+  const output = join(directory, 'output.mp4');
+  const executor = new FfmpegExecutor();
+  const probeService = new FfprobeMediaProbe();
+  try {
+    await executor.run([
+      '-hide_banner',
+      '-nostdin',
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'testsrc2=size=320x180:rate=30',
+      '-f',
+      'lavfi',
+      '-i',
+      'anullsrc=r=48000:cl=stereo',
+      '-t',
+      '2',
+      '-c:v',
+      'libx264',
+      '-pix_fmt',
+      'yuv420p',
+      '-c:a',
+      'aac',
+      source,
+    ]);
+    await executor.run([
+      '-hide_banner',
+      '-nostdin',
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=green:size=160x90:rate=30',
+      '-f',
+      'lavfi',
+      '-i',
+      'sine=frequency=880:sample_rate=48000',
+      '-t',
+      '1.2',
+      '-c:v',
+      'libx264',
+      '-pix_fmt',
+      'yuv420p',
+      '-c:a',
+      'aac',
+      background,
+    ]);
+    const renderer = new FfmpegClipRenderer(executor, probeService);
+    const layout = {
+      kind: 'contain' as const,
+      centerX: 0.5,
+      centerY: 0.5,
+      widthByWidth: 0.82,
+      heightByHeight: 0.82,
+      background: {
+        kind: 'video' as const,
+        artifactId: 'background',
+        sha256: 'a'.repeat(64),
+        fit: 'cover' as const,
+        focusX: 0.5,
+        focusY: 0.5,
+        startMs: 100,
+        loop: true,
+      },
+    };
+    await renderer.render({
+      inputPath: source,
+      outputPath: output,
+      startMs: 0,
+      endMs: 1500,
+      profile: 'vertical-360-preview',
+      layout,
+      background: {
+        inputPath: background,
+        streamIndex: 0,
+        kind: 'video',
+        fit: 'cover',
+        focusX: 0.5,
+        focusY: 0.5,
+        startMs: 100,
+        loop: true,
+      },
+    });
+
+    const outputProbe = await probeService.probe(output);
+    assert.equal(
+      outputProbe.streams.filter(({ kind }) => kind === 'audio').length,
+      1,
+    );
+    assert.ok(Math.abs((outputProbe.durationMs ?? 0) - 1500) <= 80);
+    const volume = await runBoundedProcess(
+      'ffmpeg',
+      [
+        '-hide_banner',
+        '-nostats',
+        '-i',
+        output,
+        '-map',
+        '0:a:0',
+        '-af',
+        'volumedetect',
+        '-f',
+        'null',
+        '-',
+      ],
+      { maxStdoutBytes: 1024 * 1024, maxStderrBytes: 64 * 1024 },
+    );
+    assert.equal(volume.code, 0, volume.stderr);
+    const maxVolume = volume.stderr.match(/max_volume:\s+(-?[\d.]+|-inf)\s+dB/);
+    assert.ok(maxVolume, 'ffmpeg must report max_volume');
+    if (maxVolume[1] !== '-inf') assert.ok(Number(maxVolume[1]) < -40);
+
+    await assert.rejects(
+      () =>
+        renderer.render({
+          inputPath: source,
+          outputPath: join(directory, 'short.mp4'),
+          startMs: 0,
+          endMs: 1500,
+          profile: 'vertical-360-preview',
+          layout: {
+            ...layout,
+            background: { ...layout.background, startMs: 600, loop: false },
+          },
+          background: {
+            inputPath: background,
+            streamIndex: 0,
+            kind: 'video',
+            fit: 'cover',
+            focusX: 0.5,
+            focusY: 0.5,
+            startMs: 600,
+            loop: false,
+          },
+        }),
+      /BACKGROUND_VIDEO_TOO_SHORT/,
+    );
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test('adds a silent AAC track when the source has no audio', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'clipflow-render-silent-'));
   const source = join(directory, 'source.mp4');

@@ -69,6 +69,96 @@ test('rejects unsupported effects and incoherent maps by field', () => {
   );
 });
 
+test('binds the banner effect to a fixed input and recomputes its output interval', () => {
+  const input = {
+    ...spec(),
+    inputFiles: [
+      ...spec().inputFiles,
+      { id: 'banner-1', sha256, sizeBytes: 8 },
+    ],
+    effects: [
+      {
+        kind: 'banner',
+        settings: {
+          material: { kind: 'png', artifactId: 'banner-1' },
+          rect: { x: 0, y: 0, width: 120, height: 80 },
+          timing: { mode: 'beforePunchline', durationMs: 200 },
+          punchlineMs: 600,
+        },
+        interval: { startMs: 350, endMs: 550 },
+      },
+    ],
+  };
+  assert.deepEqual(validateEditSpecSnapshot(input).effects, input.effects);
+  assert.throws(
+    () => validateEditSpecSnapshot({ ...input, inputFiles: spec().inputFiles }),
+    (error: unknown) =>
+      error instanceof EditSpecValidationError &&
+      error.field === 'editSpec.effects.0.settings.material.artifactId',
+  );
+  input.effects[0].interval.endMs = 551;
+  assert.throws(
+    () => validateEditSpecSnapshot(input),
+    (error: unknown) =>
+      error instanceof EditSpecValidationError &&
+      error.field === 'editSpec.effects.0.interval',
+  );
+});
+
+test('binds an insert snapshot to its three computed occurrences', () => {
+  const settings = {
+    artifactId: 'source-1',
+    startMs: 2000,
+    endMs: 2400,
+    punchlineMs: 600,
+    leadMs: 50,
+    audio: 'source',
+    captions: 'off',
+  };
+  const timeMap = [
+    {
+      ...spec().timeMap[0],
+      occurrence: 0,
+      role: 'main',
+      sourceEndMs: 550,
+      outputEndMs: 500,
+    },
+    {
+      inputFileId: 'source-1',
+      occurrence: 1,
+      role: 'insert',
+      sourceStartMs: 2000,
+      sourceEndMs: 2400,
+      outputStartMs: 500,
+      outputEndMs: 900,
+    },
+    {
+      ...spec().timeMap[0],
+      occurrence: 2,
+      role: 'main',
+      sourceStartMs: 550,
+      outputStartMs: 900,
+      outputEndMs: 1400,
+    },
+  ];
+  const input = {
+    ...spec(),
+    outputDurationMs: 1400,
+    timeMap,
+    effects: [
+      { kind: 'insert', settings, cutSourceMs: 550, punchlineOutputMs: 950 },
+    ],
+  };
+  assert.deepEqual(validateEditSpecSnapshot(input).timeMap, timeMap);
+  const shifted = timeMap.map((item, index) =>
+    index === 1 ? { ...item, sourceStartMs: 2001, sourceEndMs: 2401 } : item,
+  );
+  assert.throws(
+    () => validateEditSpecSnapshot({ ...input, timeMap: shifted }),
+    { field: 'editSpec.timeMap.1' },
+  );
+});
+
 test('resolves square geometry on full and scaled 9:16 profiles', () => {
   const layout = createDefaultLayout('square');
   assert.deepEqual(resolveLayoutWindow(layout, 1080, 1920), {
@@ -192,4 +282,117 @@ test('validates and canonicalizes optional layout in an immutable snapshot', () 
       error.field === 'editSpec.layout',
   );
   assert.equal(validateEditSpecSnapshot(spec()).id, 'edit-1');
+});
+
+test('binds image and video backgrounds to accepted input files', () => {
+  const backgroundSha = 'a'.repeat(64);
+  const imageLayout = validateCompositionLayout({
+    ...createDefaultLayout('contain'),
+    background: {
+      kind: 'image',
+      artifactId: 'background-1',
+      sha256: backgroundSha.toUpperCase(),
+      fit: 'contain',
+      focusX: 0.25,
+      focusY: 0.75,
+    },
+  });
+  if (imageLayout.kind === 'cover') assert.fail('expected contain layout');
+  assert.deepEqual(imageLayout.background, {
+    kind: 'image',
+    artifactId: 'background-1',
+    sha256: backgroundSha,
+    fit: 'contain',
+    focusX: 0.25,
+    focusY: 0.75,
+  });
+
+  const videoLayout = {
+    ...createDefaultLayout('square'),
+    background: {
+      kind: 'video' as const,
+      artifactId: 'background-video-1',
+      sha256: backgroundSha,
+      fit: 'cover' as const,
+      focusX: 0.5,
+      focusY: 0.5,
+      startMs: 1250,
+      loop: false,
+    },
+  };
+  const inputFiles = [
+    ...spec().inputFiles,
+    { id: 'background-1', sha256: backgroundSha, sizeBytes: 20 },
+    { id: 'background-video-1', sha256: backgroundSha, sizeBytes: 30 },
+  ];
+  const snapshot = validateEditSpecSnapshot({
+    ...spec(),
+    inputFiles,
+    layout: videoLayout,
+  });
+  assert.deepEqual(snapshot.layout, videoLayout);
+  assert.throws(
+    () =>
+      validateEditSpecSnapshot({
+        ...spec(),
+        inputFiles: spec().inputFiles,
+        layout: videoLayout,
+      }),
+    (error: unknown) =>
+      error instanceof EditSpecValidationError &&
+      error.field === 'editSpec.layout.background.artifactId',
+  );
+  assert.throws(
+    () =>
+      validateEditSpecSnapshot({
+        ...spec(),
+        inputFiles: [
+          ...spec().inputFiles,
+          { id: 'background-video-1', sha256: 'b'.repeat(64), sizeBytes: 30 },
+        ],
+        layout: videoLayout,
+      }),
+    (error: unknown) =>
+      error instanceof EditSpecValidationError &&
+      error.field === 'editSpec.layout.background.sha256',
+  );
+});
+
+test('rejects invalid image and video background settings', () => {
+  assert.throws(
+    () =>
+      validateCompositionLayout({
+        ...createDefaultLayout('contain'),
+        background: {
+          kind: 'image',
+          artifactId: 'background-1',
+          sha256: 'a'.repeat(64),
+          fit: 'stretch',
+          focusX: 0.5,
+          focusY: 0.5,
+        },
+      }),
+    (error: unknown) =>
+      error instanceof CompositionLayoutError &&
+      error.field === 'background.fit',
+  );
+  assert.throws(
+    () =>
+      validateCompositionLayout({
+        ...createDefaultLayout('contain'),
+        background: {
+          kind: 'video',
+          artifactId: 'background-1',
+          sha256: 'a'.repeat(64),
+          fit: 'cover',
+          focusX: 0.5,
+          focusY: 0.5,
+          startMs: -1,
+          loop: true,
+        },
+      }),
+    (error: unknown) =>
+      error instanceof CompositionLayoutError &&
+      error.field === 'background.startMs',
+  );
 });

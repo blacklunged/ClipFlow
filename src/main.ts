@@ -47,10 +47,14 @@ import {
   parseReplaceRemoteSourceRequest,
   SourceRequestError,
 } from './contracts/source.js';
+import { ClipLibraryController } from './infrastructure/http/clip-library-controller.js';
+import { ReviewMedia } from './modules/clips/library/review-media.js';
+import { ClipLibrary } from './modules/clips/library/library.js';
 import { sendPreviewBytes } from './infrastructure/http/range-stream.js';
 import { HttpsSourceUrlNormalizer } from './infrastructure/http/source-url.js';
 import { ClipyyyAdapter } from './infrastructure/media/clipyyy-adapter.js';
 import { ClipyyyAsrAdapter } from './infrastructure/media/clipyyy-asr-adapter.js';
+import { FfmpegBannerFrameExtractor } from './infrastructure/media/ffmpeg-banner-frame.js';
 import { FfmpegClipRenderer } from './infrastructure/media/ffmpeg-clip-renderer.js';
 import { FfmpegDecoder } from './infrastructure/media/ffmpeg-decoder.js';
 import {
@@ -69,6 +73,7 @@ import {
 } from './infrastructure/process/temporary-artifacts.js';
 import { S3ObjectClient } from './infrastructure/storage/s3-object-client.js';
 import { SqlArtifactRegistry } from './infrastructure/storage/sql-artifact-registry.js';
+import { SqlCaptionWords } from './infrastructure/storage/sql-caption-words.js';
 import { SqlHighlightRepository } from './infrastructure/storage/sql-highlight-repository.js';
 import { SqlHighlightSourceCatalog } from './infrastructure/storage/sql-highlight-source-catalog.js';
 import {
@@ -85,8 +90,16 @@ import { SqlUploadSessionRepository } from './infrastructure/storage/sql-upload-
 import { SqlWorkArtifactRepository } from './infrastructure/storage/sql-work-artifact-repository.js';
 import { OperatorSession } from './modules/access/session.js';
 import { verifyManualResult } from './modules/access/verify-result.js';
+import {
+  BannerFrameNotFound,
+  BannerFrameService,
+} from './modules/clips/composition/banner-frame.js';
+import { BannerSettingsError } from './modules/clips/composition/banner-settings.js';
+import { InsertSettingsError } from './modules/clips/composition/insert-settings.js';
 import { Mp4QualityChecker } from './modules/clips/quality/mp4-quality.js';
 import {
+  BannerCaptionOverlapError,
+  InsertCaptionBoundaryError,
   WorkRenderError,
   WorkRenderService,
 } from './modules/clips/render/work-render.js';
@@ -180,6 +193,29 @@ import { RecognitionError } from './modules/transcription/recognition-types.js';
 import { TranscriptionService } from './modules/transcription/service.js';
 
 function mapDomainError(error: unknown): never {
+  if (error instanceof InsertSettingsError)
+    throw new UnprocessableEntityException({
+      message: error.code,
+      code: error.code,
+      field: error.field,
+    });
+  if (error instanceof BannerSettingsError)
+    throw new BadRequestException({
+      message: error.code,
+      code: error.code,
+      field: error.field,
+    });
+  if (error instanceof BannerFrameNotFound)
+    throw new NotFoundException(error.message);
+  if (
+    error instanceof BannerCaptionOverlapError ||
+    error instanceof InsertCaptionBoundaryError
+  )
+    throw new UnprocessableEntityException({
+      message: error.code,
+      code: error.code,
+      conflict: error.conflict,
+    });
   if (error instanceof PreviewError) {
     const payload: Record<string, unknown> = {
       message: error.code,
@@ -410,7 +446,16 @@ function mapDomainError(error: unknown): never {
   if (error instanceof ClipProductionError) {
     if (error.code === 'NOT_FOUND') throw new NotFoundException(error.code);
     if (error.code === 'IDEMPOTENCY_CONFLICT')
-      throw new ConflictException(error.code);
+      throw new ConflictException({
+        message: error.code,
+        code: error.code,
+      });
+    if (error.code === 'QUALITY_CHECK_FAILED')
+      throw new UnprocessableEntityException({
+        message: error.code,
+        code: error.code,
+        quality: error.quality,
+      });
     if (error.code === 'CLIP_ENGINE_FAILED')
       throw new BadGatewayException('clipyyy failed to produce a clip');
     throw new BadRequestException(error.code);
@@ -768,6 +813,7 @@ class WorksController {
     @Inject('UPLOADS') private readonly uploads: ChunkedUploadService,
     @Inject('CLIPS') private readonly clips: ClipProductionService,
     @Inject('RENDERS') private readonly renders: WorkRenderService,
+    @Inject('BANNER_FRAMES') private readonly bannerFrames: BannerFrameService,
     @Inject('COPY') private readonly copy: BackgroundCopyService,
     @Inject('BACKGROUND_RENDERS')
     private readonly backgroundRenders: BackgroundRenderService,
@@ -1471,6 +1517,30 @@ class WorksController {
     }
   }
 
+  @Post(':id/banner-frames')
+  async createBannerFrame(
+    @Req() request: IncomingMessage,
+    @Res({ passthrough: true }) response: ServerResponse,
+    @Param('id') id: string,
+    @Body() body: unknown,
+  ) {
+    const { actorId } = this.session.require(request, true);
+    const abort = new AbortController();
+    const onClose = () => {
+      if (!response.writableEnded) abort.abort();
+    };
+    response.once('close', onClose);
+    try {
+      return mediaView(
+        await this.bannerFrames.create(id, actorId, body, abort.signal),
+      );
+    } catch (error) {
+      mapDomainError(error);
+    } finally {
+      response.off('close', onClose);
+    }
+  }
+
   @Post(':id/renders')
   async createRender(
     @Req() request: IncomingMessage,
@@ -1508,6 +1578,7 @@ class WorksController {
         ...mediaView(result),
         profile: result.profile,
         quality: result.quality,
+        version: result.version,
       };
     } catch (error) {
       mapDomainError(error);
@@ -1570,6 +1641,8 @@ class WorksController {
       });
       return {
         ...mediaView(result),
+        ...(result.quality ? { quality: result.quality } : {}),
+        version: result.version,
         engine: result.engine,
         runId: result.runId,
         requestedModel: result.requestedModel,
@@ -1938,31 +2011,33 @@ async function bootstrap(): Promise<void> {
   const previewCache = new SqlPreviewCache(db);
   const previewSources = new SqlPreviewSourceCatalog(db);
   const previewStorage = new FilePreviewBlobStore(previewDir);
+  const frameMedia = new FfmpegSourcePreview({
+    ffmpegBinary: ffmpegBin,
+    ffprobeBinary: env.CLIPFLOW_FFPROBE_BIN ?? 'ffprobe',
+    ffmpegTimeoutMs,
+    ffprobeTimeoutMs,
+    resources: mediaResources,
+  });
+  const windowMedia = new FfmpegSourceWindow({
+    ffmpegBinary: ffmpegBin,
+    ffprobeBinary: env.CLIPFLOW_FFPROBE_BIN ?? 'ffprobe',
+    ffmpegTimeoutMs,
+    ffprobeTimeoutMs,
+    resources: mediaResources,
+  });
   const previews = new SourcePreviewService({
     workAccess: works,
     sources: previewSources,
     cache: previewCache,
     storage: previewStorage,
-    media: new FfmpegSourcePreview({
-      ffmpegBinary: ffmpegBin,
-      ffprobeBinary: env.CLIPFLOW_FFPROBE_BIN ?? 'ffprobe',
-      ffmpegTimeoutMs,
-      ffprobeTimeoutMs,
-      resources: mediaResources,
-    }),
+    media: frameMedia,
   });
   const sourceWindows = new SourceWindowService({
     workAccess: works,
     sources: previewSources,
     cache: previewCache,
     storage: previewStorage,
-    media: new FfmpegSourceWindow({
-      ffmpegBinary: ffmpegBin,
-      ffprobeBinary: env.CLIPFLOW_FFPROBE_BIN ?? 'ffprobe',
-      ffmpegTimeoutMs,
-      ffprobeTimeoutMs,
-      resources: mediaResources,
-    }),
+    media: windowMedia,
   });
   const highlightFrames = new HighlightFrameService(
     new PreviewBackedHighlightFrameExtractor(
@@ -1978,7 +2053,12 @@ async function bootstrap(): Promise<void> {
     works,
     highlightSources,
   );
-  const transcripts = new TranscriptionService(works, links);
+  const transcripts = new TranscriptionService(
+    works,
+    links,
+    undefined,
+    new SqlCaptionWords(db),
+  );
   const runs = new PipelineRunService(db);
   const recognition = new BackgroundRecognitionService(
     runs,
@@ -1991,27 +2071,35 @@ async function bootstrap(): Promise<void> {
     links,
     recognition,
   });
+  const renderResources = {
+    run: mediaResources.run.bind(mediaResources),
+    cleanup: (rootDirectory: string) =>
+      cleanupOrphanedTemporaryDirectories({ rootDirectory, kind: 'render' }),
+    markActive: markTemporaryPathActive,
+  };
+  const bannerFrames = new BannerFrameService(
+    links,
+    intake,
+    new FfmpegBannerFrameExtractor({ resources: mediaResources }),
+    stagingDir,
+    renderResources,
+  );
+  const checker = new Mp4QualityChecker(
+    probe,
+    decoder,
+    new FfmpegSilenceDetector(executor, { timeoutMs: ffmpegTimeoutMs }),
+  );
+  const library = new ClipLibrary(db, links, checker, renderResources.run);
   const renders = new WorkRenderService(
     new FfmpegClipRenderer(executor, probe),
-    new Mp4QualityChecker(
-      probe,
-      decoder,
-      new FfmpegSilenceDetector(executor, { timeoutMs: ffmpegTimeoutMs }),
-    ),
+    checker,
     works,
     links,
     intake,
     stagingDir,
-    {
-      run: (operation, options) => mediaResources.run(operation, options),
-      cleanup: (rootDirectory) =>
-        cleanupOrphanedTemporaryDirectories({
-          rootDirectory,
-          kind: 'render',
-        }),
-      markActive: markTemporaryPathActive,
-    },
+    renderResources,
     transcripts,
+    library,
   );
   const uploads = new ChunkedUploadService(
     new SqlUploadSessionRepository(db),
@@ -2060,6 +2148,8 @@ async function bootstrap(): Promise<void> {
     stagingDir,
     jobsDir,
     modelCacheDir,
+    checker,
+    library,
   );
   const copy = new BackgroundCopyService(uploads, runs);
   const backgroundRenders = new BackgroundRenderService(renders, runs);
@@ -2087,6 +2177,7 @@ async function bootstrap(): Promise<void> {
       HealthController,
       SessionController,
       WorksController,
+      ClipLibraryController,
       PreviewController,
       ArtifactsController,
       RunsController,
@@ -2100,8 +2191,14 @@ async function bootstrap(): Promise<void> {
       { provide: 'EXCHANGE', useValue: exchange },
       { provide: 'LINKS', useValue: links },
       { provide: 'UPLOADS', useValue: uploads },
+      {
+        provide: 'REVIEW_MEDIA',
+        useValue: new ReviewMedia(db, library, frameMedia, windowMedia),
+      },
+      { provide: 'LIBRARY', useValue: library },
       { provide: 'CLIPS', useValue: clips },
       { provide: 'RENDERS', useValue: renders },
+      { provide: 'BANNER_FRAMES', useValue: bannerFrames },
       { provide: 'RUNS', useValue: runs },
       { provide: 'COPY', useValue: copy },
       { provide: 'BACKGROUND_RENDERS', useValue: backgroundRenders },

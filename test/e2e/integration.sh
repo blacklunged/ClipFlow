@@ -46,6 +46,35 @@ docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d cl
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0014_budgets.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0015_recognition_operations.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0016_local_transcription.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0017_clip_versions.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0018_review_previews.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0019_clip_reviews.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow <<'SQL'
+INSERT INTO works (id, owner_id, title)
+VALUES ('legacy-a13-work', 'operator-1', 'Legacy A13');
+INSERT INTO artifacts
+  (id, kind, schema_version, storage_key, sha256, size_bytes, media_type, validation_status)
+VALUES
+  ('legacy-a13-artifact', 'video', 1, '/legacy/a13/clip.mp4', repeat('b', 64), 12345, 'video/mp4', 'accepted');
+INSERT INTO work_artifacts
+  (id, work_id, artifact_id, role, origin, origin_ref, filename, actor_id, metadata)
+VALUES
+  ('legacy-a13-link', 'legacy-a13-work', 'legacy-a13-artifact', 'video', 'upload', NULL, 'legacy.mp4', 'operator-1', '{}'::jsonb);
+INSERT INTO clip_versions
+  (id, work_id, clip_id, revision, link_id, artifact_id, sha256, size_bytes,
+   filename, actor_id, provenance, report_id, quality)
+VALUES
+  ('legacy-a13-version', 'legacy-a13-work', 'legacy-a13-clip', 1,
+   'legacy-a13-link', 'legacy-a13-artifact', repeat('b', 64), 12345,
+   'legacy.mp4', 'operator-1',
+   '{"kind":"external","author":"Legacy author","source":"Legacy source","changes":null}'::jsonb,
+   'legacy-a13-report',
+   '{"passed":true,"observed":{"formatName":"mp4","durationMs":1000,"videoDurationMs":1000,"audioDurationMs":1000,"hasVideo":true,"hasAudio":true,"videoCodec":"h264","audioCodec":"aac","audioSilent":false},"findings":[]}'::jsonb);
+SQL
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0020_clip_version_history.sql
+docker exec "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow -Atqc \
+  "SELECT (snapshot->'version'->>'id') || ':' || snapshot_version || ':' || char_length(input_fingerprint::text) FROM clip_versions WHERE id='legacy-a13-version'" \
+  | grep -qx 'legacy-a13-version:1:64'
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0001.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0006.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0008.sql
@@ -119,6 +148,24 @@ openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 1 \
   -out "$fixture_dir/a06-fixture-cert.pem" >/dev/null 2>&1
 ffmpeg -hide_banner -loglevel error -y \
   -f lavfi -i color=c=red:s=64x64 -frames:v 1 "$fixture_dir/banner.png"
+ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i color=c=blue:s=360x640:r=30:d=3 \
+  -f lavfi -i sine=frequency=440:sample_rate=48000:duration=3 \
+  -vf 'drawbox=x=0:y=0:w=180:h=640:color=lime:t=fill' \
+  -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -shortest \
+  "$fixture_dir/banner-base.mp4"
+ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i color=c=lime:s=64x64:r=30:d=2 \
+  -f lavfi -i sine=frequency=880:sample_rate=48000:duration=2 \
+  -vf 'drawbox=x=16:y=16:w=32:h=32:color=magenta:t=fill' \
+  -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -shortest \
+  "$fixture_dir/banner-key.mp4"
+ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i color=c=blue:s=160x90:r=30:d=166 \
+  -f lavfi -i sine=frequency=440:sample_rate=48000:duration=166 \
+  -vf "drawbox=x=0:y=0:w=iw:h=ih:color=red:t=fill:enable='gte(t,30)*lt(t,35)',drawbox=x=0:y=0:w=iw:h=ih:color=yellow:t=fill:enable='gte(t,140)'" \
+  -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -b:a 32k -shortest \
+  "$fixture_dir/insert-base.mp4"
 printf '\x89PNG\r\n\x1a\ninvalid' > "$fixture_dir/broken.png"
 vertical_size="$(stat -c %s "$fixture_dir/vertical.mp4")"
 head -c "$((vertical_size * 2 / 3))" "$fixture_dir/vertical.mp4" > "$fixture_dir/broken-clip.mp4"
@@ -384,8 +431,23 @@ TEST_API_URL="http://127.0.0.1:${api_port}" \
   TEST_MEDIA_FIXTURE="$fixture_dir/full.mp4" \
   node --test dist/integration/api-background-copy.integration.test.js
 TEST_API_URL="http://127.0.0.1:${api_port}" \
+  TEST_DATABASE_URL="$database_url" \
+  TEST_OPERATOR_TOKEN=local-integration-token \
+  TEST_MEDIA_FIXTURE="$fixture_dir/full.mp4" \
+  TEST_VERTICAL_FIXTURE="$fixture_dir/vertical.mp4" \
+  TEST_BANNER_BASE_FIXTURE="$fixture_dir/banner-base.mp4" \
+  node --test dist/integration/api-library.integration.test.js
+TEST_API_URL="http://127.0.0.1:${api_port}" \
   TEST_OPERATOR_TOKEN=local-integration-token \
   TEST_VERTICAL_FIXTURE="$fixture_dir/vertical.mp4" \
+  TEST_BANNER_FIXTURE="$fixture_dir/banner.png" \
+  TEST_BANNER_BASE_FIXTURE="$fixture_dir/banner-base.mp4" \
+  TEST_BANNER_VIDEO_FIXTURE="$fixture_dir/banner-key.mp4" \
+  TEST_REAL_BANNER_VIDEO="${TEST_REAL_BANNER_VIDEO:-}" \
+  TEST_INSERT_BASE_FIXTURE="$fixture_dir/insert-base.mp4" \
+  TEST_SILENT_INSERT_FIXTURE="$fixture_dir/silent.mp4" \
+  TEST_REAL_INSERT_VIDEO="${TEST_REAL_INSERT_VIDEO:-}" \
+  TEST_ASR_MODE="${TEST_ASR_MODE:-fake}" \
   node --test dist/integration/api-background-render.integration.test.js
 
 web_port="$((41000 + $$ % 10000))"
