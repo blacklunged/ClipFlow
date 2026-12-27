@@ -1,4 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { BANNER_CANVAS } from '../../src/modules/clips/composition/banner-settings.js';
+import {
+  displayVideoGeometry,
+  type NormalizedMediaProbe,
+  primaryVideo,
+} from '../../src/modules/sources/media-probe.js';
 import type {
   AcceptedMediaView,
   BannerFrameInput,
@@ -25,35 +31,14 @@ const number = (value: string, step: number): number => {
   return step === 1 ? Math.round(parsed) : parsed;
 };
 function displayVideoSize(item: WorkArtifactView | undefined) {
-  const probe = item?.link.metadata.probe as
-    | {
-        streams?: Array<{
-          kind?: string;
-          width?: number;
-          height?: number;
-          rotationDegrees?: number | null;
-          sampleAspectRatio?: string | null;
-          attachedPicture?: boolean;
-          durationMs?: number;
-        }>;
-        durationMs?: number;
-      }
-    | undefined;
-  const stream = probe?.streams?.find(
-    (candidate) => candidate.kind === 'video' && !candidate.attachedPicture,
-  );
-  const sar = stream?.sampleAspectRatio?.split(':').map(Number);
-  const ratio =
-    sar?.length === 2 && sar[0] > 0 && sar[1] > 0 ? sar[0] / sar[1] : 1;
-  const width = Math.max(1, Math.ceil((stream?.width ?? 1080) * ratio));
-  const height = stream?.height ?? 1920;
-  const rotated =
-    stream?.rotationDegrees === 90 || stream?.rotationDegrees === 270;
+  const probe = item?.link.metadata.probe as NormalizedMediaProbe | undefined;
+  const stream = primaryVideo(probe);
+  const geometry = stream && displayVideoGeometry(stream);
   return {
-    width: rotated ? height : width,
-    height: rotated ? width : height,
+    width: geometry?.width ?? BANNER_CANVAS.width,
+    height: geometry?.height ?? BANNER_CANVAS.height,
     durationMs: stream?.durationMs ?? probe?.durationMs ?? 0,
-    known: Boolean(stream?.width && stream?.height),
+    known: Boolean(geometry),
   };
 }
 const Field = ({
@@ -499,12 +484,6 @@ export function BannerEditor({
               value={selectedFrameSource?.artifact.id ?? ''}
               onChange={(event) => {
                 setFrameSource(event.target.value);
-                const next = displayVideoSize(
-                  videos.find(
-                    ({ artifact }) => artifact.id === event.target.value,
-                  ),
-                );
-                setCrop({ x: 0, y: 0, width: next.width, height: next.height });
               }}
             >
               {videos.map(({ artifact, link }) => (

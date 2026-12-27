@@ -1,13 +1,13 @@
-import { type FormEvent, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
+  ApiError,
+  type BannerSettings,
   ClipFlowApi,
   type ClipResultView,
   formatBytes,
   type Mp4QualityReport,
   manualStep,
   type RenderProfileName,
-  type BannerSettings,
-  ApiError,
   type RenderResultView,
   type S3ImportView,
   type SessionView,
@@ -19,9 +19,9 @@ import {
   type WorkArtifactView,
   type WorkView,
 } from './api.js';
+import { BannerEditor } from './BannerEditor.js';
 import { type CaptionMatch, captionSceneSeek } from './captions.js';
 import { HighlightEditor } from './HighlightEditor.js';
-import { BannerEditor } from './BannerEditor.js';
 import { RemoteSourcePanel } from './RemoteSourcePanel.js';
 import { TranscriptEditor } from './TranscriptEditor.js';
 
@@ -155,14 +155,12 @@ function RenderForm({
   const [preview, setPreview] = useState<RenderResultView | null>(null);
   const [previewPending, setPreviewPending] = useState(false);
   const [previewError, setPreviewError] = useState('');
-  const [previewInterval, setPreviewInterval] = useState<{
-    startMs: number;
-    endMs: number;
-    durationMs: number;
-  } | null>(null);
   const previewVideo = useRef<HTMLVideoElement | null>(null);
   const request = useRef<AbortController | null>(null);
-  const lastAttempt = useRef<{ parameters: string; key: string } | null>(null);
+  const attempts = useRef<
+    Partial<Record<'preview' | 'final', { parameters: string; key: string }>>
+  >({});
+  const rendering = pending || previewPending;
   const sourceArtifactId = videos.some(({ artifact }) => artifact.id === source)
     ? source
     : (videos[0]?.artifact.id ?? '');
@@ -174,9 +172,13 @@ function RenderForm({
   const selectedTranscript = transcripts.find(
     (transcript) => transcript.id === selectedTranscriptId,
   );
+  const previewInterval = preview?.metadata.bannerInterval as
+    | { startMs: number; endMs: number }
+    | undefined;
+  const previewDuration = preview?.quality.observed.durationMs ?? 0;
+
   function invalidatePreview(): void {
     setPreview(null);
-    setPreviewInterval(null);
     setPreviewError('');
   }
 
@@ -204,11 +206,14 @@ function RenderForm({
     };
   }, [workId, transcriptRefreshToken]);
 
-  async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
-    event.preventDefault();
+  async function render(asPreview: boolean): Promise<void> {
     if (request.current || !sourceArtifactId) return;
-    setError('');
-    setResult(null);
+    const mode = asPreview ? 'preview' : 'final';
+    const reportError = asPreview ? setPreviewError : setError;
+    const setBusy = asPreview ? setPreviewPending : setPending;
+    if (asPreview) invalidatePreview();
+    else setResult(null);
+    reportError('');
     const startMs = Math.round(Number(start) * 1000);
     const endMs = Math.round(Number(end) * 1000);
     if (
@@ -217,11 +222,11 @@ function RenderForm({
       startMs < 0 ||
       endMs <= startMs
     ) {
-      setError('Укажите границы фрагмента. Конец должен быть позже начала.');
+      reportError('Укажите границы фрагмента. Конец должен быть позже начала.');
       return;
     }
     if (burnCaptions && !selectedTranscript) {
-      setError('Выберите импортированную транскрипцию.');
+      reportError('Выберите импортированную транскрипцию.');
       return;
     }
     if (banner) {
@@ -235,7 +240,7 @@ function RenderForm({
         x + width > 1080 ||
         y + height > 1920
       ) {
-        setError(
+        reportError(
           'Баннер: прямоугольник должен находиться внутри холста 1080 × 1920 px.',
         );
         return;
@@ -248,7 +253,7 @@ function RenderForm({
           banner.timing.endMs <= banner.timing.startMs ||
           banner.timing.endMs > endMs - startMs)
       ) {
-        setError(
+        reportError(
           'Баннер: интервал должен быть целым диапазоном внутри выходного фрагмента.',
         );
         return;
@@ -260,7 +265,7 @@ function RenderForm({
           !Number.isSafeInteger(banner.punchlineMs) ||
           (banner.punchlineMs ?? -1) < 0)
       ) {
-        setError(
+        reportError(
           'Баннер: укажите целые длительность до панчлайна и абсолютное время M.',
         );
         return;
@@ -277,7 +282,7 @@ function RenderForm({
           !Number.isFinite(banner.material.key.blend) ||
           banner.material.key.blend > 1)
       ) {
-        setError(
+        reportError(
           'Баннер: проверьте абсолютное время видео, цвет и параметры хромакея.',
         );
         return;
@@ -294,20 +299,22 @@ function RenderForm({
       sourceArtifactId,
       startMs,
       endMs,
-      profile,
+      profile: asPreview ? ('vertical-360-preview' as const) : profile,
       ...(captions ? { captions } : {}),
       ...(banner ? { banner } : {}),
     };
     const parameters = JSON.stringify(input);
-    if (lastAttempt.current?.parameters !== parameters)
-      lastAttempt.current = { parameters, key: crypto.randomUUID() };
+    const previous = attempts.current[mode];
+    const key =
+      previous?.parameters === parameters ? previous.key : crypto.randomUUID();
+    attempts.current[mode] = { parameters, key };
     const abort = new AbortController();
     request.current = abort;
-    setPending(true);
+    setBusy(true);
     try {
       const { run } = await api.renderClipBackground(
         workId,
-        { ...input, idempotencyKey: lastAttempt.current.key },
+        { ...input, idempotencyKey: key },
         csrfToken,
         { signal: abort.signal },
       );
@@ -315,10 +322,10 @@ function RenderForm({
       if (run.status !== 'succeeded') {
         const failureCode =
           run.steps[0]?.latestAttempt?.failureCode ?? run.status;
-        lastAttempt.current = null;
+        delete attempts.current[mode];
         if (failureCode === 'RENDER_QUALITY_CHECK_FAILED')
           throw new Error('Экспорт не прошёл техническую проверку.');
-        throw new Error(`Фоновый экспорт завершился: ${failureCode}.`);
+        throw new Error(`Рендер завершился с ошибкой ${failureCode}.`);
       }
       const resultRef = run.steps[0]?.acceptedResultRef;
       if (!resultRef)
@@ -344,106 +351,32 @@ function RenderForm({
         profile: savedProfile,
         quality,
       };
-      setResult(rendered);
+      if (asPreview) setPreview(rendered);
+      else setResult(rendered);
       onAccepted(rendered);
     } catch (failure) {
       if (abort.signal.aborted) return;
-      setError(renderErrorText(failure));
+      reportError(renderErrorText(failure));
     } finally {
       request.current = null;
-      if (!abort.signal.aborted) setPending(false);
-    }
-  }
-
-  async function createPreview(): Promise<void> {
-    if (request.current || !sourceArtifactId) return;
-    setPreviewError('');
-    setPreview(null);
-    setPreviewInterval(null);
-    setPreviewPending(true);
-    const abort = new AbortController();
-    request.current = abort;
-    const input = {
-      sourceArtifactId,
-      startMs: Math.round(Number(start) * 1000),
-      endMs: Math.round(Number(end) * 1000),
-      profile: 'vertical-360-preview' as const,
-      ...(banner ? { banner } : {}),
-      ...(burnCaptions && selectedTranscript
-        ? {
-            captions: {
-              transcriptId: selectedTranscript.id,
-              revision: selectedTranscript.revision,
-            },
-          }
-        : {}),
-    };
-    try {
-      const { run } = await api.renderClipBackground(
-        workId,
-        { ...input, idempotencyKey: crypto.randomUUID() },
-        csrfToken,
-        { signal: abort.signal },
-      );
-      if (abort.signal.aborted) return;
-      if (run.status !== 'succeeded')
-        throw new Error(
-          `Предпросмотр: ${run.steps[0]?.latestAttempt?.failureCode ?? run.status}`,
-        );
-      const ref = run.steps[0]?.acceptedResultRef;
-      if (!ref) throw new Error('Выполненный предпросмотр не содержит MP4.');
-      const accepted = (await api.listArtifacts(workId)).find(
-        ({ artifact }) => artifact.id === ref.id,
-      );
-      if (abort.signal.aborted) return;
-      if (!accepted) throw new Error('MP4 предпросмотра не найден.');
-      const quality = accepted.link.metadata.quality as
-        | Mp4QualityReport
-        | undefined;
-      if (!quality)
-        throw new Error('У предпросмотра отсутствуют данные проверки.');
-      const interval = accepted.link.metadata.bannerInterval as
-        | { startMs?: unknown; endMs?: unknown }
-        | undefined;
-      const boundaries = accepted.link.metadata.boundaries as
-        | { durationMs?: unknown }
-        | undefined;
-      if (
-        interval &&
-        Number.isSafeInteger(interval.startMs) &&
-        Number.isSafeInteger(interval.endMs) &&
-        Number.isSafeInteger(boundaries?.durationMs)
-      )
-        setPreviewInterval({
-          startMs: interval.startMs as number,
-          endMs: interval.endMs as number,
-          durationMs: boundaries?.durationMs as number,
-        });
-      setPreview({
-        ...accepted,
-        reused: false,
-        metadata: accepted.link.metadata,
-        profile: 'vertical-360-preview',
-        quality,
-      });
-      onAccepted(accepted);
-    } catch (failure) {
-      if (!abort.signal.aborted) setPreviewError(renderErrorText(failure));
-    } finally {
-      request.current = null;
-      if (!abort.signal.aborted) setPreviewPending(false);
+      if (!abort.signal.aborted) setBusy(false);
     }
   }
 
   return (
     <>
       <h3>Экспорт MP4 по границам</h3>
-      <form onSubmit={(event) => void submit(event)}>
+      <form
+        onSubmit={(event) => {
+          event.preventDefault();
+          void render(false);
+        }}
+      >
         <label htmlFor="render-source">Видео для экспорта</label>
         <select
           id="render-source"
           value={sourceArtifactId}
-          disabled={pending || videos.length === 0}
+          disabled={rendering || videos.length === 0}
           onChange={(event) => {
             setSource(event.target.value);
             invalidatePreview();
@@ -468,7 +401,7 @@ function RenderForm({
               step="0.001"
               required
               value={start}
-              disabled={pending}
+              disabled={rendering}
               onChange={(event) => {
                 setStart(event.target.value);
                 invalidatePreview();
@@ -484,7 +417,7 @@ function RenderForm({
               step="0.001"
               required
               value={end}
-              disabled={pending}
+              disabled={rendering}
               onChange={(event) => {
                 setEnd(event.target.value);
                 invalidatePreview();
@@ -496,7 +429,7 @@ function RenderForm({
         <select
           id="render-profile"
           value={profile}
-          disabled={pending}
+          disabled={rendering}
           onChange={(event) =>
             setProfile(event.target.value as RenderProfileName)
           }
@@ -508,7 +441,7 @@ function RenderForm({
         <select
           id="render-transcript"
           value={selectedTranscriptId}
-          disabled={pending || !burnCaptions || transcripts.length === 0}
+          disabled={rendering || !burnCaptions || transcripts.length === 0}
           onChange={(event) => {
             setTranscriptId(event.target.value);
             invalidatePreview();
@@ -528,7 +461,7 @@ function RenderForm({
           <input
             type="checkbox"
             checked={burnCaptions}
-            disabled={pending || transcripts.length === 0}
+            disabled={rendering || transcripts.length === 0}
             onChange={(event) => {
               setBurnCaptions(event.target.checked);
               invalidatePreview();
@@ -542,7 +475,7 @@ function RenderForm({
           csrfToken={csrfToken}
           artifacts={artifacts}
           onAccepted={onAccepted}
-          disabled={pending || previewPending}
+          disabled={rendering}
           durationMs={Math.max(
             1,
             Math.round((Number(end) - Number(start)) * 1000),
@@ -560,6 +493,7 @@ function RenderForm({
             Восстановить баннер из сохранённого варианта
             <select
               value=""
+              disabled={rendering}
               onChange={(event) => {
                 const saved = artifacts.find(
                   ({ artifact }) => artifact.id === event.target.value,
@@ -578,7 +512,10 @@ function RenderForm({
                 )
                 .map(({ artifact, link }) => (
                   <option key={link.id} value={artifact.id}>
-                    {link.filename}
+                    {String(link.metadata.profile)} ·{' '}
+                    {Number(link.metadata.startMs) / 1000}–
+                    {Number(link.metadata.endMs) / 1000} с ·{' '}
+                    {new Date(link.createdAt).toLocaleTimeString('ru-RU')}
                   </option>
                 ))}
             </select>
@@ -588,7 +525,7 @@ function RenderForm({
         <button
           type="submit"
           disabled={
-            pending ||
+            rendering ||
             !sourceArtifactId ||
             (burnCaptions && !selectedTranscript)
           }
@@ -598,8 +535,8 @@ function RenderForm({
       </form>
       <button
         type="button"
-        disabled={pending || previewPending || !sourceArtifactId}
-        onClick={() => void createPreview()}
+        disabled={rendering || !sourceArtifactId}
+        onClick={() => void render(true)}
       >
         {previewPending
           ? 'Создаём предпросмотр…'
@@ -612,10 +549,7 @@ function RenderForm({
       )}
       {preview && (
         <div>
-          <p>
-            Отдельный результат предпросмотра · настройки сохранены в
-            метаданных.
-          </p>
+          {/* biome-ignore lint/a11y/useMediaCaption: Selected subtitles are burned into the rendered preview. */}
           <video
             ref={previewVideo}
             controls
@@ -623,7 +557,7 @@ function RenderForm({
             src={api.artifactContentUrl(preview.artifact.id)}
           />
           {previewInterval && (
-            <div className="button-row" aria-label="Позиции предпросмотра">
+            <div className="actions">
               {previewInterval.startMs > 0 && (
                 <button
                   type="button"
@@ -648,13 +582,13 @@ function RenderForm({
               >
                 Интервал баннера
               </button>
-              {previewInterval.endMs < previewInterval.durationMs && (
+              {previewInterval.endMs <= previewDuration - 1000 / 30 && (
                 <button
                   type="button"
                   onClick={() => {
                     if (previewVideo.current)
                       previewVideo.current.currentTime = Math.min(
-                        previewInterval.durationMs / 1000,
+                        (previewDuration - 1000 / 30) / 1000,
                         previewInterval.endMs / 1000 + 1,
                       );
                   }}
