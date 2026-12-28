@@ -1719,6 +1719,8 @@ class WorksController {
         acceptedCount: stored.accepted.length,
         accepted: stored.accepted,
         rejected: stored.rejected,
+        duplicates: stored.duplicates,
+        boundaryMatches: stored.boundaryMatches,
       };
     } catch (error) {
       mapDomainError(error);

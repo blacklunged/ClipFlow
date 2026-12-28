@@ -287,6 +287,93 @@ describe('highlight service', () => {
     ]);
   });
 
+  it('filters repeated punchlines and marks a boundary match with the accepted scene', async () => {
+    const candidate = {
+      id: 'clipyyy-clip-1',
+      rank: 1,
+      startMs: 10_000,
+      hookStartMs: 10_000,
+      punchlineStartMs: 20_000,
+      lastSentenceEndMs: 25_000,
+      endMs: 30_000,
+      sentences: [
+        { startMs: 10_000, endMs: 20_000, text: 'Сначала всё шло хорошо.' },
+        { startMs: 20_000, endMs: 25_000, text: 'Потом случилась шутка.' },
+      ],
+      framing: {
+        mode: 'center' as const,
+        sourceWidth: 1918,
+        sourceHeight: 1080,
+        boxes: [{ startMs: 10_000, x: 655, y: 0, width: 608, height: 1080 }],
+      },
+    };
+    const { value } = service();
+    const first = await value.acceptCandidates(
+      'work-1',
+      'operator-1',
+      'video-1',
+      [candidate, { ...candidate, id: 'same-joke-shifted', endMs: 31_000 }],
+      'run-1',
+    );
+    assert.equal(first.accepted.length, 1);
+    assert.equal(first.duplicates.length, 1);
+    assert.equal(first.duplicates[0]?.candidateId, 'same-joke-shifted');
+
+    const repeated = await value.acceptCandidates(
+      'work-1',
+      'operator-1',
+      'video-1',
+      [
+        {
+          ...candidate,
+          id: 'repeated',
+          startMs: 9_000,
+          endMs: 31_000,
+        },
+      ],
+      'run-2',
+    );
+    assert.equal(repeated.accepted.length, 0);
+    assert.equal(
+      repeated.duplicates[0]?.matchedHighlightId,
+      first.accepted[0]?.id,
+    );
+
+    const boundary = await value.acceptCandidates(
+      'work-1',
+      'operator-1',
+      'video-1',
+      [
+        {
+          ...candidate,
+          id: 'boundary',
+          punchlineStartMs: 20_000,
+          lastSentenceEndMs: 25_000,
+          endMs: 32_000,
+          sentences: [
+            {
+              startMs: 10_000,
+              endMs: 20_000,
+              text: 'Сначала всё шло хорошо.',
+            },
+            {
+              startMs: 20_000,
+              endMs: 25_000,
+              text: 'Потом вышла шутка.',
+            },
+          ],
+        },
+      ],
+      'run-3',
+    );
+    assert.equal(boundary.accepted.length, 1);
+    assert.equal(boundary.boundaryMatches.length, 1);
+    assert.equal(
+      boundary.boundaryMatches[0]?.acceptedHighlightId,
+      boundary.accepted[0]?.id,
+    );
+  });
+
   it('clears a punchline when moving the start boundary past it', async () => {
     const { value } = service();
     const scene = await value.create('work-1', 'operator-1', {

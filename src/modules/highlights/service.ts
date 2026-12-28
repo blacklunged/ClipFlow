@@ -4,6 +4,7 @@ import {
   type PortableHighlightCollection,
   parseHighlightCollection,
 } from './portable.js';
+import { type ComparableCandidate, findCandidateMatch } from './dedupe.js';
 import {
   HighlightIdConflictError,
   HighlightNotFoundError,
@@ -95,6 +96,19 @@ export interface RejectedClipCandidate {
 export interface ClipCandidateAcceptanceResult {
   accepted: HighlightScene[];
   rejected: RejectedClipCandidate[];
+  duplicates: DuplicateClipCandidate[];
+  boundaryMatches: BoundaryClipCandidateMatch[];
+}
+
+export interface DuplicateClipCandidate {
+  candidateId: string;
+  matchedHighlightId: string;
+  textSimilarity: number;
+  punchlineOverlap: number;
+}
+
+export interface BoundaryClipCandidateMatch extends DuplicateClipCandidate {
+  acceptedHighlightId: string;
 }
 
 export interface ImportHighlightOptions {
@@ -295,8 +309,12 @@ export class HighlightService {
     if (!selectionRunId.trim())
       throw new HighlightServiceError('INVALID_HIGHLIGHT', 'selectionRunId');
 
-    const accepted: HighlightRevisionInput[] = [];
     const rejected: RejectedClipCandidate[] = [];
+    const validated: Array<{
+      input: HighlightRevisionInput;
+      candidate: ComparableCandidate;
+      candidateId: string;
+    }> = [];
     for (const candidate of candidates) {
       const candidateId =
         typeof candidate.id === 'string' && candidate.id.trim()
@@ -334,16 +352,10 @@ export class HighlightService {
           metadata.hookStartMs >= punchlineMs ||
           metadata.lastSentenceEndMs < punchlineMs ||
           metadata.lastSentenceEndMs > endMs ||
-          metadata.sentences.some(
-            (sentence) => sentence.startMs < startMs || sentence.endMs > endMs,
-          ) ||
-          metadata.framing.boxes.some(
-            (box) => box.startMs < startMs || box.startMs >= endMs,
-          ) ||
           metadata.sentences.at(-1)?.endMs !== metadata.lastSentenceEndMs
         )
           candidateFailure('candidate');
-        accepted.push({
+        const input: HighlightRevisionInput = {
           id: this.newId(),
           workId,
           sourceArtifactId,
@@ -357,6 +369,16 @@ export class HighlightService {
           timeBase: 'source',
           unit: 'ms',
           ...metadata,
+        };
+        validated.push({
+          input,
+          candidateId: metadata.candidateId,
+          candidate: {
+            candidateId: input.id,
+            punchlineStartMs: punchlineMs,
+            lastSentenceEndMs: metadata.lastSentenceEndMs,
+            sentences: metadata.sentences,
+          },
         });
       } catch (error) {
         rejected.push({
@@ -369,12 +391,55 @@ export class HighlightService {
         });
       }
     }
+    const existing = (await this.repository.list(workId, actorId))
+      .filter(
+        (scene) =>
+          scene.sourceArtifactId === sourceArtifactId &&
+          scene.sentences.length > 0 &&
+          scene.punchlineMs !== null &&
+          scene.lastSentenceEndMs !== null,
+      )
+      .map<ComparableCandidate>((scene) => ({
+        candidateId: scene.id,
+        punchlineStartMs: scene.punchlineMs as number,
+        lastSentenceEndMs: scene.lastSentenceEndMs as number,
+        sentences: scene.sentences,
+      }));
+    const accepted: HighlightRevisionInput[] = [];
+    const duplicates: DuplicateClipCandidate[] = [];
+    const boundaryMatches: BoundaryClipCandidateMatch[] = [];
+    const comparisonPool = [...existing];
+    for (const item of validated) {
+      const match = findCandidateMatch(item.candidate, comparisonPool);
+      if (match?.kind === 'duplicate') {
+        duplicates.push({
+          candidateId: item.candidateId,
+          matchedHighlightId: match.matchedCandidateId,
+          textSimilarity: match.textSimilarity,
+          punchlineOverlap: match.punchlineOverlap,
+        });
+        continue;
+      }
+      accepted.push(item.input);
+      comparisonPool.push(item.candidate);
+      if (match?.kind === 'boundary') {
+        boundaryMatches.push({
+          candidateId: item.candidateId,
+          matchedHighlightId: match.matchedCandidateId,
+          acceptedHighlightId: item.input.id,
+          textSimilarity: match.textSimilarity,
+          punchlineOverlap: match.punchlineOverlap,
+        });
+      }
+    }
     return {
       accepted:
         accepted.length === 0
           ? []
           : await this.repository.createBatch(accepted),
       rejected,
+      duplicates,
+      boundaryMatches,
     };
   }
 
@@ -497,12 +562,7 @@ export class HighlightService {
           changed.bounds.punchlineMs === null ||
           metadata.hookStartMs >= changed.bounds.punchlineMs ||
           metadata.lastSentenceEndMs < changed.bounds.punchlineMs ||
-          metadata.lastSentenceEndMs > changed.bounds.endMs ||
-          metadata.framing.boxes.some(
-            (box) =>
-              box.startMs < changed.bounds.startMs ||
-              box.startMs >= changed.bounds.endMs,
-          )
+          metadata.lastSentenceEndMs > changed.bounds.endMs
         )
           candidateFailure('candidate');
         candidateMetadata = metadata;
