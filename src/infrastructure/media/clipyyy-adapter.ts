@@ -9,11 +9,15 @@ import {
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import {
   CLIPYYY_REVISION,
+  type ClipCandidate,
+  type ClipCandidateSegment,
   type ClipCost,
   type ClipEngine,
   ClipEngineError,
   type ClipEngineRequest,
   type ClipEngineResult,
+  type ClipFramingBox,
+  type ClipFramingMap,
   isAllowedClipModel,
   type ProducedClip,
 } from '../../modules/sources/clip-production.js';
@@ -81,6 +85,216 @@ function secondsToMs(value: number): number {
   if (!Number.isSafeInteger(milliseconds) || milliseconds < 0)
     throw new ClipEngineError('INVALID_OUTPUT', 'invalid clip time');
   return milliseconds;
+}
+
+function structuredTime(value: unknown, field: string): number {
+  const seconds = finite(value);
+  if (seconds === null || seconds < 0)
+    throw new ClipEngineError('INVALID_OUTPUT', field);
+  return secondsToMs(seconds);
+}
+
+function positiveInteger(value: unknown, field: string): number {
+  if (!Number.isSafeInteger(value) || (value as number) <= 0)
+    throw new ClipEngineError('INVALID_OUTPUT', field);
+  return value as number;
+}
+
+function nonNegativeInteger(value: unknown, field: string): number {
+  if (!Number.isSafeInteger(value) || (value as number) < 0)
+    throw new ClipEngineError('INVALID_OUTPUT', field);
+  return value as number;
+}
+
+const CANDIDATE_FIELDS = [
+  'hook_start_seconds',
+  'punchline_start_seconds',
+  'last_sentence_end_seconds',
+  'sentences',
+  'framing',
+] as const;
+
+function hasStructuredCandidate(clip: RecordValue): boolean {
+  return CANDIDATE_FIELDS.some((field) => Object.hasOwn(clip, field));
+}
+
+function parseCandidateSentences(
+  value: unknown,
+  startMs: number,
+  endMs: number,
+): ClipCandidateSegment[] {
+  if (!Array.isArray(value) || value.length === 0)
+    throw new ClipEngineError('INVALID_OUTPUT', 'candidate sentences missing');
+  const sentences: ClipCandidateSegment[] = [];
+  let previousEnd = -1;
+  for (const [index, item] of value.entries()) {
+    const sentence = record(item);
+    if (!sentence)
+      throw new ClipEngineError(
+        'INVALID_OUTPUT',
+        `candidate sentence ${index} invalid`,
+      );
+    if (
+      Object.keys(sentence).some(
+        (key) => !['start_seconds', 'end_seconds', 'text'].includes(key),
+      )
+    )
+      throw new ClipEngineError(
+        'INVALID_OUTPUT',
+        `candidate sentence ${index} has unexpected fields`,
+      );
+    const sentenceStart = structuredTime(
+      sentence.start_seconds,
+      `candidate sentence ${index} start`,
+    );
+    const sentenceEnd = structuredTime(
+      sentence.end_seconds,
+      `candidate sentence ${index} end`,
+    );
+    const sentenceText = text(sentence.text);
+    if (
+      sentenceStart < startMs ||
+      sentenceEnd <= sentenceStart ||
+      sentenceEnd > endMs ||
+      sentenceStart < previousEnd ||
+      !sentenceText
+    )
+      throw new ClipEngineError(
+        'INVALID_OUTPUT',
+        `candidate sentence ${index} invalid`,
+      );
+    sentences.push({
+      startMs: sentenceStart,
+      endMs: sentenceEnd,
+      text: sentenceText,
+    });
+    previousEnd = sentenceEnd;
+  }
+  return sentences;
+}
+
+function parseFraming(
+  value: unknown,
+  startMs: number,
+  endMs: number,
+): ClipFramingMap {
+  const framing = record(value);
+  if (!framing)
+    throw new ClipEngineError('INVALID_OUTPUT', 'candidate framing missing');
+  if (
+    framing.mode !== 'face' &&
+    framing.mode !== 'center' &&
+    framing.mode !== 'manual'
+  )
+    throw new ClipEngineError('INVALID_OUTPUT', 'candidate framing mode');
+  const sourceWidth = positiveInteger(
+    framing.source_width,
+    'candidate framing source_width',
+  );
+  const sourceHeight = positiveInteger(
+    framing.source_height,
+    'candidate framing source_height',
+  );
+  if (!Array.isArray(framing.boxes) || framing.boxes.length === 0)
+    throw new ClipEngineError('INVALID_OUTPUT', 'candidate framing boxes');
+  const boxes: ClipFramingBox[] = [];
+  let previousStart = -1;
+  for (const [index, item] of framing.boxes.entries()) {
+    const box = record(item);
+    if (!box)
+      throw new ClipEngineError(
+        'INVALID_OUTPUT',
+        `candidate framing box ${index}`,
+      );
+    if (
+      Object.keys(box).some(
+        (key) => !['at_seconds', 'x', 'y', 'width', 'height'].includes(key),
+      )
+    )
+      throw new ClipEngineError(
+        'INVALID_OUTPUT',
+        `candidate framing box ${index} has unexpected fields`,
+      );
+    const atMs = structuredTime(
+      box.at_seconds,
+      `candidate framing box ${index} time`,
+    );
+    const x = nonNegativeInteger(box.x, `candidate framing box ${index} x`);
+    const y = nonNegativeInteger(box.y, `candidate framing box ${index} y`);
+    const width = positiveInteger(
+      box.width,
+      `candidate framing box ${index} width`,
+    );
+    const height = positiveInteger(
+      box.height,
+      `candidate framing box ${index} height`,
+    );
+    if (
+      atMs < startMs ||
+      atMs >= endMs ||
+      atMs <= previousStart ||
+      x + width > sourceWidth ||
+      y + height > sourceHeight
+    )
+      throw new ClipEngineError(
+        'INVALID_OUTPUT',
+        `candidate framing box ${index} invalid`,
+      );
+    boxes.push({ startMs: atMs, x, y, width, height });
+    previousStart = atMs;
+  }
+  return {
+    mode: framing.mode,
+    sourceWidth,
+    sourceHeight,
+    boxes,
+  };
+}
+
+function parseCandidate(
+  clip: RecordValue,
+  startMs: number,
+  endMs: number,
+  fallbackTitle: string,
+  index: number,
+): ClipCandidate {
+  const id = text(clip.id);
+  const rank = positiveInteger(clip.rank, `candidate ${index} rank`);
+  const hookStartMs = structuredTime(
+    clip.hook_start_seconds,
+    `candidate ${index} hook`,
+  );
+  const punchlineStartMs = structuredTime(
+    clip.punchline_start_seconds,
+    `candidate ${index} punchline`,
+  );
+  const lastSentenceEndMs = structuredTime(
+    clip.last_sentence_end_seconds,
+    `candidate ${index} last sentence end`,
+  );
+  const sentences = parseCandidateSentences(clip.sentences, startMs, endMs);
+  const framing = parseFraming(clip.framing, startMs, endMs);
+  if (
+    !id ||
+    hookStartMs < startMs ||
+    hookStartMs >= punchlineStartMs ||
+    punchlineStartMs > lastSentenceEndMs ||
+    lastSentenceEndMs > endMs ||
+    lastSentenceEndMs !== sentences.at(-1)?.endMs
+  )
+    throw new ClipEngineError('INVALID_OUTPUT', `candidate ${index} invalid`);
+  return {
+    id,
+    rank,
+    startMs,
+    hookStartMs,
+    punchlineStartMs,
+    lastSentenceEndMs,
+    endMs,
+    title: text(clip.title) ?? fallbackTitle,
+    sentences,
+    framing,
+  };
 }
 
 function redact(value: string, secret: string | undefined): string {
@@ -255,6 +469,15 @@ export class ClipyyyAdapter implements ClipEngine {
     if (!rawClips) throw new ClipEngineError('INVALID_OUTPUT', 'clips missing');
     const outputReal = await realpath(outputDirectory);
     const clips: ProducedClip[] = [];
+    const candidateEntries: Array<{
+      clip: RecordValue;
+      startMs: number;
+      endMs: number;
+      title: string;
+      index: number;
+    }> = [];
+    let structuredSeen = false;
+    let legacySeen = false;
     const failed: string[] = [];
     for (const [index, item] of rawClips.entries()) {
       const clip = record(item);
@@ -304,9 +527,10 @@ export class ClipyyyAdapter implements ClipEngine {
       const durationMs = endMs - startMs;
       if (durationMs <= 0)
         throw new ClipEngineError('INVALID_OUTPUT', 'clip duration invalid');
+      const title = text(clip.title) ?? `Clip ${index + 1}`;
       clips.push({
         filePath: resolved,
-        title: text(clip.title) ?? `Clip ${index + 1}`,
+        title,
         postTitle: text(clip.post_title) ?? '',
         caption: text(clip.caption) ?? '',
         hashtags: Array.isArray(clip.hashtags)
@@ -318,12 +542,34 @@ export class ClipyyyAdapter implements ClipEngine {
         endMs,
         durationMs,
       });
+      if (hasStructuredCandidate(clip)) {
+        structuredSeen = true;
+        candidateEntries.push({ clip, startMs, endMs, title, index });
+      } else {
+        legacySeen = true;
+      }
     }
     if (!clips.length)
       throw new ClipEngineError(
         'FAILED',
         failed.join('; ') || 'clipyyy returned no ready clips',
       );
+    if (structuredSeen && legacySeen)
+      throw new ClipEngineError(
+        'INVALID_OUTPUT',
+        'structured and legacy clip fields are mixed',
+      );
+    const candidates = structuredSeen
+      ? candidateEntries.map((item) =>
+          parseCandidate(
+            item.clip,
+            item.startMs,
+            item.endMs,
+            item.title,
+            item.index,
+          ),
+        )
+      : [];
     const costValue = finite(payload.cost_usd);
     const cost: ClipCost =
       costValue !== null && costValue >= 0
@@ -338,6 +584,7 @@ export class ClipyyyAdapter implements ClipEngine {
         text(payload.provider) ?? text(payload.actual_provider) ?? 'unknown',
       cost,
       clips,
+      candidates,
     };
   }
 

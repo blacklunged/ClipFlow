@@ -197,6 +197,7 @@ async function writeClip(
         durationMs: 5000,
       },
     ],
+    candidates: [],
   };
 }
 

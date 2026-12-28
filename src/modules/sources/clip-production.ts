@@ -72,6 +72,40 @@ export interface ProducedClip {
   durationMs: number;
 }
 
+export interface ClipCandidateSegment {
+  startMs: number;
+  endMs: number;
+  text: string;
+}
+
+export interface ClipFramingBox {
+  startMs: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface ClipFramingMap {
+  mode: 'face' | 'center' | 'manual';
+  sourceWidth: number;
+  sourceHeight: number;
+  boxes: ClipFramingBox[];
+}
+
+export interface ClipCandidate {
+  id: string;
+  rank: number;
+  startMs: number;
+  hookStartMs: number;
+  punchlineStartMs: number;
+  lastSentenceEndMs: number;
+  endMs: number;
+  title: string;
+  sentences: ClipCandidateSegment[];
+  framing: ClipFramingMap;
+}
+
 export interface ClipEngineResult {
   engine: { name: 'clipyyy'; version: string; revision: string };
   runId: string;
@@ -80,6 +114,7 @@ export interface ClipEngineResult {
   provider: string;
   cost: ClipCost;
   clips: ProducedClip[];
+  candidates: ClipCandidate[];
 }
 
 export interface ClipEngine {
