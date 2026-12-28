@@ -16,6 +16,7 @@ import {
   buildBackgroundSegments,
   buildCanvasSegmentFilters,
 } from './ffmpeg-composition.js';
+import { dialogueAudioFilter } from './ffmpeg-dialogue-audio.js';
 import { buildInsertKeyLayerFilter } from './ffmpeg-insert-key.js';
 import {
   buildInsertSegmentCfrFilter,
@@ -492,6 +493,7 @@ export function buildInsertJoinPlan(
     (inserted.outputEndMs - inserted.outputStartMs) * SAMPLES_PER_MS;
 
   if (mainAudio) {
+    const dialogue = request.dialogueRanges;
     graph.push(
       audioBase(
         0,
@@ -499,8 +501,13 @@ export function buildInsertJoinPlan(
         mainAudio,
         mainTimelineOriginMs,
         mainEndSample,
-        'mainAudioTimeline',
+        dialogue ? 'mainUnprocessedAudio' : 'mainAudioTimeline',
       ),
+      ...(dialogue
+        ? [
+            `[mainUnprocessedAudio]${dialogueAudioFilter(dialogue, mainTimelineOriginMs)}[mainAudioTimeline]`,
+          ]
+        : []),
       '[mainAudioTimeline]asplit=2[mainBeforeAudioSource][mainAfterAudioSource]',
       `[mainBeforeAudioSource]atrim=start_sample=${mainStartSample}:end_sample=${mainCutSample},asetpts=PTS-STARTPTS[mainBeforeAudio]`,
       `[mainAfterAudioSource]atrim=start_sample=${mainCutSample}:end_sample=${mainEndSample},asetpts=PTS-STARTPTS[mainAfterAudio]`,

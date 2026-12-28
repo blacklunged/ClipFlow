@@ -86,6 +86,7 @@ function buildFunnyVideoRender({
     startMs: 0,
     endMs,
     profile: 'vertical-1080-v1',
+    sourceAudio: 'dialogue',
     layout: {
       kind: 'circle',
       centerX: 0.5,

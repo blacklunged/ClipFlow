@@ -1,4 +1,12 @@
-import { access, copyFile, mkdir, mkdtemp, rename, rm } from 'node:fs/promises';
+import {
+  access,
+  copyFile,
+  mkdir,
+  mkdtemp,
+  rename,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import {
   FramingMapError,
@@ -42,6 +50,7 @@ import {
   type FfmpegExecutionOptions,
   FfmpegExecutor,
 } from './ffmpeg-executor.js';
+import { dialogueAudioFilter } from './ffmpeg-dialogue-audio.js';
 import { buildInsertJoinPlan } from './ffmpeg-insert-join.js';
 import { FfprobeMediaProbe } from './ffprobe-media-probe.js';
 
@@ -344,9 +353,19 @@ export class FfmpegClipRenderer {
           const backgroundArgs = request.background
             ? backgroundInputArgs(request.background)
             : [];
+          const dialogue = request.dialogueRanges;
+          const audioFilter = hasAudio
+            ? `[0:a:0]${buildAudioFilter(request.startMs, request.endMs)}${dialogue ? `,${dialogueAudioFilter(dialogue, request.startMs)}` : ''}`
+            : buildAudioFilter(request.startMs, request.endMs, false);
           const filterComplex = request.insertion
             ? outputVideoFilter
-            : `${outputVideoFilter};${hasAudio ? `[0:a:0]${buildAudioFilter(request.startMs, request.endMs)}[a]` : `${buildAudioFilter(request.startMs, request.endMs, false)}[a]`}`;
+            : `${outputVideoFilter};${audioFilter}[a]`;
+          let filterArgs = ['-filter_complex', filterComplex];
+          if (dialogue) {
+            const script = join(outputDirectory, 'render.filters');
+            await writeFile(script, filterComplex, { mode: 0o600 });
+            filterArgs = ['-filter_complex_script', script];
+          }
           await this.executor.run(
             [
               '-hide_banner',
@@ -370,8 +389,7 @@ export class FfmpegClipRenderer {
               ...(request.insertion
                 ? ['-filter_threads', '2', '-filter_complex_threads', '2']
                 : []),
-              '-filter_complex',
-              filterComplex,
+              ...filterArgs,
               '-map',
               '[v]',
               '-map',

@@ -307,6 +307,7 @@ export interface RenderInput {
   startMs: number;
   endMs: number;
   profile?: RenderProfileName;
+  sourceAudio?: 'dialogue';
   captions?: RenderCaptionReference | null;
   captionStyle?: CaptionStyleSettings;
   layout?: CompositionLayout;

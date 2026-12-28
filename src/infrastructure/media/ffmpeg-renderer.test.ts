@@ -8,7 +8,9 @@ import {
   MediaResourceError,
   MediaResourceManager,
 } from '../process/media-resources.js';
+import { runBoundedProcess } from '../process/bounded-process.js';
 import { FfmpegClipRenderer } from './ffmpeg-clip-renderer.js';
+import { dialogueAudioFilter } from './ffmpeg-dialogue-audio.js';
 import { PinnedCaptionFontVerifier } from './pinned-caption-font.js';
 
 const probe = {
@@ -427,4 +429,39 @@ test('loops video backgrounds without mapping their audio and rejects short non-
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test('FFmpeg keeps audio inside a dialogue window and mutes later background', async () => {
+  const filter = dialogueAudioFilter([{ startMs: 100, endMs: 500 }], 0);
+  const audio = await runBoundedProcess(
+    'ffmpeg',
+    [
+      '-v',
+      'error',
+      '-f',
+      'lavfi',
+      '-i',
+      'sine=frequency=440:sample_rate=48000:duration=1',
+      '-af',
+      filter,
+      '-ac',
+      '1',
+      '-ar',
+      '8000',
+      '-f',
+      's16le',
+      'pipe:1',
+    ],
+    { maxStdoutBytes: 32_000 },
+  );
+  assert.equal(audio.code, 0, audio.stderr);
+  const samples = new Int16Array(
+    audio.stdout.buffer,
+    audio.stdout.byteOffset,
+    audio.stdout.length / 2,
+  );
+  assert.ok(
+    samples.subarray(1600, 3200).some((sample) => Math.abs(sample) > 25),
+  );
+  assert.ok(samples.subarray(4800, 7200).every((sample) => sample === 0));
 });
