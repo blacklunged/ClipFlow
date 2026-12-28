@@ -1,10 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { type ContractError, parseTranscript } from '../../contracts/index.js';
-import { CaptionLayoutError, generateAss } from '../clips/captions/ass.js';
+import {
+  CaptionLayoutError,
+  generateAss,
+  prepareCaptionCues,
+} from '../clips/captions/ass.js';
 import {
   type CaptionStyleSettings,
-  resolveCaptionStyle,
   type ResolvedCaptionStyle,
+  resolveCaptionStyle,
 } from '../clips/captions/caption-fonts.js';
 import {
   type CaptionRange,
@@ -216,7 +220,7 @@ export class TranscriptionService {
         endMs: options.endMs as number,
       };
       try {
-        if (style?.wordHighlight) {
+        if (style?.wordHighlight || style?.splitLongCues) {
           const source = await this.loadInsertCaptionSource(
             workId,
             actorId,
@@ -238,7 +242,7 @@ export class TranscriptionService {
           cause: error,
         });
       }
-    } else if (style?.wordHighlight) {
+    } else if (style?.wordHighlight || style?.splitLongCues) {
       const source = await this.loadInsertCaptionSource(
         workId,
         actorId,
@@ -255,6 +259,11 @@ export class TranscriptionService {
     if (format === 'srt') content = formatSrt(cues);
     else {
       try {
+        if (style?.splitLongCues) {
+          const prepared = prepareCaptionCues(cues, cueWords, style);
+          cues = prepared.segments;
+          cueWords = prepared.words;
+        }
         content = generateAss(cues, style, cueWords);
       } catch (error) {
         if (error instanceof CaptionLayoutError)

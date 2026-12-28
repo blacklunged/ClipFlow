@@ -9,8 +9,8 @@ import {
   MediaIntakeError,
 } from '../../sources/media-intake.js';
 import {
-  type NormalizedMediaProbe,
   displayVideoGeometry,
+  type NormalizedMediaProbe,
   primaryVideo,
 } from '../../sources/media-probe.js';
 import { stageObject } from '../../sources/stage-object.js';
@@ -21,16 +21,20 @@ import type {
 import { TranscriptionError } from '../../transcription/errors.js';
 import type { TranscriptSegment } from '../../transcription/importers.js';
 import type { TranscriptionService } from '../../transcription/service.js';
-import { CaptionLayoutError, generateAss } from '../captions/ass.js';
+import {
+  CaptionLayoutError,
+  generateAss,
+  prepareCaptionCues,
+} from '../captions/ass.js';
+import {
+  type BannerCaptionConflict,
+  findBannerCaptionOverlap,
+} from '../captions/banner-overlap.js';
 import {
   CaptionFontError,
   parseCaptionStyle,
   type ResolvedCaptionStyle,
 } from '../captions/caption-fonts.js';
-import {
-  type BannerCaptionConflict,
-  findBannerCaptionOverlap,
-} from '../captions/banner-overlap.js';
 import {
   type InsertCaptionConflict,
   projectInsertCaptions,
@@ -1139,6 +1143,10 @@ export class WorkRenderService {
     if (!cues.length)
       throw new TranscriptionError('CAPTIONS_EMPTY_IN_RANGE', 'captions');
     try {
+      if (captionStyle?.splitLongCues) {
+        const prepared = prepareCaptionCues(cues, cueWords, captionStyle);
+        return generateAss(prepared.segments, captionStyle, prepared.words);
+      }
       return generateAss(cues, captionStyle, cueWords);
     } catch (error) {
       if (!(error instanceof CaptionLayoutError)) throw error;

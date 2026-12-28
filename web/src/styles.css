@@ -54,6 +54,16 @@ h2 {
   padding: 24px;
   box-shadow: 0 3px 12px #2030400b;
 }
+.montage-panel {
+  margin-bottom: 20px;
+}
+.montage-panel fieldset {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+
 dl {
   display: grid;
   grid-template-columns: 130px 1fr;
@@ -286,6 +296,9 @@ hr {
   flex-wrap: wrap;
   gap: 8px;
   margin-top: 14px;
+}
+.montage-panel .actions {
+  align-items: center;
 }
 button {
   cursor: pointer;

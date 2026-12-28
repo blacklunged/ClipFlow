@@ -7,7 +7,9 @@ import {
   CaptionLayoutError,
   escapeAssText,
   generateAss,
+  prepareCaptionCues,
   wrapCaptionText,
+  wrapCaptionTextForStyle,
 } from './ass.js';
 import { resolveCaptionStyle } from './caption-fonts.js';
 
@@ -112,4 +114,36 @@ test('highlights only the current trusted word and falls back for edited text', 
   assert.doesNotMatch(edited, /\\c&H000000FF&/);
   assert.match(edited, /Dialogues?|Dialogue: 0,0:00:00\.00,0:00:00\.90/);
   assert.match(edited, /Привет мир!/);
+});
+
+test('a long montage cue stays within two lines with source word boundaries or estimated timing', () => {
+  const words = Array.from({ length: 18 }, (_, index) => ({
+    startMs: 200 + index * 190,
+    endMs: 300 + index * 190,
+    text: 'пример',
+  }));
+  const cue = {
+    startMs: 100,
+    endMs: 3_900,
+    text: words.map(({ text }) => text).join(' '),
+  };
+  const style = resolveCaptionStyle({ splitLongCues: true });
+  const timed = prepareCaptionCues([cue], [words], style);
+  const estimated = prepareCaptionCues([cue], [], style);
+  for (const result of [timed, estimated]) {
+    assert.ok(result.segments.length > 1);
+    assert.equal(result.segments.map(({ text }) => text).join(' '), cue.text);
+    assert.equal(result.segments[0]?.startMs, cue.startMs);
+    assert.equal(result.segments.at(-1)?.endMs, cue.endMs);
+    assert.ok(
+      result.segments.every(
+        (segment) => !wrapCaptionTextForStyle(segment.text, style).overflow,
+      ),
+    );
+    assert.doesNotThrow(() =>
+      generateAss(result.segments, style, result.words),
+    );
+  }
+  assert.equal(timed.segments[1]?.startMs, timed.words[1]?.[0]?.startMs);
+  assert.notEqual(timed.segments[1]?.startMs, estimated.segments[1]?.startMs);
 });
