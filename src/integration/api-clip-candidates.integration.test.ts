@@ -71,7 +71,7 @@ test('accepts, deduplicates, edits and renders clipyyy candidates from the origi
   skip:
     !process.env.TEST_API_URL ||
     !process.env.TEST_OPERATOR_TOKEN ||
-    !process.env.TEST_VERTICAL_FIXTURE,
+    !process.env.TEST_CANDIDATE_FIXTURE,
 }, async () => {
   const base = process.env.TEST_API_URL as string;
   const login = await fetch(`${base}/api/v1/session`, {
@@ -101,7 +101,7 @@ test('accepts, deduplicates, edits and renders clipyyy candidates from the origi
     base,
     session,
     workId,
-    process.env.TEST_VERTICAL_FIXTURE as string,
+    process.env.TEST_CANDIDATE_FIXTURE as string,
   );
   const selectionInput = {
     sourceArtifactId,

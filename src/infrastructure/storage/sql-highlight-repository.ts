@@ -228,7 +228,7 @@ export class SqlHighlightRepository implements HighlightRepository {
       return await this.sql.begin(async (tx) => {
         const created: HighlightScene[] = [];
         for (const input of inputs) {
-          const rows = await tx<HighlightRow[]>`
+          await tx`
             insert into highlight_revisions
               (highlight_id, revision, work_id, source_artifact_id,
                source_duration_ms, start_ms, punchline_ms, end_ms, lead_ms,
@@ -243,7 +243,13 @@ export class SqlHighlightRepository implements HighlightRepository {
                ${input.framing ? tx.json(input.framing) : null},
                ${input.candidateId ?? null}, ${input.selectionRunId ?? null},
                ${input.origin}, ${input.actorId})
-            returning ${columns(tx as unknown as Sql)}
+          `;
+          const rows = await tx<HighlightRow[]>`
+            select ${columns(tx as unknown as Sql)}
+            from highlight_revisions hr
+            where hr.work_id = ${input.workId}
+              and hr.highlight_id = ${input.id}
+              and hr.revision = 1
           `;
           if (!rows[0]) throw new Error('HIGHLIGHT_NOT_FOUND_AFTER_CREATE');
           created.push(toScene(rows[0]));

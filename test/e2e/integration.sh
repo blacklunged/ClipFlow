@@ -125,6 +125,11 @@ ffmpeg -hide_banner -loglevel error -y \
   -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -shortest \
   -movflags +faststart "$fixture_dir/vertical.mp4"
 ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i testsrc2=size=360x640:rate=25:duration=3 \
+  -f lavfi -i sine=frequency=550:sample_rate=48000:duration=3 \
+  -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -shortest \
+  -movflags +faststart "$fixture_dir/candidate-source.mp4"
+ffmpeg -hide_banner -loglevel error -y \
   -f lavfi -i testsrc2=size=320x180:rate=25:duration=2 \
   -c:v libx264 -preset ultrafast -pix_fmt yuv420p "$fixture_dir/silent.mp4"
 ffmpeg -hide_banner -loglevel error -y \
@@ -388,7 +393,7 @@ TEST_API_URL="http://127.0.0.1:${api_port}" \
   node --test dist/integration/api-highlights.integration.test.js
 TEST_API_URL="http://127.0.0.1:${api_port}" \
   TEST_OPERATOR_TOKEN=local-integration-token \
-  TEST_VERTICAL_FIXTURE="$fixture_dir/vertical.mp4" \
+  TEST_CANDIDATE_FIXTURE="$fixture_dir/candidate-source.mp4" \
   node --test dist/integration/api-clip-candidates.integration.test.js
 TEST_API_URL="http://127.0.0.1:${api_port}" \
   TEST_OPERATOR_TOKEN=local-integration-token \
