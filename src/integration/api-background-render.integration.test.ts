@@ -295,6 +295,17 @@ test('background render accepts a durable request and exposes status by run ID',
     ...input,
     idempotencyKey: 'api-background-render-captions',
     captions: { transcriptId: transcript.id, revision: transcript.revision },
+    captionStyle: {
+      fontId: 'lato',
+      fontSize: 48,
+      wordHighlight: true,
+    },
+    framing: {
+      mode: 'center',
+      sourceWidth: 360,
+      sourceHeight: 640,
+      boxes: [{ startMs: 0, x: 78, y: 0, width: 203, height: 360 }],
+    },
   };
   const captionedAcceptedResponse = await fetch(renderPath, {
     method: 'POST',
@@ -354,6 +365,8 @@ test('background render accepts a durable request and exposes status by run ID',
     link: {
       metadata: {
         captions?: { transcriptId: string; revision: number };
+        captionStyle?: { fontId: string; fontSize: number };
+        framing?: { mode: string };
       };
     };
   };
@@ -361,6 +374,9 @@ test('background render accepts a durable request and exposes status by run ID',
     transcriptId: transcript.id,
     revision: transcript.revision,
   });
+  assert.equal(captionedArtifact.link.metadata.captionStyle?.fontId, 'lato');
+  assert.equal(captionedArtifact.link.metadata.captionStyle?.fontSize, 48);
+  assert.equal(captionedArtifact.link.metadata.framing?.mode, 'center');
   assert.notEqual(captionedArtifact.sha256, artifact.sha256);
 
   const repeatedCaptioned = await fetch(renderPath, {
@@ -376,7 +392,12 @@ test('background render accepts a durable request and exposes status by run ID',
   const captionedConflict = await fetch(renderPath, {
     method: 'POST',
     headers: { ...reopenedSession.jsonHeaders, Prefer: 'respond-async' },
-    body: JSON.stringify({ ...captionedInput, captions: undefined }),
+    body: JSON.stringify({
+      ...captionedInput,
+      captions: undefined,
+      captionStyle: undefined,
+      framing: undefined,
+    }),
   });
   await expectStatus(
     captionedConflict,
