@@ -10,6 +10,7 @@ import {
   resolveLayoutWindow,
   validateCompositionLayout,
 } from './layout.js';
+import { resolveCaptionStyle } from '../captions/caption-fonts.js';
 
 const sha256 = '0'.repeat(64);
 const spec = () => ({
@@ -102,6 +103,73 @@ test('binds the banner effect to a fixed input and recomputes its output interva
     (error: unknown) =>
       error instanceof EditSpecValidationError &&
       error.field === 'editSpec.effects.0.interval',
+  );
+});
+
+test('keeps one validated framing map in the render recipe', () => {
+  const framing = {
+    mode: 'face',
+    sourceWidth: 1920,
+    sourceHeight: 1080,
+    boxes: [
+      { startMs: 0, x: 500, y: 0, width: 608, height: 1080 },
+      { startMs: 500, x: 900, y: 0, width: 608, height: 1080 },
+    ],
+  };
+  assert.deepEqual(
+    validateEditSpecSnapshot({
+      ...spec(),
+      effects: [{ kind: 'crop', framing }],
+    }).effects,
+    [{ kind: 'crop', framing }],
+  );
+  assert.throws(
+    () =>
+      validateEditSpecSnapshot({
+        ...spec(),
+        effects: [
+          { kind: 'crop', framing },
+          { kind: 'crop', framing },
+        ],
+      }),
+    (error: unknown) =>
+      error instanceof EditSpecValidationError &&
+      error.field === 'editSpec.effects.1',
+  );
+});
+
+test('binds the resolved caption font provenance into the snapshot', () => {
+  const style = resolveCaptionStyle({
+    fontId: 'lato',
+    fontSize: 72,
+    wordHighlight: true,
+  });
+  const input = {
+    ...spec(),
+    effects: [
+      {
+        kind: 'captions',
+        transcriptId: 'transcript-1',
+        revision: 2,
+        style,
+      },
+    ],
+  };
+  assert.deepEqual(validateEditSpecSnapshot(input).effects, input.effects);
+  assert.throws(
+    () =>
+      validateEditSpecSnapshot({
+        ...input,
+        effects: [
+          {
+            ...input.effects[0],
+            style: { ...style, sha256: '0'.repeat(64) },
+          },
+        ],
+      }),
+    (error: unknown) =>
+      error instanceof EditSpecValidationError &&
+      error.field === 'editSpec.effects.0.style',
   );
 });
 

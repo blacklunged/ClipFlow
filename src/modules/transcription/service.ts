@@ -2,9 +2,15 @@ import { randomUUID } from 'node:crypto';
 import { type ContractError, parseTranscript } from '../../contracts/index.js';
 import { CaptionLayoutError, generateAss } from '../clips/captions/ass.js';
 import {
+  type CaptionStyleSettings,
+  resolveCaptionStyle,
+  type ResolvedCaptionStyle,
+} from '../clips/captions/caption-fonts.js';
+import {
   type CaptionRange,
   formatSrt,
   projectCaptionRange,
+  projectCaptionRangeWithWords,
 } from '../clips/captions/projection.js';
 import type {
   ManualResult,
@@ -19,6 +25,7 @@ import type {
 import type {
   CaptionWordsPort,
   TrustedCaptionCueWords,
+  TrustedCaptionWord,
 } from './caption-words.js';
 import { TranscriptionError } from './errors.js';
 import {
@@ -49,6 +56,7 @@ export interface TranscriptExportOptions {
   revision?: number;
   startMs?: number;
   endMs?: number;
+  style?: Partial<CaptionStyleSettings>;
 }
 
 export interface TranscriptExport {
@@ -56,6 +64,7 @@ export interface TranscriptExport {
   revision: number;
   content: string;
   cues: TranscriptSegment[];
+  style?: ResolvedCaptionStyle;
 }
 
 function parseStoredTranscript(result: ManualResult): TranscriptView {
@@ -198,24 +207,55 @@ export class TranscriptionService {
       options.revision,
     );
     let cues = transcript.segments;
+    let cueWords: Array<readonly TrustedCaptionWord[] | undefined> = [];
+    const style =
+      format === 'ass' ? resolveCaptionStyle(options.style) : undefined;
     if (hasStart && hasEnd) {
       const range: CaptionRange = {
         startMs: options.startMs as number,
         endMs: options.endMs as number,
       };
       try {
-        cues = projectCaptionRange(transcript.segments, range);
+        if (style?.wordHighlight) {
+          const source = await this.loadInsertCaptionSource(
+            workId,
+            actorId,
+            transcriptId,
+            transcript.revision,
+          );
+          const projected = projectCaptionRangeWithWords(
+            transcript.segments,
+            range,
+            source.trustedWords,
+          );
+          cues = projected.cues;
+          cueWords = projected.cueWords;
+        } else {
+          cues = projectCaptionRange(transcript.segments, range);
+        }
       } catch (error) {
         throw new TranscriptionError('INVALID_TIME_RANGE', 'range', undefined, {
           cause: error,
         });
       }
+    } else if (style?.wordHighlight) {
+      const source = await this.loadInsertCaptionSource(
+        workId,
+        actorId,
+        transcriptId,
+        transcript.revision,
+      );
+      cueWords = transcript.segments.map(
+        (_, cueIndex) =>
+          source.trustedWords.find((entry) => entry.cueIndex === cueIndex)
+            ?.words,
+      );
     }
     let content: string;
     if (format === 'srt') content = formatSrt(cues);
     else {
       try {
-        content = generateAss(cues);
+        content = generateAss(cues, style, cueWords);
       } catch (error) {
         if (error instanceof CaptionLayoutError)
           throw new TranscriptionError(
@@ -232,6 +272,7 @@ export class TranscriptionService {
       revision: transcript.revision,
       content,
       cues,
+      ...(style ? { style } : {}),
     };
   }
 

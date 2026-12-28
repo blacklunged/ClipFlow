@@ -1,4 +1,8 @@
 import type { TranscriptSegment } from '../../transcription/importers.js';
+import type {
+  TrustedCaptionCueWords,
+  TrustedCaptionWord,
+} from '../../transcription/caption-words.js';
 
 export interface CaptionRange {
   startMs: number;
@@ -43,6 +47,62 @@ export function projectCaptionRange(
     });
   }
   return projected;
+}
+
+function joinWordText(words: readonly TrustedCaptionWord[]): string {
+  let text = '';
+  for (const word of words) {
+    const token = word.text.trim().replace(/\s+/g, ' ');
+    if (!token) continue;
+    const attachesLeft = /^[,.;:!?…%)\]}»]/u.test(token);
+    text += `${text && !attachesLeft ? ' ' : ''}${token}`;
+  }
+  return text;
+}
+
+export function projectCaptionRangeWithWords(
+  segments: readonly TranscriptSegment[],
+  range: CaptionRange,
+  trusted: readonly TrustedCaptionCueWords[] = [],
+): {
+  cues: TranscriptSegment[];
+  cueWords: Array<readonly TrustedCaptionWord[] | undefined>;
+} {
+  validateCaptionRange(range);
+  const cues: TranscriptSegment[] = [];
+  const cueWords: Array<readonly TrustedCaptionWord[] | undefined> = [];
+  for (const [index, segment] of segments.entries()) {
+    const text = normalizeCaptionText(segment.text);
+    if (!text) continue;
+    const startMs = Math.max(segment.startMs, range.startMs);
+    const endMs = Math.min(segment.endMs, range.endMs);
+    if (startMs >= endMs) continue;
+    cues.push({
+      startMs: startMs - range.startMs,
+      endMs: endMs - range.startMs,
+      text,
+    });
+    const trustedWords = trusted.find(
+      (entry) => entry.cueIndex === index,
+    )?.words;
+    const completeWords =
+      trustedWords &&
+      trustedWords.length > 0 &&
+      trustedWords.every(
+        (word) => word.startMs >= range.startMs && word.endMs <= range.endMs,
+      ) &&
+      joinWordText(trustedWords) === text.replace(/\s+/g, ' ').trim();
+    cueWords.push(
+      completeWords
+        ? trustedWords.map((word) => ({
+            startMs: word.startMs - range.startMs,
+            endMs: word.endMs - range.startMs,
+            text: word.text,
+          }))
+        : undefined,
+    );
+  }
+  return { cues, cueWords };
 }
 
 function srtTimestamp(ms: number): string {

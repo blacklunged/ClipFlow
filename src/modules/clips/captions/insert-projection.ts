@@ -19,6 +19,7 @@ export interface InsertCaptionConflict {
 
 export interface InsertCaptionProjection {
   cues: TranscriptSegment[];
+  cueWords: Array<readonly TrustedCaptionWord[] | undefined>;
   conflicts: InsertCaptionConflict[];
 }
 
@@ -92,6 +93,25 @@ function wordsForCue(
   return trustedWords.find((entry) => entry.cueIndex === cueIndex)?.words;
 }
 
+function projectWordsIntoSpan(
+  words: readonly TrustedCaptionWord[],
+  span: InsertSpan,
+): readonly TrustedCaptionWord[] | undefined {
+  const contained = words
+    .filter(
+      (word) =>
+        word.startMs >= span.sourceStartMs && word.endMs <= span.sourceEndMs,
+    )
+    .sort((left, right) => left.startMs - right.startMs);
+  if (contained.length !== words.length || contained.length === 0)
+    return undefined;
+  return contained.map((word) => ({
+    startMs: span.outputStartMs + word.startMs - span.sourceStartMs,
+    endMs: span.outputStartMs + word.endMs - span.sourceStartMs,
+    text: word.text,
+  }));
+}
+
 function wordsMatchCueText(
   cueText: string,
   words: readonly TrustedCaptionWord[],
@@ -114,7 +134,10 @@ export function projectInsertCaptions(
   insertCaptions: boolean,
   trustedWords: readonly TrustedCaptionCueWords[] = [],
 ): InsertCaptionProjection {
-  const projected: TranscriptSegment[] = [];
+  const projected: Array<{
+    cue: TranscriptSegment;
+    words?: readonly TrustedCaptionWord[];
+  }> = [];
   const conflicts: InsertCaptionConflict[] = [];
   const mainSpans = map.spans.filter((span) => span.role === 'main');
   const insertSpan = map.spans.find((span) => span.role === 'insert');
@@ -124,6 +147,13 @@ export function projectInsertCaptions(
     insertSpan !== undefined &&
     insertSpan.inputFileId === mainInputFileId;
   const punchlineMs = sourcePunchlineMs(map);
+
+  function append(
+    cue: TranscriptSegment,
+    words?: readonly TrustedCaptionWord[],
+  ): void {
+    projected.push({ cue, ...(words ? { words } : {}) });
+  }
 
   function addConflict(conflict: InsertCaptionConflict): void {
     if (
@@ -194,13 +224,25 @@ export function projectInsertCaptions(
       if (words?.length) {
         for (const span of mainSpans) {
           const result = projectTrustedWords(words, span);
-          if (result) projected.push(result);
+          if (result)
+            append(
+              result,
+              projectWordsIntoSpan(
+                words.filter(
+                  (word) =>
+                    word.startMs >= span.sourceStartMs &&
+                    word.endMs <= span.sourceEndMs,
+                ),
+                span,
+              ),
+            );
         }
       }
     } else {
       for (const span of mainSpans) {
         const result = projectIntoSpan(cue, span, text);
-        if (result) projected.push(result);
+        if (result)
+          append(result, words ? projectWordsIntoSpan(words, span) : undefined);
       }
     }
 
@@ -216,7 +258,7 @@ export function projectInsertCaptions(
     ].filter((boundary) => cue.startMs < boundary && boundary < cue.endMs);
     if (boundaries.length === 0) {
       const result = projectIntoSpan(cue, insertSpan, text);
-      if (result) projected.push(result);
+      if (result) append(result, undefined);
       return;
     }
     if (!words?.length) {
@@ -250,11 +292,27 @@ export function projectInsertCaptions(
         });
     }
     const result = projectTrustedWords(words, insertSpan);
-    if (result) projected.push(result);
+    if (result)
+      append(
+        result,
+        projectWordsIntoSpan(
+          words.filter(
+            (word) =>
+              word.startMs >= insertSpan.sourceStartMs &&
+              word.endMs <= insertSpan.sourceEndMs,
+          ),
+          insertSpan,
+        ),
+      );
   });
 
   projected.sort(
-    (left, right) => left.startMs - right.startMs || left.endMs - right.endMs,
+    (left, right) =>
+      left.cue.startMs - right.cue.startMs || left.cue.endMs - right.cue.endMs,
   );
-  return { cues: projected, conflicts };
+  return {
+    cues: projected.map((entry) => entry.cue),
+    cueWords: projected.map((entry) => entry.words),
+    conflicts,
+  };
 }

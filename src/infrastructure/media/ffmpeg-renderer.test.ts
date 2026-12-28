@@ -9,6 +9,7 @@ import {
   MediaResourceManager,
 } from '../process/media-resources.js';
 import { FfmpegClipRenderer } from './ffmpeg-clip-renderer.js';
+import { PinnedCaptionFontVerifier } from './pinned-caption-font.js';
 
 const probe = {
   streams: [
@@ -37,6 +38,14 @@ const probe = {
   sizeBytes: 1,
   bitRate: null,
 };
+
+test('verifies the pinned Cyrillic font bytes before rendering', async () => {
+  await new PinnedCaptionFontVerifier().verify('dejavu-sans');
+  await assert.rejects(
+    () => new PinnedCaptionFontVerifier().verify('missing'),
+    /CAPTION_FONT_UNKNOWN/,
+  );
+});
 
 test('propagates timeout and commits a same-filesystem temporary output', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'clipflow-adapter-test-'));
@@ -134,6 +143,44 @@ test('burns ASS from an isolated working directory without changing the source',
     assert.match(observedFilter, /fps=30,ass=captions\.ass\[v\]/);
     assert.equal(await readFile(outputPath, 'utf8'), 'rendered');
     assert.equal(await readFile(subtitlePath, 'utf8'), 'ASS from operator');
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('applies the framing map to the source before canvas composition', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'clipflow-adapter-test-'));
+  const inputPath = join(directory, 'input.mp4');
+  const outputPath = join(directory, 'output.mp4');
+  await writeFile(inputPath, 'input');
+  let observedFilter = '';
+  const executor = {
+    run: async (args: readonly string[]) => {
+      observedFilter = args[args.indexOf('-filter_complex') + 1] ?? '';
+      await writeFile(args.at(-1) as string, 'rendered');
+    },
+  };
+  try {
+    await new FfmpegClipRenderer(executor, { probe: async () => probe }).render(
+      {
+        inputPath,
+        outputPath,
+        startMs: 0,
+        endMs: 1000,
+        profile: 'vertical-360-preview',
+        framing: {
+          mode: 'face',
+          sourceWidth: 100,
+          sourceHeight: 100,
+          boxes: [
+            { startMs: 0, x: 20, y: 0, width: 60, height: 60 },
+            { startMs: 500, x: 0, y: 20, width: 60, height: 60 },
+          ],
+        },
+      },
+    );
+    assert.match(observedFilter, /crop=w=60:h=60/);
+    assert.match(observedFilter, /if\(lt\(t,0\.500\)/);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

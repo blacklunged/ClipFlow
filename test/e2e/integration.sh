@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-node --test dist/integration/render.integration.test.js
-
 project="clipflow-test-${GITHUB_RUN_ID:-local}-$$"
 fixture_dir="$(mktemp -d)"
+export CLIPFLOW_MEDIA_LOCK_DIR="$fixture_dir/media-locks"
 source_url_key="$(printf '5a%.0s' {1..32})"
 api_pid=""
 worker_pid=""
@@ -27,6 +26,8 @@ cleanup() {
   rm -rf -- "$fixture_dir"
 }
 trap cleanup EXIT
+
+node --test dist/integration/render.integration.test.js
 
 "${compose[@]}" config --quiet
 "${compose[@]}" up -d --wait --wait-timeout 120
@@ -72,6 +73,7 @@ VALUES
    '{"passed":true,"observed":{"formatName":"mp4","durationMs":1000,"videoDurationMs":1000,"audioDurationMs":1000,"hasVideo":true,"hasAudio":true,"videoCodec":"h264","audioCodec":"aac","audioSilent":false},"findings":[]}'::jsonb);
 SQL
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0020_clip_version_history.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0021_clip_candidates.sql
 docker exec "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow -Atqc \
   "SELECT (snapshot->'version'->>'id') || ':' || snapshot_version || ':' || char_length(input_fingerprint::text) FROM clip_versions WHERE id='legacy-a13-version'" \
   | grep -qx 'legacy-a13-version:1:64'
@@ -85,6 +87,7 @@ docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d cl
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0013.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0014.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0015.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0021.sql
 db_host="$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${project}-postgres-1")"
 minio_host="$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${project}-minio-1")"
 database_url="postgres://clipflow:local-example-only-change-me@${db_host}:5432/clipflow"
@@ -121,6 +124,11 @@ ffmpeg -hide_banner -loglevel error -y \
   -f lavfi -i sine=frequency=440:sample_rate=48000:duration=2 \
   -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -shortest \
   -movflags +faststart "$fixture_dir/vertical.mp4"
+ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i testsrc2=size=360x640:rate=25:duration=3 \
+  -f lavfi -i sine=frequency=550:sample_rate=48000:duration=3 \
+  -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -shortest \
+  -movflags +faststart "$fixture_dir/candidate-source.mp4"
 ffmpeg -hide_banner -loglevel error -y \
   -f lavfi -i testsrc2=size=320x180:rate=25:duration=2 \
   -c:v libx264 -preset ultrafast -pix_fmt yuv420p "$fixture_dir/silent.mp4"
@@ -199,10 +207,15 @@ if [[ -z "$source_path" || ! -f "$source_path" ]]; then
 fi
 shift 2
 out=""
+count=1
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --out)
       out="${2:-}"
+      shift 2
+      ;;
+    --count)
+      count="${2:-1}"
       shift 2
       ;;
     *)
@@ -216,7 +229,12 @@ if [[ -z "$out" ]]; then
 fi
 mkdir -p "$out"
 cp "$script_dir/vertical.mp4" "$out/clip-01.mp4"
-printf '{"run_id":"fake-run-1","status":"completed","clips":[{"id":"clip-1","rank":1,"status":"ready","title":"Тестовая сцена","post_title":"Заголовок","caption":"Русская подпись","hashtags":["#тест"],"start_seconds":0.5,"end_seconds":2.5,"duration_seconds":2.0,"file":"%s"}]}\n' "$out/clip-01.mp4"
+if [[ "$count" -gt 1 ]]; then
+  cp "$script_dir/vertical.mp4" "$out/clip-02.mp4"
+  printf '{"run_id":"fake-run-2","status":"completed","clips":[{"id":"clip-1","rank":1,"status":"ready","title":"Первая сцена","start_seconds":0.25,"end_seconds":0.95,"duration_seconds":0.7,"file":"%s","hook_start_seconds":0.25,"punchline_start_seconds":0.65,"last_sentence_end_seconds":0.9,"sentences":[{"start_seconds":0.25,"end_seconds":0.65,"text":"Завязка первой шутки."},{"start_seconds":0.65,"end_seconds":0.9,"text":"Полный панчлайн."}],"framing":{"mode":"center","source_width":360,"source_height":640,"boxes":[{"at_seconds":0.25,"x":78,"y":0,"width":203,"height":360}]}},{"id":"clip-2","rank":2,"status":"ready","title":"Вторая сцена","start_seconds":1.05,"end_seconds":1.7,"duration_seconds":0.65,"file":"%s","hook_start_seconds":1.05,"punchline_start_seconds":1.4,"last_sentence_end_seconds":1.65,"sentences":[{"start_seconds":1.05,"end_seconds":1.4,"text":"Другая подводка."},{"start_seconds":1.4,"end_seconds":1.65,"text":"Другая развязка."}],"framing":{"mode":"face","source_width":360,"source_height":640,"boxes":[{"at_seconds":1.05,"x":78,"y":0,"width":203,"height":360}]}}]}\n' "$out/clip-01.mp4" "$out/clip-02.mp4"
+else
+  printf '{"run_id":"fake-run-1","status":"completed","clips":[{"id":"clip-1","rank":1,"status":"ready","title":"Тестовая сцена","post_title":"Заголовок","caption":"Русская подпись","hashtags":["#тест"],"start_seconds":0.5,"end_seconds":2.5,"duration_seconds":2.0,"file":"%s"}]}\n' "$out/clip-01.mp4"
+fi
 SCRIPT
 chmod 755 "$fake_clipyyy_dir/clipyyy"
 
@@ -281,7 +299,7 @@ TEST_MEDIA_FIXTURE="$fixture_dir/full.mp4" \
 api_port="$((31000 + $$ % 10000))"
 start_api() {
   env -u OPENROUTER_API_KEY \
-    CLIPFLOW_ASR_PYTHON="${CLIPFLOW_TEST_ASR_PYTHON:-$fake_asr_dir/python}" \
+    CLIPFLOW_ASR_PYTHON="${1:-${CLIPFLOW_TEST_ASR_PYTHON:-$fake_asr_dir/python}}" \
     CLIPFLOW_WHISPER_MODEL_DIR="${CLIPFLOW_TEST_WHISPER_MODEL_DIR:-$fake_asr_dir}" \
     DATABASE_URL="$database_url" \
     CLIPFLOW_OPERATOR_ID=operator-1 CLIPFLOW_OPERATOR_TOKEN=local-integration-token \
@@ -340,7 +358,7 @@ start_worker() {
   grep -q 'ClipFlow worker .* started' "$fixture_dir/worker.log"
 }
 
-start_api
+start_api "$fixture_dir/unavailable-asr-python"
 TEST_API_URL="http://127.0.0.1:${api_port}" \
   TEST_DATABASE_URL="$database_url" \
   TEST_OPERATOR_TOKEN=local-integration-token \
@@ -373,6 +391,10 @@ TEST_API_URL="http://127.0.0.1:${api_port}" \
   TEST_SHORT_FIXTURE="$fixture_dir/short.mp4" \
   TEST_VFR_FIXTURE="$fixture_dir/vfr.mp4" \
   node --test dist/integration/api-highlights.integration.test.js
+TEST_API_URL="http://127.0.0.1:${api_port}" \
+  TEST_OPERATOR_TOKEN=local-integration-token \
+  TEST_CANDIDATE_FIXTURE="$fixture_dir/candidate-source.mp4" \
+  node --test dist/integration/api-clip-candidates.integration.test.js
 TEST_API_URL="http://127.0.0.1:${api_port}" \
   TEST_OPERATOR_TOKEN=local-integration-token \
   TEST_AUDIO_FIXTURE="$fixture_dir/audio.wav" \

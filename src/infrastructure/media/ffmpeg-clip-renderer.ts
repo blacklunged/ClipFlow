@@ -1,6 +1,10 @@
 import { access, copyFile, mkdir, mkdtemp, rename, rm } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import {
+  FramingMapError,
+  parseFramingMap,
+} from '../../modules/clips/composition/framing.js';
+import {
   type BackgroundRenderLayer,
   buildAudioFilter,
   buildVideoFilter,
@@ -11,10 +15,11 @@ import {
   type RenderRequest,
   validateRenderRequest,
 } from '../../modules/clips/render/clip-renderer.js';
-import type {
-  MediaProbe,
-  MediaStreamSummary,
-  NormalizedMediaProbe,
+import {
+  displayVideoGeometry,
+  type MediaProbe,
+  type MediaStreamSummary,
+  type NormalizedMediaProbe,
 } from '../../modules/sources/media-probe.js';
 import {
   getDefaultMediaResourceManager,
@@ -97,7 +102,7 @@ function noInsertionVideoComplex(
   backgroundStream: MediaStreamSummary | undefined,
   subtitleFilename: string | undefined,
 ): string {
-  if (!request.layout) {
+  if (!request.layout && !request.framing) {
     const baseVideoFilter = buildVideoFilter(
       profile,
       request.startMs,
@@ -119,6 +124,7 @@ function noInsertionVideoComplex(
   const filters: string[] = [];
   let backgroundLabel: string | undefined;
   if (
+    request.layout &&
     request.layout.kind !== 'cover' &&
     (request.layout.background.kind === 'image' ||
       request.layout.background.kind === 'video')
@@ -147,6 +153,8 @@ function noInsertionVideoComplex(
       outputLabel: 'base',
       layout: request.layout,
       backgroundLabel,
+      ...(request.framing ? { framing: request.framing } : {}),
+      framingStartMs: request.startMs,
     }),
   );
   if (request.banner) {
@@ -201,6 +209,23 @@ export class FfmpegClipRenderer {
           undefined,
           'VIDEO_STREAM_MISSING',
         );
+        if (request.framing) {
+          const geometry = displayVideoGeometry(video);
+          if (!geometry) throw new Error('INVALID_FRAMING: source');
+          try {
+            parseFramingMap(request.framing, {
+              ...(inputProbe.durationMs === null
+                ? {}
+                : { durationMs: inputProbe.durationMs }),
+              sourceWidth: geometry.width,
+              sourceHeight: geometry.height,
+            });
+          } catch (error) {
+            if (error instanceof FramingMapError)
+              throw new Error(`INVALID_FRAMING: ${error.field}`);
+            throw error;
+          }
+        }
         let backgroundStream: MediaStreamSummary | undefined;
         if (request.background) {
           const backgroundProbe = await this.probe.probe(
@@ -235,9 +260,10 @@ export class FfmpegClipRenderer {
             insertionProbe,
             profile,
             request.subtitlePath ? 'captions.ass' : undefined,
-            request.layout
+            request.layout || request.framing
               ? {
-                  layout: request.layout,
+                  ...(request.layout ? { layout: request.layout } : {}),
+                  ...(request.framing ? { framing: request.framing } : {}),
                   ...(request.background
                     ? { background: request.background }
                     : {}),

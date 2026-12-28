@@ -11,6 +11,14 @@ import {
   parseInsertSettings,
 } from '../clips/composition/insert-settings.js';
 import { layoutBackgroundArtifactId } from '../clips/composition/layout.js';
+import {
+  FramingMapError,
+  parseFramingMap,
+} from '../clips/composition/framing.js';
+import {
+  CaptionFontError,
+  parseResolvedCaptionStyle,
+} from '../clips/captions/caption-fonts.js';
 import type { ClipLibrary } from '../clips/library/library.js';
 import {
   RENDER_PROFILES,
@@ -52,7 +60,9 @@ interface BackgroundRenderPayload {
   endMs: number;
   profile: RenderProfileName;
   captions?: RenderParameters['captions'];
+  captionStyle?: RenderParameters['captionStyle'];
   layout?: RenderParameters['layout'];
+  framing?: RenderParameters['framing'];
   banner?: BannerSettings;
   insertion?: InsertSettings;
   idempotencyKey: string | null;
@@ -121,10 +131,16 @@ function parseRenderPayload(value: unknown): BackgroundRenderPayload {
     });
   let banner: BannerSettings | undefined;
   let insertion: InsertSettings | undefined;
+  let captionStyle: RenderParameters['captionStyle'];
+  let framing: RenderParameters['framing'];
   const profile = payload.profile as RenderProfileName;
   let layout: RenderParameters['layout'];
   try {
     layout = parseRenderLayout(payload.layout, profile);
+    if (payload.framing != null) framing = parseFramingMap(payload.framing);
+    if (payload.captionStyle != null)
+      captionStyle = parseResolvedCaptionStyle(payload.captionStyle);
+    if (captionStyle && !captions) throw new WorkRenderError('INVALID_REQUEST');
     if (payload.banner != null) banner = parseBannerSettings(payload.banner);
     if (payload.insertion != null)
       insertion = parseInsertSettings(payload.insertion);
@@ -134,7 +150,10 @@ function parseRenderPayload(value: unknown): BackgroundRenderPayload {
       !(
         error instanceof BannerSettingsError ||
         error instanceof InsertSettingsError ||
-        (error instanceof WorkRenderError && error.code === 'INVALID_LAYOUT')
+        error instanceof CaptionFontError ||
+        error instanceof FramingMapError ||
+        (error instanceof WorkRenderError && error.code === 'INVALID_LAYOUT') ||
+        (error instanceof WorkRenderError && error.code === 'INVALID_REQUEST')
       )
     )
       throw error;
@@ -150,7 +169,9 @@ function parseRenderPayload(value: unknown): BackgroundRenderPayload {
     endMs: payload.endMs,
     profile,
     ...(captions ? { captions } : {}),
+    ...(captionStyle ? { captionStyle } : {}),
     ...(layout ? { layout } : {}),
+    ...(framing ? { framing } : {}),
     ...(banner ? { banner } : {}),
     ...(insertion ? { insertion } : {}),
     idempotencyKey: payload.idempotencyKey as string | null,
@@ -180,6 +201,7 @@ function classifyRenderFailure(error: unknown): PipelineFailureReport {
     if (
       current instanceof BannerSettingsError ||
       current instanceof InsertSettingsError ||
+      current instanceof CaptionFontError ||
       current instanceof InsertCaptionBoundaryError ||
       current instanceof BannerCaptionOverlapError
     )
@@ -358,7 +380,17 @@ export class BackgroundRenderHandler {
           endMs: request.endMs,
           profile: request.profile,
           ...(request.captions ? { captions: request.captions } : {}),
+          ...(request.captionStyle
+            ? {
+                captionStyle: {
+                  fontId: request.captionStyle.fontId,
+                  fontSize: request.captionStyle.fontSize,
+                  wordHighlight: request.captionStyle.wordHighlight,
+                },
+              }
+            : {}),
           ...(request.layout ? { layout: request.layout } : {}),
+          ...(request.framing ? { framing: request.framing } : {}),
           ...(request.banner ? { banner: request.banner } : {}),
           ...(request.insertion ? { insertion: request.insertion } : {}),
           idempotencyKey,

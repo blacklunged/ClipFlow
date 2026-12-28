@@ -66,6 +66,7 @@ import { FfmpegSilenceDetector } from './infrastructure/media/ffmpeg-silence-det
 import { FfmpegSourcePreview } from './infrastructure/media/ffmpeg-source-preview.js';
 import { FfmpegSourceWindow } from './infrastructure/media/ffmpeg-source-window.js';
 import { FfprobeMediaProbe } from './infrastructure/media/ffprobe-media-probe.js';
+import { PinnedCaptionFontVerifier } from './infrastructure/media/pinned-caption-font.js';
 import { getDefaultMediaResourceManager } from './infrastructure/process/media-resources.js';
 import {
   cleanupOrphanedTemporaryDirectories,
@@ -95,6 +96,10 @@ import {
   BannerFrameService,
 } from './modules/clips/composition/banner-frame.js';
 import { BannerSettingsError } from './modules/clips/composition/banner-settings.js';
+import {
+  CAPTION_FONT_OPTIONS,
+  CaptionFontError,
+} from './modules/clips/captions/caption-fonts.js';
 import { InsertSettingsError } from './modules/clips/composition/insert-settings.js';
 import { Mp4QualityChecker } from './modules/clips/quality/mp4-quality.js';
 import {
@@ -193,6 +198,12 @@ import { RecognitionError } from './modules/transcription/recognition-types.js';
 import { TranscriptionService } from './modules/transcription/service.js';
 
 function mapDomainError(error: unknown): never {
+  if (error instanceof CaptionFontError) {
+    const payload = { message: error.code, code: error.code };
+    if (error.code === 'CAPTION_FONT_UNKNOWN')
+      throw new BadRequestException(payload);
+    throw new ServiceUnavailableException(payload);
+  }
   if (error instanceof InsertSettingsError)
     throw new UnprocessableEntityException({
       message: error.code,
@@ -394,6 +405,8 @@ function mapDomainError(error: unknown): never {
     if (error.code === 'RENDER_BUSY')
       throw new ServiceUnavailableException(payload);
     if (error.code === 'QUALITY_CHECK_FAILED')
+      throw new UnprocessableEntityException(payload);
+    if (error.code === 'INVALID_FRAMING')
       throw new UnprocessableEntityException(payload);
     if (error.code === 'RENDER_FAILED') throw new BadGatewayException(payload);
     throw new BadRequestException(payload);
@@ -799,6 +812,17 @@ class SessionController {
   }
   @Get() current(@Req() request: IncomingMessage) {
     return this.session.require(request);
+  }
+}
+
+@Controller('api/v1/caption-fonts')
+class CaptionFontsController {
+  constructor(@Inject('SESSION') private readonly session: OperatorSession) {}
+
+  @Get()
+  list(@Req() request: IncomingMessage) {
+    this.session.require(request);
+    return CAPTION_FONT_OPTIONS;
   }
 }
 
@@ -1656,6 +1680,77 @@ class WorksController {
       response.off('close', onClose);
     }
   }
+
+  @Post(':id/clip-selections')
+  async createClipSelection(
+    @Req() request: IncomingMessage,
+    @Param('id') id: string,
+    @Body()
+    body: {
+      sourceArtifactId?: unknown;
+      model?: unknown;
+      fallbackModel?: unknown;
+      options?: unknown;
+    },
+  ) {
+    const { actorId } = this.session.require(request, true);
+    if (
+      !body ||
+      typeof body.sourceArtifactId !== 'string' ||
+      !body.sourceArtifactId.trim()
+    )
+      throw new BadRequestException('sourceArtifactId required');
+    for (const [label, value] of [
+      ['model', body.model],
+      ['fallbackModel', body.fallbackModel],
+    ] as const) {
+      if (value !== undefined && typeof value !== 'string')
+        throw new BadRequestException(`${label} must be a string`);
+    }
+    if (
+      body.options !== undefined &&
+      (body.options === null ||
+        typeof body.options !== 'object' ||
+        Array.isArray(body.options))
+    )
+      throw new BadRequestException('options must be an object');
+    try {
+      const selected = await this.clips.selectCandidates({
+        workId: id,
+        actorId,
+        sourceArtifactId: body.sourceArtifactId.trim(),
+        model: body.model as string | undefined,
+        fallbackModel: body.fallbackModel as string | undefined,
+        options: body.options as Partial<ClipEngineOptions> | undefined,
+      });
+      const stored = await this.highlights.acceptCandidates(
+        id,
+        actorId,
+        body.sourceArtifactId.trim(),
+        selected.candidates,
+        selected.runId,
+      );
+      return {
+        engine: selected.engine,
+        runId: selected.runId,
+        requestedModel: selected.requestedModel,
+        model: selected.model,
+        provider: selected.provider,
+        cost: selected.cost,
+        metadataSource: selected.metadataSource,
+        requestedCount: Number(
+          (body.options as { count?: unknown } | undefined)?.count ?? 1,
+        ),
+        acceptedCount: stored.accepted.length,
+        accepted: stored.accepted,
+        rejected: stored.rejected,
+        duplicates: stored.duplicates,
+        boundaryMatches: stored.boundaryMatches,
+      };
+    } catch (error) {
+      mapDomainError(error);
+    }
+  }
 }
 
 @Controller('api/v1/works')
@@ -2100,6 +2195,7 @@ async function bootstrap(): Promise<void> {
     renderResources,
     transcripts,
     library,
+    new PinnedCaptionFontVerifier(),
   );
   const uploads = new ChunkedUploadService(
     new SqlUploadSessionRepository(db),
@@ -2150,6 +2246,7 @@ async function bootstrap(): Promise<void> {
     modelCacheDir,
     checker,
     library,
+    transcripts,
   );
   const copy = new BackgroundCopyService(uploads, runs);
   const backgroundRenders = new BackgroundRenderService(renders, runs);
@@ -2176,6 +2273,7 @@ async function bootstrap(): Promise<void> {
     controllers: [
       HealthController,
       SessionController,
+      CaptionFontsController,
       WorksController,
       ClipLibraryController,
       PreviewController,

@@ -24,6 +24,9 @@ import { ClipyyyAdapter } from './clipyyy-adapter.js';
 
 type FakeMode =
   | 'ok'
+  | 'structured'
+  | 'partial-structured'
+  | 'mixed-structured'
   | 'traversal'
   | 'bad-json'
   | 'failed-status'
@@ -47,6 +50,21 @@ async function fakeScript(
       'mkdir -p "$out"',
       `printf 'fake mp4' > "$out/clip-01.mp4"`,
       `printf '{"run_id":"run-1","status":"completed","clips":[{"id":"clip-1","rank":1,"status":"ready","title":"Сцена","post_title":"Заголовок","caption":"Описание","hashtags":["#тест"],"start_seconds":1.25,"end_seconds":6.5,"duration_seconds":5.25,"file":"%s"}]}\\n' "$out/clip-01.mp4"`,
+    ],
+    structured: [
+      'mkdir -p "$out"',
+      `printf 'first' > "$out/clip-01.mp4"`,
+      `printf 'second' > "$out/clip-02.mp4"`,
+      `printf '{"run_id":"run-structured","status":"completed","clips":[{"id":"clip-1","rank":1,"status":"ready","title":"Первая шутка","start_seconds":10.125,"end_seconds":25.5,"duration_seconds":15.375,"file":"%s","hook_start_seconds":10.125,"punchline_start_seconds":18.25,"last_sentence_end_seconds":24.75,"sentences":[{"start_seconds":10.125,"end_seconds":12.5,"text":"Завязка"},{"start_seconds":12.5,"end_seconds":24.75,"text":"Полный панчлайн"}],"framing":{"mode":"face","source_width":1920,"source_height":1080,"boxes":[{"at_seconds":10.125,"x":500,"y":0,"width":608,"height":1080},{"at_seconds":17.625,"x":700,"y":0,"width":608,"height":1080}]}},{"id":"clip-2","rank":2,"status":"ready","title":"Вторая шутка","start_seconds":30.125,"end_seconds":44.5,"duration_seconds":14.375,"file":"%s","hook_start_seconds":30.125,"punchline_start_seconds":40.0,"last_sentence_end_seconds":43.75,"sentences":[{"start_seconds":30.125,"end_seconds":33.0,"text":"Подводка"},{"start_seconds":33.0,"end_seconds":43.75,"text":"Развязка"}],"framing":{"mode":"center","source_width":1920,"source_height":1080,"boxes":[{"at_seconds":30.125,"x":656,"y":0,"width":608,"height":1080}]}}]}\\n' "$out/clip-01.mp4" "$out/clip-02.mp4"`,
+    ],
+    'partial-structured': [
+      `printf 'partial' > "$out/clip-01.mp4"`,
+      `printf '{"run_id":"run-partial","status":"completed","clips":[{"id":"clip-1","rank":1,"status":"ready","start_seconds":1,"end_seconds":3,"hook_start_seconds":1,"punchline_start_seconds":2,"last_sentence_end_seconds":3,"sentences":[{"start_seconds":1,"end_seconds":3,"text":"Реплика"}],"file":"%s"}]}\\n' "$out/clip-01.mp4"`,
+    ],
+    'mixed-structured': [
+      `printf 'first' > "$out/clip-01.mp4"`,
+      `printf 'second' > "$out/clip-02.mp4"`,
+      `printf '{"run_id":"run-mixed","status":"completed","clips":[{"id":"clip-1","rank":1,"status":"ready","start_seconds":1,"end_seconds":5,"hook_start_seconds":1,"punchline_start_seconds":3,"last_sentence_end_seconds":4,"sentences":[{"start_seconds":1,"end_seconds":4,"text":"Фраза"}],"framing":{"mode":"center","source_width":100,"source_height":100,"boxes":[{"at_seconds":1,"x":0,"y":0,"width":50,"height":50}]},"file":"%s"},{"id":"clip-2","rank":2,"status":"ready","start_seconds":6,"end_seconds":10,"file":"%s"}]}\\n' "$out/clip-01.mp4" "$out/clip-02.mp4"`,
     ],
     traversal: [
       `printf 'outside' > ${shellQuote(join(root, 'outside.mp4'))}`,
@@ -127,6 +145,7 @@ describe('clipyyy adapter', () => {
       assert.equal(result.clips[0]?.startMs, 1250);
       assert.equal(result.clips[0]?.endMs, 6500);
       assert.equal(result.clips[0]?.durationMs, 5250);
+      assert.deepEqual(result.candidates, []);
 
       const args = (await readFile(fake.debugArgs, 'utf8')).trim().split('\n');
       assert.equal(args[0], 'clip');
@@ -148,6 +167,60 @@ describe('clipyyy adapter', () => {
         await readlink(join(root, 'job', 'clipyyy-home', 'models')),
         join(root, 'model-cache'),
       );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('parses multiple structured candidates and normalizes source times to milliseconds', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'clipflow-clipyyy-'));
+    try {
+      const fake = await fakeScript(root, 'structured');
+      const result = await new ClipyyyAdapter({
+        binaryPath: fake.path,
+      }).produce(requestFor(root));
+      assert.equal(result.clips.length, 2);
+      assert.deepEqual(
+        result.candidates.map((candidate) => candidate.id),
+        ['clip-1', 'clip-2'],
+      );
+      const first = result.candidates[0];
+      assert.ok(first);
+      assert.equal(first.hookStartMs, 10_125);
+      assert.equal(first.punchlineStartMs, 18_250);
+      assert.equal(first.lastSentenceEndMs, 24_750);
+      assert.deepEqual(first.sentences, [
+        { startMs: 10_125, endMs: 12_500, text: 'Завязка' },
+        { startMs: 12_500, endMs: 24_750, text: 'Полный панчлайн' },
+      ]);
+      assert.deepEqual(first.framing, {
+        mode: 'face',
+        sourceWidth: 1920,
+        sourceHeight: 1080,
+        boxes: [
+          { startMs: 10_125, x: 500, y: 0, width: 608, height: 1080 },
+          { startMs: 17_625, x: 700, y: 0, width: 608, height: 1080 },
+        ],
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects partial or mixed candidate extensions instead of guessing', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'clipflow-clipyyy-'));
+    try {
+      for (const mode of ['partial-structured', 'mixed-structured'] as const) {
+        const fake = await fakeScript(root, mode);
+        await assert.rejects(
+          () =>
+            new ClipyyyAdapter({ binaryPath: fake.path }).produce(
+              requestFor(root),
+            ),
+          (error: unknown) =>
+            error instanceof ClipEngineError && error.code === 'INVALID_OUTPUT',
+        );
+      }
     } finally {
       await rm(root, { recursive: true, force: true });
     }

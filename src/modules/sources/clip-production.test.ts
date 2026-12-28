@@ -25,6 +25,7 @@ import {
   type ClipEngine,
   type ClipEngineRequest,
   type ClipEngineResult,
+  type ClipTranscriptCatalog,
 } from './clip-production.js';
 import { MediaIntake, type MediaDescriptor } from './media-intake.js';
 import type {
@@ -151,7 +152,22 @@ async function sourceArtifact(
     originRef: `origin-${id}`,
     filename,
     actorId: 'operator-1',
-    metadata: {},
+    metadata: {
+      probe: {
+        durationMs: 6000,
+        streams: [
+          {
+            kind: 'video',
+            index: 0,
+            width: 1280,
+            height: 720,
+            attachedPicture: false,
+            rotationDegrees: 0,
+            sampleAspectRatio: '1:1',
+          },
+        ],
+      },
+    },
   });
   return id;
 }
@@ -187,6 +203,8 @@ async function writeClip(
     cost: { status: 'unknown' },
     clips: [
       {
+        id: 'clip-1',
+        rank: 1,
         filePath: file,
         title: 'Сцена',
         postTitle: 'Заголовок',
@@ -197,6 +215,7 @@ async function writeClip(
         durationMs: 5000,
       },
     ],
+    candidates: [],
   };
 }
 
@@ -226,6 +245,7 @@ async function withProduction(
     },
     findings: [],
   },
+  transcriptCatalog?: ClipTranscriptCatalog,
 ): Promise<void> {
   const root = await mkdtemp(join(tmpdir(), 'clipflow-clip-'));
   try {
@@ -272,6 +292,7 @@ async function withProduction(
       join(root, 'models'),
       checker,
       registrar,
+      transcriptCatalog,
     );
     await run({
       service,
@@ -383,6 +404,125 @@ describe('clip production service', () => {
         const jobs = await readdir(join(root, 'jobs')).catch(() => []);
         assert.deepEqual(jobs, []);
       },
+    );
+  });
+
+  it('selects multiple candidates without accepting clipyyy output files', async () => {
+    const engine = fakeEngine(async (request) => {
+      const result = await writeClip(request, 'candidate clip');
+      return {
+        ...result,
+        candidates: [
+          {
+            id: 'clip-1',
+            rank: 1,
+            startMs: 1000,
+            hookStartMs: 1000,
+            punchlineStartMs: 3500,
+            lastSentenceEndMs: 5000,
+            endMs: 6000,
+            title: 'Шутка 1',
+            sentences: [
+              {
+                startMs: 1000,
+                endMs: 5000,
+                text: 'Завязка и развязка.',
+              },
+            ],
+            framing: {
+              mode: 'center',
+              sourceWidth: 1280,
+              sourceHeight: 720,
+              boxes: [{ startMs: 1000, x: 340, y: 0, width: 405, height: 720 }],
+            },
+          },
+          {
+            id: 'clip-2',
+            rank: 2,
+            startMs: 7000,
+            hookStartMs: 7000,
+            punchlineStartMs: 9000,
+            lastSentenceEndMs: 10_000,
+            endMs: 11_000,
+            title: 'Шутка 2',
+            sentences: [
+              { startMs: 7000, endMs: 10_000, text: 'Другая шутка.' },
+            ],
+            framing: {
+              mode: 'center',
+              sourceWidth: 1280,
+              sourceHeight: 720,
+              boxes: [{ startMs: 7000, x: 340, y: 0, width: 405, height: 720 }],
+            },
+          },
+        ],
+      };
+    });
+    await withProduction(
+      engine,
+      async ({ service, root, sourceArtifactId }) => {
+        const selected = await service.selectCandidates({
+          workId: 'work-1',
+          actorId: 'operator-1',
+          sourceArtifactId,
+          options: { count: 2 },
+        });
+        assert.equal(selected.candidates.length, 2);
+        assert.equal(selected.candidates[1]?.punchlineStartMs, 9000);
+        assert.equal(engine.requests[0]?.count, 2);
+        assert.deepEqual(await readdir(join(root, 'jobs')).catch(() => []), []);
+      },
+    );
+  });
+
+  it('derives legacy candidate metadata from ClipFlow transcript without reading clipyyy files', async () => {
+    const engine = fakeEngine((request) => writeClip(request, 'legacy clip'));
+    const transcripts: ClipTranscriptCatalog = {
+      list: async () => [
+        {
+          id: 'transcript-1',
+          revision: 1,
+          audioArtifactId: 'source-artifact',
+          segments: [
+            { startMs: 1_000, endMs: 3_000, text: 'Завязка шутки.' },
+            { startMs: 3_000, endMs: 5_000, text: 'Полный панчлайн.' },
+          ],
+        },
+      ],
+    };
+    await withProduction(
+      engine,
+      async ({ service, sourceArtifactId }) => {
+        const selected = await service.selectCandidates({
+          workId: 'work-1',
+          actorId: 'operator-1',
+          sourceArtifactId,
+        });
+        assert.equal(selected.metadataSource, 'clipflow-fallback');
+        assert.equal(selected.candidates.length, 1);
+        assert.deepEqual(selected.candidates[0], {
+          id: 'clip-1',
+          rank: 1,
+          startMs: 1_000,
+          hookStartMs: 1_000,
+          punchlineStartMs: 3_000,
+          lastSentenceEndMs: 5_000,
+          endMs: 6_000,
+          title: 'Сцена',
+          sentences: [
+            { startMs: 1_000, endMs: 3_000, text: 'Завязка шутки.' },
+            { startMs: 3_000, endMs: 5_000, text: 'Полный панчлайн.' },
+          ],
+          framing: {
+            mode: 'center',
+            sourceWidth: 1280,
+            sourceHeight: 720,
+            boxes: [{ startMs: 1_000, x: 438, y: 0, width: 404, height: 720 }],
+          },
+        });
+      },
+      undefined,
+      transcripts,
     );
   });
 

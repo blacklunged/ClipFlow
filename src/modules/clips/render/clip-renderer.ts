@@ -8,6 +8,11 @@ import {
   resolveLayoutWindow,
   validateCompositionLayout,
 } from '../composition/layout.js';
+import {
+  type FramingMap,
+  FramingMapError,
+  parseFramingMap,
+} from '../composition/framing.js';
 
 export interface InsertRenderLayer {
   inputPath: string;
@@ -44,6 +49,7 @@ export type RenderRequest = Readonly<{
   profile?: RenderProfileName;
   layout?: CompositionLayout;
   background?: BackgroundRenderLayer;
+  framing?: FramingMap;
   subtitlePath?: string;
   banner?: BannerRenderLayer;
   insertion?: InsertRenderLayer;
@@ -123,6 +129,15 @@ export function validateRenderRequest(request: RenderRequest): void {
     validateBackgroundConsistency(request.layout, request.background);
   } else if (request.background !== undefined) {
     throw new RenderValidationError('background');
+  }
+  if (request.framing !== undefined) {
+    try {
+      parseFramingMap(request.framing);
+    } catch (error) {
+      if (error instanceof FramingMapError)
+        throw new RenderValidationError(`framing.${error.field}`);
+      throw error;
+    }
   }
 }
 

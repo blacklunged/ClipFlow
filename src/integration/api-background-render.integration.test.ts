@@ -295,6 +295,17 @@ test('background render accepts a durable request and exposes status by run ID',
     ...input,
     idempotencyKey: 'api-background-render-captions',
     captions: { transcriptId: transcript.id, revision: transcript.revision },
+    captionStyle: {
+      fontId: 'lato',
+      fontSize: 48,
+      wordHighlight: true,
+    },
+    framing: {
+      mode: 'center',
+      sourceWidth: 360,
+      sourceHeight: 640,
+      boxes: [{ startMs: 0, x: 78, y: 0, width: 203, height: 360 }],
+    },
   };
   const captionedAcceptedResponse = await fetch(renderPath, {
     method: 'POST',
@@ -354,6 +365,8 @@ test('background render accepts a durable request and exposes status by run ID',
     link: {
       metadata: {
         captions?: { transcriptId: string; revision: number };
+        captionStyle?: { fontId: string; fontSize: number };
+        framing?: { mode: string };
       };
     };
   };
@@ -361,6 +374,9 @@ test('background render accepts a durable request and exposes status by run ID',
     transcriptId: transcript.id,
     revision: transcript.revision,
   });
+  assert.equal(captionedArtifact.link.metadata.captionStyle?.fontId, 'lato');
+  assert.equal(captionedArtifact.link.metadata.captionStyle?.fontSize, 48);
+  assert.equal(captionedArtifact.link.metadata.framing?.mode, 'center');
   assert.notEqual(captionedArtifact.sha256, artifact.sha256);
 
   const repeatedCaptioned = await fetch(renderPath, {
@@ -376,7 +392,12 @@ test('background render accepts a durable request and exposes status by run ID',
   const captionedConflict = await fetch(renderPath, {
     method: 'POST',
     headers: { ...reopenedSession.jsonHeaders, Prefer: 'respond-async' },
-    body: JSON.stringify({ ...captionedInput, captions: undefined }),
+    body: JSON.stringify({
+      ...captionedInput,
+      captions: undefined,
+      captionStyle: undefined,
+      framing: undefined,
+    }),
   });
   await expectStatus(
     captionedConflict,
@@ -1067,6 +1088,124 @@ const insertBase = process.env.TEST_INSERT_BASE_FIXTURE;
 const silentInsert = process.env.TEST_SILENT_INSERT_FIXTURE;
 const realInsert = process.env.TEST_REAL_INSERT_VIDEO;
 
+test('keeps the original and selected caption revision for preview and final', {
+  skip: !base || !token || !bannerBase || !pngFixture,
+  timeout: 120_000,
+}, async () => {
+  if (!bannerBase || !pngFixture) throw new Error('missing edit fixtures');
+  await withRenderWork(
+    bannerBase,
+    async ({ render, post, sourceId, session, workId }) => {
+      const background = await readFile(pngFixture);
+      const backgroundId = await upload(
+        session,
+        workId,
+        background,
+        'background.png',
+        'image',
+      );
+      const backgroundHash = createHash('sha256')
+        .update(background)
+        .digest('hex');
+      const imported = await expectStatus(
+        await post('transcripts/import', {
+          format: 'srt',
+          content: '1\n00:00:01,400 --> 00:00:02,100\nПосле вставки.\n',
+          timeBase: 'source',
+          audioArtifactId: sourceId,
+        }),
+        201,
+        'import the selected captions',
+      );
+      const { id: transcriptId, revision } = (await imported.json()) as {
+        id: string;
+        revision: number;
+      };
+      const insertion = {
+        artifactId: sourceId,
+        startMs: 0,
+        endMs: 400,
+        punchlineMs: 1000,
+        leadMs: 0,
+        captions: 'off',
+        audio: 'source',
+      } satisfies InsertSettings;
+      const input = {
+        sourceArtifactId: sourceId,
+        startMs: 0,
+        endMs: 2400,
+        insertion,
+        captions: { transcriptId, revision },
+        layout: {
+          ...createDefaultLayout('circle'),
+          background: {
+            kind: 'image',
+            artifactId: backgroundId,
+            sha256: backgroundHash,
+            fit: 'cover',
+            focusX: 0.5,
+            focusY: 0.5,
+          },
+        },
+      };
+      const preview = await render({
+        ...input,
+        profile: 'vertical-360-preview',
+      });
+      await expectStatus(
+        await fetch(
+          `${base}/api/v1/works/${workId}/transcripts/${transcriptId}`,
+          {
+            method: 'PATCH',
+            headers: session.jsonHeaders,
+            body: JSON.stringify({
+              expectedRevision: revision,
+              segments: [
+                { startMs: 1400, endMs: 2100, text: 'Новая редакция.' },
+              ],
+            }),
+          },
+        ),
+        200,
+        'edit captions after preview',
+      );
+      const final = await render({
+        ...input,
+        profile: 'vertical-1080-v1',
+        idempotencyKey: 'pinned-edit-final',
+      });
+      const { profileRef: previewProfile, ...previewEdit } = preview.metadata
+        .editSpec as Record<string, unknown>;
+      const { profileRef: finalProfile, ...finalEdit } = final.metadata
+        .editSpec as Record<string, unknown>;
+      assert.equal(previewProfile, 'vertical-360-preview');
+      assert.equal(finalProfile, 'vertical-1080-v1');
+      assert.deepEqual(finalEdit, previewEdit);
+      assert.equal(finalEdit.sourceArtifactId, sourceId);
+      assert.deepEqual(finalEdit.layout, input.layout);
+      assert.deepEqual(final.metadata.captions, { transcriptId, revision });
+      assert.match(String(preview.metadata.assSha256), /^[a-f0-9]{64}$/);
+      assert.equal(final.metadata.assSha256, preview.metadata.assSha256);
+      for (const result of [preview, final]) {
+        assert.equal(await captionPixels(result.file, 1200), 0);
+        assert.ok((await captionPixels(result.file, 1950)) > 20);
+      }
+      const inputs = finalEdit.inputFiles as { id: string; sha256: string }[];
+      assert.deepEqual(
+        inputs.map(({ id }) => id),
+        [sourceId, backgroundId],
+      );
+      assert.equal(
+        inputs[0]?.sha256,
+        createHash('sha256')
+          .update(await readFile(bannerBase))
+          .digest('hex'),
+      );
+      assert.equal(inputs[1]?.sha256, backgroundHash);
+    },
+  );
+});
+
 test('renders the same 50-second insert map in preview and final without ASR', {
   skip: !base || !token || !insertBase || !silentInsert,
   timeout: 240_000,
@@ -1369,7 +1508,7 @@ async function captionPixels(file: string, startMs: number) {
       '-i',
       file,
       '-vf',
-      'format=rgb24,crop=240:100:60:500',
+      'scale=360:640,format=rgb24,crop=240:100:60:500',
       '-frames:v',
       '1',
       '-f',

@@ -8,6 +8,9 @@ import { FfmpegExecutor } from '../infrastructure/media/ffmpeg-executor.js';
 import { FfprobeMediaProbe } from '../infrastructure/media/ffprobe-media-probe.js';
 import { runBoundedProcess } from '../infrastructure/process/bounded-process.js';
 import { generateAss } from '../modules/clips/captions/ass.js';
+import { resolveCaptionStyle } from '../modules/clips/captions/caption-fonts.js';
+import { projectInsertCaptions } from '../modules/clips/captions/insert-projection.js';
+import { buildInsertMap } from '../modules/clips/composition/insert-timing.js';
 
 async function ffprobeJson(path: string): Promise<Record<string, unknown>> {
   const result = await runBoundedProcess(
@@ -168,6 +171,61 @@ test('renders preview and final profiles with verified MP4 properties', async ()
       const mdat = bytes.indexOf(Buffer.from('mdat'));
       assert.ok(moov >= 0 && mdat >= 0 && moov < mdat);
     }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('applies framing boxes from the original timeline before composition', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'clipflow-framing-test-'));
+  const source = join(directory, 'source.mp4');
+  const output = join(directory, 'output.mp4');
+  const executor = new FfmpegExecutor();
+  const probe = new FfprobeMediaProbe();
+  try {
+    await executor.run([
+      '-hide_banner',
+      '-nostdin',
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=c=red:size=240x240:rate=30',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=c=blue:size=240x240:rate=30',
+      '-filter_complex',
+      '[0:v][1:v]hstack=inputs=2,format=yuv420p[v]',
+      '-map',
+      '[v]',
+      '-t',
+      '2',
+      '-c:v',
+      'libx264',
+      source,
+    ]);
+    await new FfmpegClipRenderer(executor, probe).render({
+      inputPath: source,
+      outputPath: output,
+      startMs: 0,
+      endMs: 2_000,
+      profile: 'vertical-360-preview',
+      framing: {
+        mode: 'manual',
+        sourceWidth: 480,
+        sourceHeight: 240,
+        boxes: [
+          { startMs: 0, x: 0, y: 0, width: 135, height: 240 },
+          { startMs: 1_000, x: 345, y: 0, width: 135, height: 240 },
+        ],
+      },
+    });
+    const first = await rgbFrame(output, 360, 640, 0.3);
+    const second = await rgbFrame(output, 360, 640, 1.3);
+    const center = (320 * 360 + 180) * 3;
+    assert.ok((first[center] ?? 0) > 180 && (first[center + 2] ?? 0) < 80);
+    assert.ok((second[center + 2] ?? 0) > 180 && (second[center] ?? 0) < 80);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -678,6 +736,363 @@ test('square keeps its position and changes the visible source with focus', asyn
   }
 });
 
+test('renders all composition shapes with plain, banner, and insertion layers', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'clipflow-render-matrix-'));
+  const source = join(directory, 'source.mp4');
+  const insertion = join(directory, 'insertion.mp4');
+  const background = join(directory, 'background.png');
+  const banner = join(directory, 'banner.png');
+  const captions = join(directory, 'captions.ass');
+  const insertionCaptions = join(directory, 'insertion-captions.ass');
+  const executor = new FfmpegExecutor();
+  const probe = new FfprobeMediaProbe();
+  const renderer = new FfmpegClipRenderer(executor, probe);
+  const width = 360;
+  const height = 640;
+  try {
+    await executor.run([
+      '-hide_banner',
+      '-nostdin',
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=red:size=640x360:rate=30,drawbox=x=0:y=0:w=320:h=360:color=0x40a020:t=fill',
+      '-f',
+      'lavfi',
+      '-i',
+      'sine=frequency=440:sample_rate=48000',
+      '-t',
+      '2.4',
+      '-c:v',
+      'libx264',
+      '-pix_fmt',
+      'yuv420p',
+      '-c:a',
+      'aac',
+      '-ar',
+      '48000',
+      source,
+    ]);
+    await executor.run([
+      '-hide_banner',
+      '-nostdin',
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=blue:size=640x360:rate=30',
+      '-f',
+      'lavfi',
+      '-i',
+      'sine=frequency=880:sample_rate=48000',
+      '-t',
+      '0.7',
+      '-c:v',
+      'libx264',
+      '-pix_fmt',
+      'yuv420p',
+      '-c:a',
+      'aac',
+      '-ar',
+      '48000',
+      insertion,
+    ]);
+    await executor.run([
+      '-hide_banner',
+      '-nostdin',
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=0x2040e0:size=240x120',
+      '-frames:v',
+      '1',
+      background,
+    ]);
+    await executor.run([
+      '-hide_banner',
+      '-nostdin',
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=0xffa020:size=240x120',
+      '-frames:v',
+      '1',
+      banner,
+    ]);
+    const cues = [
+      { startMs: 100, endMs: 1250, text: 'До вставки' },
+      { startMs: 1350, endMs: 2400, text: 'После вставки' },
+    ];
+    await writeFile(captions, generateAss(cues));
+
+    const shapes = [
+      { kind: 'cover' as const, focusX: 0.5, focusY: 0.5, zoom: 1 },
+      {
+        kind: 'contain' as const,
+        centerX: 0.5,
+        centerY: 0.5,
+        widthByWidth: 0.8,
+        heightByHeight: 0.8,
+        background: {
+          kind: 'image' as const,
+          artifactId: 'generated-background',
+          sha256: 'a'.repeat(64),
+          fit: 'cover' as const,
+          focusX: 0.5,
+          focusY: 0.5,
+        },
+      },
+      {
+        kind: 'square' as const,
+        centerX: 0.5,
+        centerY: 0.5,
+        sizeByWidth: 0.8,
+        focusX: 0.5,
+        focusY: 0.5,
+        zoom: 1,
+        background: { kind: 'solid' as const, color: '#202020' },
+      },
+      {
+        kind: 'circle' as const,
+        centerX: 0.5,
+        centerY: 0.5,
+        sizeByWidth: 0.8,
+        focusX: 0.5,
+        focusY: 0.5,
+        zoom: 1,
+        background: { kind: 'blur' as const },
+      },
+    ];
+    const insertMap = buildInsertMap(
+      { artifactId: 'source', startMs: 0, endMs: 2400, punchlineMs: 1800 },
+      { artifactId: 'insert', startMs: 0, endMs: 700, leadMs: 500 },
+    );
+    const projected = projectInsertCaptions(cues, insertMap, false);
+    assert.deepEqual(projected.conflicts, []);
+    await writeFile(insertionCaptions, generateAss(projected.cues));
+
+    for (const shape of shapes) {
+      for (const variant of ['plain', 'banner', 'insertion'] as const) {
+        const output = join(directory, `${shape.kind}-${variant}.mp4`);
+        await renderer.render({
+          inputPath: source,
+          outputPath: output,
+          startMs: 0,
+          endMs: 2400,
+          profile: 'vertical-360-preview',
+          layout: shape,
+          subtitlePath: variant === 'insertion' ? insertionCaptions : captions,
+          ...(shape.kind === 'contain'
+            ? {
+                background: {
+                  inputPath: background,
+                  streamIndex: 0,
+                  kind: 'image' as const,
+                  fit: 'cover' as const,
+                  focusX: 0.5,
+                  focusY: 0.5,
+                },
+              }
+            : {}),
+          ...(variant === 'banner'
+            ? {
+                banner: {
+                  inputPath: banner,
+                  streamIndex: 0,
+                  interval: { startMs: 800, endMs: 1600 },
+                  rect: { x: 360, y: 840, width: 360, height: 240 },
+                },
+              }
+            : {}),
+          ...(variant === 'insertion'
+            ? {
+                insertion: {
+                  inputPath: insertion,
+                  streamIndex: 0,
+                  audio: 'source' as const,
+                  map: insertMap,
+                },
+              }
+            : {}),
+        });
+
+        const media = await probe.probe(output);
+        assert.equal(
+          media.streams.filter((stream) => stream.kind === 'video').length,
+          1,
+        );
+        assert.equal(
+          media.streams.filter((stream) => stream.kind === 'audio').length,
+          1,
+        );
+        assert.ok(
+          Math.abs(
+            (media.durationMs ?? 0) - (variant === 'insertion' ? 3100 : 2400),
+          ) <= 100,
+        );
+        if (variant === 'insertion') {
+          const video = media.streams.find((stream) => stream.kind === 'video');
+          assert.equal(video?.frameRate, 30);
+          assert.equal(
+            video.durationMs,
+            3100,
+            `${shape.kind} insertion frames`,
+          );
+        }
+
+        const decode = await runBoundedProcess(
+          'ffmpeg',
+          ['-v', 'error', '-i', output, '-f', 'null', '-'],
+          {
+            maxStdoutBytes: 64 * 1024,
+            maxStderrBytes: 64 * 1024,
+            timeoutMs: 30_000,
+          },
+        );
+        assert.equal(
+          decode.code,
+          0,
+          `${shape.kind}/${variant}: ${decode.stderr}`,
+        );
+
+        const sampleTimes =
+          variant === 'insertion' ? [0.35, 1.65, 2.85] : [0.35, 1.15, 2.05];
+        const frames = await Promise.all(
+          sampleTimes.map((seconds) =>
+            rgbFrame(output, width, height, seconds),
+          ),
+        );
+        const centerRgb = (frame: Buffer) => {
+          const offset = (320 * width + 180) * 3;
+          return [...frame.subarray(offset, offset + 3)];
+        };
+        if (variant === 'insertion') {
+          const middle = centerRgb(frames[1]);
+          assert.ok(
+            middle[2] > middle[0] * 1.5,
+            `${shape.kind} insertion center=${middle}`,
+          );
+          const before = centerRgb(frames[0]);
+          const after = centerRgb(frames[2]);
+          assert.ok(
+            before[0] > before[2] * 1.4 && after[0] > after[2] * 1.4,
+            `${shape.kind} main frames before=${before} after=${after}`,
+          );
+        } else if (variant === 'banner') {
+          const bannerPixel = (frame: Buffer) => {
+            const offset = (300 * width + 180) * 3;
+            return [...frame.subarray(offset, offset + 3)];
+          };
+          const before = bannerPixel(frames[0]);
+          const during = bannerPixel(frames[1]);
+          const after = bannerPixel(frames[2]);
+          assert.ok(
+            during[0] > during[1] * 1.25,
+            `${shape.kind} banner pixel=${during}`,
+          );
+          assert.ok(
+            Math.abs(before[0] - after[0]) < 30 && before[0] < during[0] - 25,
+            `${shape.kind} banner edges before=${before} after=${after} during=${during}`,
+          );
+        } else {
+          const mainFrames = frames.map(centerRgb);
+          assert.ok(
+            mainFrames.every((main) => main[0] > main[2] * 1.4),
+            `${shape.kind} plain frames=${JSON.stringify(mainFrames)}`,
+          );
+          assert.ok(
+            mainFrames.every(
+              (main) => Math.abs(main[0] - mainFrames[0][0]) < 30,
+            ),
+            `${shape.kind} plain frame changed=${JSON.stringify(mainFrames)}`,
+          );
+        }
+        if (shape.kind === 'contain') {
+          const backgroundPixel = frames[0][(20 * width + 180) * 3 + 2];
+          assert.ok(
+            backgroundPixel > 120,
+            `${shape.kind} generated image background blue=${backgroundPixel}`,
+          );
+        }
+
+        const observedFrequencies: number[] = [];
+        for (const seconds of sampleTimes) {
+          const audio = await runBoundedProcess(
+            'ffmpeg',
+            [
+              '-v',
+              'error',
+              '-ss',
+              String(seconds),
+              '-i',
+              output,
+              '-map',
+              '0:a:0',
+              '-t',
+              '0.12',
+              '-ac',
+              '1',
+              '-ar',
+              '48000',
+              '-f',
+              'f32le',
+              'pipe:1',
+            ],
+            { maxStdoutBytes: 128 * 1024, maxStderrBytes: 64 * 1024 },
+          );
+          assert.equal(audio.code, 0, audio.stderr);
+          const samples = new Float32Array(
+            audio.stdout.buffer,
+            audio.stdout.byteOffset,
+            Math.floor(audio.stdout.byteLength / 4),
+          );
+          const crossings = samples
+            .slice(1)
+            .reduce(
+              (count, value, index) =>
+                count + (value * samples[index] < 0 ? 1 : 0),
+              0,
+            );
+          observedFrequencies.push(crossings / ((2 * samples.length) / 48_000));
+        }
+        const expectedFrequencies =
+          variant === 'insertion' ? [440, 880, 440] : [440, 440, 440];
+        for (const [index, frequency] of observedFrequencies.entries())
+          assert.ok(
+            Math.abs(frequency - expectedFrequencies[index]) < 130,
+            `${shape.kind}/${variant} audio frequencies=${JSON.stringify(observedFrequencies)}`,
+          );
+        for (const [index, frame] of frames.entries()) {
+          const captionRegion = frame.subarray(
+            500 * width * 3,
+            620 * width * 3,
+          );
+          let whitePixels = 0;
+          for (let offset = 0; offset < captionRegion.length; offset += 3) {
+            if (
+              captionRegion[offset] > 170 &&
+              captionRegion[offset + 1] > 170 &&
+              captionRegion[offset + 2] > 170
+            )
+              whitePixels += 1;
+          }
+          const message = `${shape.kind}/${variant} subtitle pixels at ${sampleTimes[index]}s: ${whitePixels}`;
+          if (variant === 'insertion' && index === 1) {
+            assert.equal(whitePixels, 0, message);
+          } else {
+            assert.ok(whitePixels > 20, message);
+          }
+        }
+      }
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test('circle preserves the background in corners and a smooth, equal diameter', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'clipflow-render-circle-'));
   const source = join(directory, 'pattern.mp4');
@@ -1049,7 +1464,20 @@ test('burns Cyrillic ASS only inside its interval and leaves disabled render cle
     ]);
     await writeFile(
       subtitlePath,
-      generateAss([{ startMs: 500, endMs: 1_500, text: 'Привет, мир!' }]),
+      generateAss(
+        [{ startMs: 500, endMs: 1_500, text: 'Привет, мир!' }],
+        resolveCaptionStyle({
+          fontId: 'lato',
+          fontSize: 72,
+          wordHighlight: true,
+        }),
+        [
+          [
+            { startMs: 500, endMs: 950, text: 'Привет,' },
+            { startMs: 950, endMs: 1_500, text: 'мир!' },
+          ],
+        ],
+      ),
     );
     const renderer = new FfmpegClipRenderer(executor, probe);
     await renderer.render({
