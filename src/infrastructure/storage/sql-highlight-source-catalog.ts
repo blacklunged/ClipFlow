@@ -1,4 +1,5 @@
 import type { Sql } from 'postgres';
+import { displayVideoGeometry } from '../../modules/sources/media-probe.js';
 import type {
   HighlightSourceCatalog,
   HighlightSourceInfo,
@@ -35,6 +36,45 @@ function finiteInteger(value: unknown): number | null {
   return value;
 }
 
+function videoGeometry(probe: Record<string, unknown>) {
+  const streams = Array.isArray(probe.streams) ? probe.streams : [];
+  for (const value of streams) {
+    const stream = metadataRecord(value);
+    if (stream.kind !== 'video' || stream.attachedPicture === true) continue;
+    const width = finiteInteger(stream.width);
+    const height = finiteInteger(stream.height);
+    if (width === null || height === null) return null;
+    const geometry = displayVideoGeometry({
+      index: finiteInteger(stream.index) ?? 0,
+      kind: 'video',
+      codec: typeof stream.codec === 'string' ? stream.codec : null,
+      startTimeMs: finiteInteger(stream.startTimeMs),
+      durationMs: finiteInteger(stream.durationMs),
+      width,
+      height,
+      frameRate: null,
+      averageFrameRate: null,
+      variableFrameRate: false,
+      sampleAspectRatio:
+        typeof stream.sampleAspectRatio === 'string'
+          ? stream.sampleAspectRatio
+          : null,
+      displayAspectRatio:
+        typeof stream.displayAspectRatio === 'string'
+          ? stream.displayAspectRatio
+          : null,
+      rotationDegrees: finiteInteger(stream.rotationDegrees),
+      channels: null,
+      sampleRate: null,
+      attachedPicture: false,
+    });
+    return geometry
+      ? { width: geometry.width, height: geometry.height }
+      : { width, height };
+  }
+  return null;
+}
+
 export class SqlHighlightSourceCatalog implements HighlightSourceCatalog {
   constructor(private readonly sql: Sql) {}
 
@@ -57,12 +97,15 @@ export class SqlHighlightSourceCatalog implements HighlightSourceCatalog {
     if (!row) return undefined;
     const metadata = metadataRecord(row.metadata);
     const probe = metadataRecord(metadata.probe);
+    const geometry = videoGeometry(probe);
     return {
       id: row.id,
       sha256: row.sha256,
       storageKey: row.storageKey,
       durationMs: finiteInteger(probe.durationMs),
       startTimeMs: finiteInteger(probe.startTimeMs),
+      displayWidth: geometry?.width ?? null,
+      displayHeight: geometry?.height ?? null,
     };
   }
 }

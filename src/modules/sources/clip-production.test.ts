@@ -387,6 +387,74 @@ describe('clip production service', () => {
     );
   });
 
+  it('selects multiple candidates without accepting clipyyy output files', async () => {
+    const engine = fakeEngine(async (request) => {
+      const result = await writeClip(request, 'candidate clip');
+      return {
+        ...result,
+        candidates: [
+          {
+            id: 'clip-1',
+            rank: 1,
+            startMs: 1000,
+            hookStartMs: 1000,
+            punchlineStartMs: 3500,
+            lastSentenceEndMs: 5000,
+            endMs: 6000,
+            title: 'Шутка 1',
+            sentences: [
+              {
+                startMs: 1000,
+                endMs: 5000,
+                text: 'Завязка и развязка.',
+              },
+            ],
+            framing: {
+              mode: 'center',
+              sourceWidth: 1280,
+              sourceHeight: 720,
+              boxes: [{ startMs: 1000, x: 340, y: 0, width: 405, height: 720 }],
+            },
+          },
+          {
+            id: 'clip-2',
+            rank: 2,
+            startMs: 7000,
+            hookStartMs: 7000,
+            punchlineStartMs: 9000,
+            lastSentenceEndMs: 10_000,
+            endMs: 11_000,
+            title: 'Шутка 2',
+            sentences: [
+              { startMs: 7000, endMs: 10_000, text: 'Другая шутка.' },
+            ],
+            framing: {
+              mode: 'center',
+              sourceWidth: 1280,
+              sourceHeight: 720,
+              boxes: [{ startMs: 7000, x: 340, y: 0, width: 405, height: 720 }],
+            },
+          },
+        ],
+      };
+    });
+    await withProduction(
+      engine,
+      async ({ service, root, sourceArtifactId }) => {
+        const selected = await service.selectCandidates({
+          workId: 'work-1',
+          actorId: 'operator-1',
+          sourceArtifactId,
+          options: { count: 2 },
+        });
+        assert.equal(selected.candidates.length, 2);
+        assert.equal(selected.candidates[1]?.punchlineStartMs, 9000);
+        assert.equal(engine.requests[0]?.count, 2);
+        assert.deepEqual(await readdir(join(root, 'jobs')).catch(() => []), []);
+      },
+    );
+  });
+
   it('rejects an engine clip that fails the shared quality check', async () => {
     const engine = fakeEngine((request) => writeClip(request, 'bad clip'));
     await withProduction(

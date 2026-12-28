@@ -1656,6 +1656,74 @@ class WorksController {
       response.off('close', onClose);
     }
   }
+
+  @Post(':id/clip-selections')
+  async createClipSelection(
+    @Req() request: IncomingMessage,
+    @Param('id') id: string,
+    @Body()
+    body: {
+      sourceArtifactId?: unknown;
+      model?: unknown;
+      fallbackModel?: unknown;
+      options?: unknown;
+    },
+  ) {
+    const { actorId } = this.session.require(request, true);
+    if (
+      !body ||
+      typeof body.sourceArtifactId !== 'string' ||
+      !body.sourceArtifactId.trim()
+    )
+      throw new BadRequestException('sourceArtifactId required');
+    for (const [label, value] of [
+      ['model', body.model],
+      ['fallbackModel', body.fallbackModel],
+    ] as const) {
+      if (value !== undefined && typeof value !== 'string')
+        throw new BadRequestException(`${label} must be a string`);
+    }
+    if (
+      body.options !== undefined &&
+      (body.options === null ||
+        typeof body.options !== 'object' ||
+        Array.isArray(body.options))
+    )
+      throw new BadRequestException('options must be an object');
+    try {
+      const selected = await this.clips.selectCandidates({
+        workId: id,
+        actorId,
+        sourceArtifactId: body.sourceArtifactId.trim(),
+        model: body.model as string | undefined,
+        fallbackModel: body.fallbackModel as string | undefined,
+        options: body.options as Partial<ClipEngineOptions> | undefined,
+      });
+      const stored = await this.highlights.acceptCandidates(
+        id,
+        actorId,
+        body.sourceArtifactId.trim(),
+        selected.candidates,
+        selected.runId,
+      );
+      return {
+        engine: selected.engine,
+        runId: selected.runId,
+        requestedModel: selected.requestedModel,
+        model: selected.model,
+        provider: selected.provider,
+        cost: selected.cost,
+        requestedCount: Number(
+          (body.options as { count?: unknown } | undefined)?.count ?? 1,
+        ),
+        acceptedCount: stored.accepted.length,
+        accepted: stored.accepted,
+        rejected: stored.rejected,
+      };
+    } catch (error) {
+      mapDomainError(error);
+    }
+  }
 }
 
 @Controller('api/v1/works')

@@ -184,6 +184,26 @@ export interface ClipProductionResult extends AcceptedMedia {
   cost: ClipCost;
 }
 
+export interface ClipSelectionInput {
+  workId: string;
+  actorId: string;
+  sourceArtifactId: string;
+  model?: string;
+  fallbackModel?: string;
+  options?: Partial<ClipEngineOptions>;
+  signal?: AbortSignal;
+}
+
+export interface ClipSelectionResult {
+  engine: ClipEngineResult['engine'];
+  runId: string;
+  requestedModel: string;
+  model: string;
+  provider: string;
+  cost: ClipCost;
+  candidates: ClipCandidate[];
+}
+
 export interface ClipWorkAccess {
   hasWork(workId: string, actorId: string): Promise<boolean>;
 }
@@ -547,6 +567,65 @@ export class ClipProductionService {
         }
         throw error;
       }
+    } finally {
+      await rm(jobDirectory, { recursive: true, force: true }).catch(
+        () => undefined,
+      );
+    }
+  }
+
+  async selectCandidates(
+    input: ClipSelectionInput,
+  ): Promise<ClipSelectionResult> {
+    if (!(await this.workAccess.hasWork(input.workId, input.actorId)))
+      throw new ClipProductionError('NOT_FOUND', 'work not found');
+    const artifacts = await this.links.list(input.workId, input.actorId);
+    const source = artifacts.find(
+      (item) => item.artifact.id === input.sourceArtifactId,
+    );
+    if (!source)
+      throw new ClipProductionError('NOT_FOUND', 'source artifact not found');
+    if (source.link.role !== 'video')
+      throw new ClipProductionError(
+        'INVALID_SOURCE',
+        'clip source must be a video artifact',
+      );
+
+    const requestedModel = input.model ?? PRIMARY_CLIP_MODEL;
+    if (!isAllowedClipModel(requestedModel))
+      throw new ClipProductionError('FORBIDDEN_MODEL', requestedModel);
+    const fallbackModel = input.fallbackModel;
+    if (fallbackModel !== undefined && !isAllowedClipModel(fallbackModel))
+      throw new ClipProductionError('FORBIDDEN_MODEL', fallbackModel);
+    const options = validateOptions(input.options);
+    const jobDirectory = join(this.jobsDirectory, randomUUID());
+    await mkdir(jobDirectory, { recursive: true, mode: 0o700 });
+    try {
+      const result = await this.runWithOptionalFallback(
+        {
+          ...options,
+          sourcePath: source.artifact.storageKey,
+          jobDirectory,
+          modelCacheDirectory: this.modelCacheDirectory,
+          model: requestedModel,
+          signal: input.signal,
+        },
+        fallbackModel,
+      );
+      if (result.candidates.length === 0)
+        throw new ClipProductionError(
+          'CLIP_ENGINE_FAILED',
+          'clipyyy response does not contain structured candidate metadata',
+        );
+      return {
+        engine: result.engine,
+        runId: result.runId,
+        requestedModel,
+        model: result.model,
+        provider: result.provider,
+        cost: result.cost,
+        candidates: result.candidates,
+      };
     } finally {
       await rm(jobDirectory, { recursive: true, force: true }).catch(
         () => undefined,

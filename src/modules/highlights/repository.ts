@@ -1,4 +1,25 @@
-export type HighlightOrigin = 'manual' | 'import';
+export type HighlightOrigin = 'manual' | 'import' | 'clipyyy';
+
+export interface HighlightSentence {
+  startMs: number;
+  endMs: number;
+  text: string;
+}
+
+export interface HighlightFramingBox {
+  startMs: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface HighlightFramingMap {
+  mode: 'face' | 'center' | 'manual';
+  sourceWidth: number;
+  sourceHeight: number;
+  boxes: HighlightFramingBox[];
+}
 
 export interface HighlightScene {
   id: string;
@@ -12,16 +33,33 @@ export interface HighlightScene {
   punchlineMs: number | null;
   endMs: number;
   leadMs: number;
+  hookStartMs: number | null;
+  lastSentenceEndMs: number | null;
+  sentences: HighlightSentence[];
+  framing: HighlightFramingMap | null;
+  candidateId: string | null;
+  selectionRunId: string | null;
   draft: boolean;
   origin: HighlightOrigin;
   actorId: string;
   createdAt: string;
 }
 
+export type HighlightCandidateMetadata = Pick<
+  HighlightScene,
+  | 'hookStartMs'
+  | 'lastSentenceEndMs'
+  | 'sentences'
+  | 'framing'
+  | 'candidateId'
+  | 'selectionRunId'
+>;
+
 export type HighlightRevisionInput = Omit<
   HighlightScene,
-  'revision' | 'createdAt' | 'draft'
->;
+  'revision' | 'createdAt' | 'draft' | keyof HighlightCandidateMetadata
+> &
+  Partial<HighlightCandidateMetadata>;
 
 export class HighlightRevisionConflictError extends Error {
   constructor(readonly currentRevision: number) {
@@ -49,6 +87,9 @@ export interface HighlightRepository {
     actorId: string,
   ): Promise<HighlightScene | undefined>;
   create(scene: HighlightRevisionInput): Promise<HighlightScene>;
+  createBatch(
+    scenes: readonly HighlightRevisionInput[],
+  ): Promise<HighlightScene[]>;
   append(
     scene: HighlightRevisionInput,
     expectedRevision: number,
@@ -65,6 +106,8 @@ export interface HighlightSourceInfo {
   storageKey: string;
   durationMs: number | null;
   startTimeMs: number | null;
+  displayWidth: number | null;
+  displayHeight: number | null;
 }
 
 export interface HighlightSourceCatalog {

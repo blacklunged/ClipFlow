@@ -35,12 +35,26 @@ class MemoryHighlights implements HighlightRepository {
     if (this.scenes.has(input.id)) throw new HighlightIdConflictError();
     const scene: HighlightScene = {
       ...input,
+      hookStartMs: input.hookStartMs ?? null,
+      lastSentenceEndMs: input.lastSentenceEndMs ?? null,
+      sentences: input.sentences ? [...input.sentences] : [],
+      framing: input.framing ?? null,
+      candidateId: input.candidateId ?? null,
+      selectionRunId: input.selectionRunId ?? null,
       revision: 1,
       draft: input.sourceArtifactId === null,
       createdAt: '2026-12-25T10:00:00Z',
     };
     this.scenes.set(input.id, [scene]);
     return scene;
+  }
+
+  async createBatch(
+    inputs: readonly HighlightRevisionInput[],
+  ): Promise<HighlightScene[]> {
+    if (inputs.some((input) => this.scenes.has(input.id)))
+      throw new HighlightIdConflictError();
+    return Promise.all(inputs.map((input) => this.create(input)));
   }
 
   async append(
@@ -54,6 +68,12 @@ class MemoryHighlights implements HighlightRepository {
       throw new HighlightRevisionConflictError(current.revision);
     const scene: HighlightScene = {
       ...input,
+      hookStartMs: input.hookStartMs ?? null,
+      lastSentenceEndMs: input.lastSentenceEndMs ?? null,
+      sentences: input.sentences ? [...input.sentences] : [],
+      framing: input.framing ?? null,
+      candidateId: input.candidateId ?? null,
+      selectionRunId: input.selectionRunId ?? null,
       revision: expectedRevision + 1,
       draft: input.sourceArtifactId === null,
       createdAt: '2026-12-25T10:00:00Z',
@@ -75,6 +95,8 @@ function sourceCatalog(durationMs = 60_000): HighlightSourceCatalog {
             storageKey: '/private/video-1',
             durationMs,
             startTimeMs: 0,
+            displayWidth: 1918,
+            displayHeight: 1080,
           }
         : undefined,
   };
@@ -147,6 +169,122 @@ describe('highlight service', () => {
         error instanceof HighlightServiceError &&
         error.code === 'HIGHLIGHT_EXCEEDS_SOURCE_DURATION',
     );
+  });
+
+  it('accepts a validated candidate batch and edits points and framing by revision', async () => {
+    const { value } = service();
+    const result = await value.acceptCandidates(
+      'work-1',
+      'operator-1',
+      'video-1',
+      [
+        {
+          id: 'clipyyy-clip-1',
+          rank: 1,
+          startMs: 10_000,
+          hookStartMs: 10_000,
+          punchlineStartMs: 20_000,
+          lastSentenceEndMs: 25_000,
+          endMs: 30_000,
+          sentences: [
+            { startMs: 10_000, endMs: 20_000, text: 'Завязка' },
+            { startMs: 20_000, endMs: 25_000, text: 'Панчлайн' },
+          ],
+          framing: {
+            mode: 'face',
+            sourceWidth: 1918,
+            sourceHeight: 1080,
+            boxes: [
+              { startMs: 10_000, x: 400, y: 0, width: 608, height: 1080 },
+            ],
+          },
+        },
+      ],
+      'run-1',
+    );
+    assert.equal(result.accepted.length, 1);
+    assert.equal(result.rejected.length, 0);
+    const scene = result.accepted[0] as HighlightScene;
+    assert.equal(scene.origin, 'clipyyy');
+    assert.equal(scene.candidateId, 'clipyyy-clip-1');
+    assert.equal(scene.punchlineMs, 20_000);
+
+    const updated = await value.update(
+      'work-1',
+      scene.id,
+      'operator-1',
+      scene.revision,
+      {
+        endMs: 32_000,
+        lastSentenceEndMs: 27_000,
+        framing: {
+          mode: 'manual',
+          sourceWidth: 1918,
+          sourceHeight: 1080,
+          boxes: [{ startMs: 10_000, x: 500, y: 0, width: 608, height: 1080 }],
+        },
+      },
+    );
+    assert.equal(updated.revision, 2);
+    assert.equal(updated.endMs, 32_000);
+    assert.equal(updated.lastSentenceEndMs, 27_000);
+    assert.equal(updated.framing?.mode, 'manual');
+    assert.equal(updated.framing?.boxes[0]?.x, 500);
+  });
+
+  it('rejects an out-of-source candidate while accepting a valid sibling', async () => {
+    const { value } = service();
+    const result = await value.acceptCandidates(
+      'work-1',
+      'operator-1',
+      'video-1',
+      [
+        {
+          id: 'valid',
+          rank: 1,
+          startMs: 10_000,
+          hookStartMs: 10_000,
+          punchlineStartMs: 20_000,
+          lastSentenceEndMs: 25_000,
+          endMs: 30_000,
+          sentences: [{ startMs: 10_000, endMs: 25_000, text: 'Полная шутка' }],
+          framing: {
+            mode: 'center',
+            sourceWidth: 1918,
+            sourceHeight: 1080,
+            boxes: [
+              { startMs: 10_000, x: 655, y: 0, width: 608, height: 1080 },
+            ],
+          },
+        },
+        {
+          id: 'invalid-framing',
+          rank: 2,
+          startMs: 35_000,
+          hookStartMs: 35_000,
+          punchlineStartMs: 40_000,
+          lastSentenceEndMs: 45_000,
+          endMs: 50_000,
+          sentences: [{ startMs: 35_000, endMs: 45_000, text: 'Другая шутка' }],
+          framing: {
+            mode: 'center',
+            sourceWidth: 1918,
+            sourceHeight: 1080,
+            boxes: [
+              { startMs: 35_000, x: 1800, y: 0, width: 608, height: 1080 },
+            ],
+          },
+        },
+      ],
+      'run-1',
+    );
+    assert.deepEqual(
+      result.accepted.map((item) => item.candidateId),
+      ['valid'],
+    );
+    assert.deepEqual(result.rejected, [
+      { candidateId: 'invalid-framing', field: 'framing.boxes.0' },
+    ]);
   });
 
   it('clears a punchline when moving the start boundary past it', async () => {

@@ -7,8 +7,13 @@ import {
 import {
   HighlightIdConflictError,
   HighlightNotFoundError,
+  type HighlightCandidateMetadata,
+  type HighlightFramingBox,
+  type HighlightFramingMap,
   type HighlightRepository,
+  type HighlightRevisionInput,
   HighlightRevisionConflictError,
+  type HighlightSentence,
   type HighlightScene,
   type HighlightSourceCatalog,
   type HighlightWorkAccess,
@@ -65,6 +70,31 @@ export interface UpdateHighlightInput {
   punchlineMs?: number | null;
   endMs?: number;
   leadMs?: number;
+  hookStartMs?: number | null;
+  lastSentenceEndMs?: number | null;
+  framing?: HighlightFramingMap | null;
+}
+
+export interface ClipCandidateAcceptanceInput {
+  id: string;
+  rank: number;
+  startMs: number;
+  hookStartMs: number;
+  punchlineStartMs: number;
+  lastSentenceEndMs: number;
+  endMs: number;
+  sentences: readonly HighlightSentence[];
+  framing: HighlightFramingMap;
+}
+
+export interface RejectedClipCandidate {
+  candidateId: string | null;
+  field: string;
+}
+
+export interface ClipCandidateAcceptanceResult {
+  accepted: HighlightScene[];
+  rejected: RejectedClipCandidate[];
 }
 
 export interface ImportHighlightOptions {
@@ -79,6 +109,151 @@ type PreparedHighlight = Readonly<{
   endMs: number;
   leadMs: number;
 }>;
+
+type ValidatedCandidateMetadata = Readonly<{
+  hookStartMs: number;
+  lastSentenceEndMs: number;
+  sentences: HighlightSentence[];
+  framing: HighlightFramingMap;
+  candidateId: string;
+  selectionRunId: string;
+}>;
+
+class CandidateValidationFailure extends Error {
+  constructor(readonly field: string) {
+    super(field);
+  }
+}
+
+function candidateFailure(field: string): never {
+  throw new CandidateValidationFailure(field);
+}
+
+function candidateInteger(value: unknown, field: string, minimum = 0): number {
+  if (!Number.isSafeInteger(value) || (value as number) < minimum)
+    candidateFailure(field);
+  return value as number;
+}
+
+function validateFramingMap(
+  value: unknown,
+  sourceDurationMs: number,
+  expectedWidth: number | null,
+  expectedHeight: number | null,
+): HighlightFramingMap {
+  if (value === null || typeof value !== 'object' || Array.isArray(value))
+    candidateFailure('framing');
+  const framing = value as Record<string, unknown>;
+  if (
+    framing.mode !== 'face' &&
+    framing.mode !== 'center' &&
+    framing.mode !== 'manual'
+  )
+    candidateFailure('framing.mode');
+  const sourceWidth = candidateInteger(
+    framing.sourceWidth,
+    'framing.sourceWidth',
+    1,
+  );
+  const sourceHeight = candidateInteger(
+    framing.sourceHeight,
+    'framing.sourceHeight',
+    1,
+  );
+  if (
+    (expectedWidth !== null && sourceWidth !== expectedWidth) ||
+    (expectedHeight !== null && sourceHeight !== expectedHeight)
+  )
+    candidateFailure('framing.source');
+  if (!Array.isArray(framing.boxes) || framing.boxes.length === 0)
+    candidateFailure('framing.boxes');
+  const boxes: HighlightFramingBox[] = [];
+  let previousStart = -1;
+  for (const [index, item] of framing.boxes.entries()) {
+    const field = `framing.boxes.${index}`;
+    if (item === null || typeof item !== 'object' || Array.isArray(item))
+      candidateFailure(field);
+    const value = item as Record<string, unknown>;
+    const startMs = candidateInteger(value.startMs, `${field}.startMs`);
+    const x = candidateInteger(value.x, `${field}.x`);
+    const y = candidateInteger(value.y, `${field}.y`);
+    const width = candidateInteger(value.width, `${field}.width`, 1);
+    const height = candidateInteger(value.height, `${field}.height`, 1);
+    if (
+      startMs > sourceDurationMs ||
+      startMs <= previousStart ||
+      x + width > sourceWidth ||
+      y + height > sourceHeight
+    )
+      candidateFailure(field);
+    boxes.push({ startMs, x, y, width, height });
+    previousStart = startMs;
+  }
+  return {
+    mode: framing.mode,
+    sourceWidth,
+    sourceHeight,
+    boxes,
+  };
+}
+
+function validateCandidateMetadata(
+  value: HighlightCandidateMetadata,
+  sourceDurationMs: number,
+  expectedWidth: number | null,
+  expectedHeight: number | null,
+): ValidatedCandidateMetadata {
+  if (!value.candidateId?.trim()) candidateFailure('candidateId');
+  if (!value.selectionRunId?.trim()) candidateFailure('selectionRunId');
+  const hookStartMs = candidateInteger(value.hookStartMs, 'hookStartMs');
+  const lastSentenceEndMs = candidateInteger(
+    value.lastSentenceEndMs,
+    'lastSentenceEndMs',
+  );
+  if (
+    !Array.isArray(value.sentences) ||
+    value.sentences.length === 0 ||
+    lastSentenceEndMs > sourceDurationMs
+  )
+    candidateFailure('sentences');
+  const sentences: HighlightSentence[] = [];
+  let previousEnd = -1;
+  for (const [index, sentence] of value.sentences.entries()) {
+    const field = `sentences.${index}`;
+    if (
+      sentence === null ||
+      typeof sentence !== 'object' ||
+      Array.isArray(sentence)
+    )
+      candidateFailure(field);
+    const startMs = candidateInteger(sentence.startMs, `${field}.startMs`);
+    const endMs = candidateInteger(sentence.endMs, `${field}.endMs`);
+    if (
+      typeof sentence.text !== 'string' ||
+      !sentence.text.trim() ||
+      endMs <= startMs ||
+      startMs < previousEnd ||
+      endMs > sourceDurationMs
+    )
+      candidateFailure(field);
+    sentences.push({ startMs, endMs, text: sentence.text.trim() });
+    previousEnd = endMs;
+  }
+  if (hookStartMs >= lastSentenceEndMs) candidateFailure('hookStartMs');
+  return {
+    hookStartMs,
+    lastSentenceEndMs,
+    sentences,
+    framing: validateFramingMap(
+      value.framing,
+      sourceDurationMs,
+      expectedWidth,
+      expectedHeight,
+    ),
+    candidateId: value.candidateId.trim(),
+    selectionRunId: value.selectionRunId.trim(),
+  };
+}
 
 function safePositiveInteger(value: unknown): value is number {
   return Number.isSafeInteger(value) && (value as number) > 0;
@@ -95,6 +270,112 @@ export class HighlightService {
   async list(workId: string, actorId: string): Promise<HighlightScene[]> {
     await this.requireWork(workId, actorId);
     return this.repository.list(workId, actorId);
+  }
+
+  async acceptCandidates(
+    workId: string,
+    actorId: string,
+    sourceArtifactId: string,
+    candidates: readonly ClipCandidateAcceptanceInput[],
+    selectionRunId: string,
+  ): Promise<ClipCandidateAcceptanceResult> {
+    await this.requireWork(workId, actorId);
+    const source = await this.sources.findVideo(
+      workId,
+      sourceArtifactId,
+      actorId,
+    );
+    if (!source)
+      throw new HighlightServiceError('SOURCE_NOT_FOUND', 'sourceArtifactId');
+    if (!safePositiveInteger(source.durationMs))
+      throw new HighlightServiceError(
+        'SOURCE_DURATION_UNAVAILABLE',
+        'sourceArtifactId',
+      );
+    if (!selectionRunId.trim())
+      throw new HighlightServiceError('INVALID_HIGHLIGHT', 'selectionRunId');
+
+    const accepted: HighlightRevisionInput[] = [];
+    const rejected: RejectedClipCandidate[] = [];
+    for (const candidate of candidates) {
+      const candidateId =
+        typeof candidate.id === 'string' && candidate.id.trim()
+          ? candidate.id.trim()
+          : null;
+      try {
+        const startMs = candidateInteger(candidate.startMs, 'startMs');
+        const endMs = candidateInteger(candidate.endMs, 'endMs');
+        const punchlineMs = candidateInteger(
+          candidate.punchlineStartMs,
+          'punchlineStartMs',
+        );
+        validateHighlightBounds({
+          sourceDurationMs: source.durationMs,
+          startMs,
+          punchlineMs,
+          endMs,
+          leadMs: 0,
+        });
+        const metadata = validateCandidateMetadata(
+          {
+            hookStartMs: candidate.hookStartMs,
+            lastSentenceEndMs: candidate.lastSentenceEndMs,
+            sentences: [...candidate.sentences],
+            framing: candidate.framing,
+            candidateId,
+            selectionRunId,
+          },
+          source.durationMs,
+          source.displayWidth,
+          source.displayHeight,
+        );
+        if (
+          metadata.hookStartMs < startMs ||
+          metadata.hookStartMs >= punchlineMs ||
+          metadata.lastSentenceEndMs < punchlineMs ||
+          metadata.lastSentenceEndMs > endMs ||
+          metadata.sentences.some(
+            (sentence) => sentence.startMs < startMs || sentence.endMs > endMs,
+          ) ||
+          metadata.framing.boxes.some(
+            (box) => box.startMs < startMs || box.startMs >= endMs,
+          ) ||
+          metadata.sentences.at(-1)?.endMs !== metadata.lastSentenceEndMs
+        )
+          candidateFailure('candidate');
+        accepted.push({
+          id: this.newId(),
+          workId,
+          sourceArtifactId,
+          sourceDurationMs: source.durationMs,
+          startMs,
+          punchlineMs,
+          endMs,
+          leadMs: 0,
+          origin: 'clipyyy',
+          actorId,
+          timeBase: 'source',
+          unit: 'ms',
+          ...metadata,
+        });
+      } catch (error) {
+        rejected.push({
+          candidateId,
+          field:
+            error instanceof CandidateValidationFailure ||
+            error instanceof HighlightTimingError
+              ? error.field
+              : 'candidate',
+        });
+      }
+    }
+    return {
+      accepted:
+        accepted.length === 0
+          ? []
+          : await this.repository.createBatch(accepted),
+      rejected,
+    };
   }
 
   async create(
@@ -170,6 +451,91 @@ export class HighlightService {
       changed.bounds.endMs,
       changed.bounds.leadMs,
     );
+    const nextFraming =
+      input.framing === undefined ? current.framing : input.framing;
+    const nextHookStartMs =
+      input.hookStartMs === undefined ? current.hookStartMs : input.hookStartMs;
+    const nextLastSentenceEndMs =
+      input.lastSentenceEndMs === undefined
+        ? current.lastSentenceEndMs
+        : input.lastSentenceEndMs;
+    const needsSourceGeometry =
+      nextFraming !== null ||
+      current.candidateId !== null ||
+      current.origin === 'clipyyy';
+    const sourceGeometry =
+      needsSourceGeometry && prepared.sourceArtifactId !== null
+        ? await this.sources.findVideo(
+            workId,
+            prepared.sourceArtifactId,
+            actorId,
+          )
+        : undefined;
+    let candidateMetadata: Partial<HighlightCandidateMetadata> | undefined;
+    if (current.candidateId !== null || current.origin === 'clipyyy') {
+      if (!sourceGeometry || !safePositiveInteger(sourceGeometry.durationMs))
+        throw new HighlightServiceError(
+          'SOURCE_DURATION_UNAVAILABLE',
+          'sourceArtifactId',
+        );
+      try {
+        const metadata = validateCandidateMetadata(
+          {
+            hookStartMs: nextHookStartMs,
+            lastSentenceEndMs: nextLastSentenceEndMs,
+            sentences: current.sentences,
+            framing: nextFraming,
+            candidateId: current.candidateId,
+            selectionRunId: current.selectionRunId,
+          },
+          sourceGeometry.durationMs,
+          sourceGeometry.displayWidth,
+          sourceGeometry.displayHeight,
+        );
+        if (
+          metadata.hookStartMs < changed.bounds.startMs ||
+          changed.bounds.punchlineMs === null ||
+          metadata.hookStartMs >= changed.bounds.punchlineMs ||
+          metadata.lastSentenceEndMs < changed.bounds.punchlineMs ||
+          metadata.lastSentenceEndMs > changed.bounds.endMs ||
+          metadata.framing.boxes.some(
+            (box) =>
+              box.startMs < changed.bounds.startMs ||
+              box.startMs >= changed.bounds.endMs,
+          )
+        )
+          candidateFailure('candidate');
+        candidateMetadata = metadata;
+      } catch (error) {
+        if (error instanceof CandidateValidationFailure)
+          throw new HighlightServiceError('INVALID_HIGHLIGHT', error.field);
+        throw error;
+      }
+    } else if (input.framing !== undefined) {
+      if (
+        input.framing !== null &&
+        (!sourceGeometry || !safePositiveInteger(sourceGeometry.durationMs))
+      )
+        throw new HighlightServiceError(
+          'SOURCE_DURATION_UNAVAILABLE',
+          'sourceArtifactId',
+        );
+      try {
+        const framing = input.framing
+          ? validateFramingMap(
+              input.framing,
+              sourceGeometry?.durationMs as number,
+              sourceGeometry?.displayWidth ?? null,
+              sourceGeometry?.displayHeight ?? null,
+            )
+          : null;
+        candidateMetadata = { framing };
+      } catch (error) {
+        if (error instanceof CandidateValidationFailure)
+          throw new HighlightServiceError('INVALID_HIGHLIGHT', error.field);
+        throw error;
+      }
+    }
     try {
       return await this.repository.append(
         {
@@ -178,8 +544,9 @@ export class HighlightService {
           ...prepared,
           timeBase: 'source',
           unit: 'ms',
-          origin: 'manual',
+          origin: current.origin,
           actorId,
+          ...(candidateMetadata ?? {}),
         },
         expectedRevision,
       );

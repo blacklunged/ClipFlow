@@ -47,6 +47,8 @@ test('caches exact frames by source checksum and timestamp', async () => {
     storageKey: file,
     durationMs: 1_300,
     startTimeMs: 0,
+    displayWidth: 1280,
+    displayHeight: 720,
   };
   try {
     const first = await extractor.extract(source, 900, 'next');
