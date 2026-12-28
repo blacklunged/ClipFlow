@@ -22,6 +22,7 @@ test('projects a later main cue through the insert map', () => {
     ),
     {
       cues: [{ startMs: 30_000, endMs: 32_000, text: 'Развязка' }],
+      cueWords: [undefined],
       conflicts: [],
     },
   );
@@ -83,6 +84,10 @@ test('joins trusted words into coherent cues when the cut falls in a gap', () =>
   assert.deepEqual(result.cues, [
     { startMs: 19_000, endMs: 19_700, text: 'Слово' },
     { startMs: 25_100, endMs: 25_900, text: 'разрывается' },
+  ]);
+  assert.deepEqual(result.cueWords, [
+    [{ startMs: 19_000, endMs: 19_700, text: 'Слово' }],
+    [{ startMs: 25_100, endMs: 25_900, text: 'разрывается' }],
   ]);
   assert.deepEqual(result.conflicts, []);
 });

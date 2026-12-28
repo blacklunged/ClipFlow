@@ -8,6 +8,7 @@ import { FfmpegExecutor } from '../infrastructure/media/ffmpeg-executor.js';
 import { FfprobeMediaProbe } from '../infrastructure/media/ffprobe-media-probe.js';
 import { runBoundedProcess } from '../infrastructure/process/bounded-process.js';
 import { generateAss } from '../modules/clips/captions/ass.js';
+import { resolveCaptionStyle } from '../modules/clips/captions/caption-fonts.js';
 import { projectInsertCaptions } from '../modules/clips/captions/insert-projection.js';
 import { buildInsertMap } from '../modules/clips/composition/insert-timing.js';
 
@@ -1463,7 +1464,20 @@ test('burns Cyrillic ASS only inside its interval and leaves disabled render cle
     ]);
     await writeFile(
       subtitlePath,
-      generateAss([{ startMs: 500, endMs: 1_500, text: 'Привет, мир!' }]),
+      generateAss(
+        [{ startMs: 500, endMs: 1_500, text: 'Привет, мир!' }],
+        resolveCaptionStyle({
+          fontId: 'lato',
+          fontSize: 72,
+          wordHighlight: true,
+        }),
+        [
+          [
+            { startMs: 500, endMs: 950, text: 'Привет,' },
+            { startMs: 950, endMs: 1_500, text: 'мир!' },
+          ],
+        ],
+      ),
     );
     const renderer = new FfmpegClipRenderer(executor, probe);
     await renderer.render({

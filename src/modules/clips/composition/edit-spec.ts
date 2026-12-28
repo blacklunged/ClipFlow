@@ -5,6 +5,10 @@ import { InsertSettingsError, parseInsertSettings } from './insert-settings.js';
 import { buildInsertMap } from './insert-timing.js';
 import { FramingMapError, parseFramingMap } from './framing.js';
 import {
+  CaptionFontError,
+  parseResolvedCaptionStyle,
+} from '../captions/caption-fonts.js';
+import {
   type CompositionLayout,
   CompositionLayoutError,
   validateCompositionLayout,
@@ -138,6 +142,7 @@ export function validateEditSpecSnapshot(value: unknown): EditSpecSnapshot {
   let hasBanner = false;
   let hasInsert = false;
   let hasCrop = false;
+  let hasCaptions = false;
   for (const [index, item] of spec.effects.entries()) {
     const field = `editSpec.effects.${index}`;
     const effect = record(item, field);
@@ -152,6 +157,25 @@ export function validateEditSpecSnapshot(value: unknown): EditSpecSnapshot {
         if (error instanceof FramingMapError)
           return fail(`${field}.framing.${error.field}`);
         throw error;
+      }
+    }
+    if (kind === 'captions') {
+      if (hasCaptions) return fail(field);
+      hasCaptions = true;
+      if (
+        typeof effect.transcriptId !== 'string' ||
+        !effect.transcriptId.trim() ||
+        !Number.isSafeInteger(effect.revision) ||
+        (effect.revision as number) < 1
+      )
+        return fail(field);
+      if (Object.hasOwn(effect, 'style')) {
+        try {
+          parseResolvedCaptionStyle(effect.style);
+        } catch (error) {
+          if (error instanceof CaptionFontError) return fail(`${field}.style`);
+          throw error;
+        }
       }
     }
     if (kind === 'insert') {

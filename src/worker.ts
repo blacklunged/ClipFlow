@@ -23,6 +23,7 @@ import { FfmpegDecoder } from './infrastructure/media/ffmpeg-decoder.js';
 import { FfmpegExecutor } from './infrastructure/media/ffmpeg-executor.js';
 import { FfmpegSilenceDetector } from './infrastructure/media/ffmpeg-silence-detector.js';
 import { FfprobeMediaProbe } from './infrastructure/media/ffprobe-media-probe.js';
+import { PinnedCaptionFontVerifier } from './infrastructure/media/pinned-caption-font.js';
 import { getDefaultMediaResourceManager } from './infrastructure/process/media-resources.js';
 import {
   cleanupOrphanedTemporaryDirectories,
@@ -203,6 +204,7 @@ const renders = new WorkRenderService(
   renderResources,
   transcripts,
   library,
+  new PinnedCaptionFontVerifier(),
 );
 const copy = new BackgroundCopyHandler(db, uploads);
 const render = new BackgroundRenderHandler(db, renders, library);

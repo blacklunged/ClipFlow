@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { TranscriptSegment } from '../../transcription/importers.js';
 import { findBannerCaptionOverlap } from './banner-overlap.js';
+import { resolveCaptionStyle } from './caption-fonts.js';
 
 const cue = (
   startMs: number,
@@ -103,4 +104,20 @@ test('checks the rendered subtitle interval after ASS centisecond rounding', () 
   assert.ok(conflict);
   assert.equal(conflict.startMs, 500);
   assert.equal(conflict.endMs, 501);
+});
+
+test('uses the selected caption font size for collision geometry', () => {
+  const cue = { startMs: 0, endMs: 1_000, text: 'Кириллица' };
+  const rect = { x: 0, y: 0, width: 1_080, height: 1_920 };
+  const normal = findBannerCaptionOverlap(rect, { startMs: 0, endMs: 1_000 }, [
+    cue,
+  ]);
+  const large = findBannerCaptionOverlap(
+    rect,
+    { startMs: 0, endMs: 1_000 },
+    [cue],
+    resolveCaptionStyle({ fontSize: 96 }),
+  );
+  assert.ok(normal && large);
+  assert.ok(large.captionRect.height > normal.captionRect.height);
 });

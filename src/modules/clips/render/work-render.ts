@@ -23,6 +23,11 @@ import type { TranscriptSegment } from '../../transcription/importers.js';
 import type { TranscriptionService } from '../../transcription/service.js';
 import { CaptionLayoutError, generateAss } from '../captions/ass.js';
 import {
+  CaptionFontError,
+  parseCaptionStyle,
+  type ResolvedCaptionStyle,
+} from '../captions/caption-fonts.js';
+import {
   type BannerCaptionConflict,
   findBannerCaptionOverlap,
 } from '../captions/banner-overlap.js';
@@ -83,6 +88,7 @@ export interface RenderParameters {
   endMs: number;
   profile: RenderProfileName;
   captions?: RenderCaptionReference;
+  captionStyle?: ResolvedCaptionStyle;
   layout?: CompositionLayout;
   framing?: FramingMap;
   banner?: BannerSettings;
@@ -132,6 +138,7 @@ type ErrorCode =
   | 'INVALID_PROFILE'
   | 'INVALID_LAYOUT'
   | 'INVALID_FRAMING'
+  | 'INVALID_CAPTION_STYLE'
   | 'INVALID_IDEMPOTENCY_KEY'
   | 'IDEMPOTENCY_CONFLICT'
   | 'RENDER_BUSY'
@@ -212,6 +219,7 @@ function parseRequest(body: unknown) {
           'endMs',
           'profile',
           'captions',
+          'captionStyle',
           'layout',
           'framing',
           'banner',
@@ -227,6 +235,7 @@ function parseRequest(body: unknown) {
     endMs,
     profile,
     captions: rawCaptions,
+    captionStyle: rawCaptionStyle,
     layout: rawLayout,
     framing: rawFraming,
     banner: rawBanner,
@@ -273,6 +282,27 @@ function parseRequest(body: unknown) {
       revision: reference.revision,
     };
   }
+  if (rawCaptionStyle != null && !captions)
+    throw new WorkRenderError('INVALID_REQUEST');
+  let captionStyle: ResolvedCaptionStyle | undefined;
+  if (captions) {
+    if (
+      rawCaptionStyle !== undefined &&
+      (rawCaptionStyle === null ||
+        typeof rawCaptionStyle !== 'object' ||
+        Array.isArray(rawCaptionStyle))
+    )
+      throw new WorkRenderError('INVALID_CAPTION_STYLE');
+    try {
+      captionStyle = parseCaptionStyle(rawCaptionStyle);
+    } catch (error) {
+      if (error instanceof CaptionFontError)
+        throw new WorkRenderError('INVALID_CAPTION_STYLE', undefined, {
+          cause: error,
+        });
+      throw error;
+    }
+  }
   if (
     idempotencyKey !== undefined &&
     (typeof idempotencyKey !== 'string' ||
@@ -304,6 +334,7 @@ function parseRequest(body: unknown) {
     endMs,
     profile: profileName,
     ...(captions ? { captions } : {}),
+    ...(captionStyle ? { captionStyle } : {}),
     ...(layout ? { layout } : {}),
     ...(framing ? { framing } : {}),
     ...(rawBanner != null ? { banner: parseBannerSettings(rawBanner) } : {}),
@@ -324,12 +355,23 @@ function assertSameParameters(
     previous.endMs !== requested.endMs ||
     previous.profile !== requested.profile ||
     !sameCaptionReference(previous.captions, requested.captions) ||
+    !sameCaptionStyle(previous.captionStyle, requested.captionStyle) ||
     !sameLayout(previous.layout, requested.layout) ||
     !isDeepStrictEqual(previous.framing ?? undefined, requested.framing) ||
     !isDeepStrictEqual(previous.banner ?? undefined, requested.banner) ||
     !isDeepStrictEqual(previous.insertion ?? undefined, requested.insertion)
   )
     throw new WorkRenderError('IDEMPOTENCY_CONFLICT');
+}
+
+function sameCaptionStyle(
+  previous: unknown,
+  requested: ResolvedCaptionStyle | undefined,
+): boolean {
+  if (!requested) return previous === undefined || previous === null;
+  if (previous === undefined || previous === null)
+    return isDeepStrictEqual(requested, parseCaptionStyle(undefined));
+  return isDeepStrictEqual(previous, requested);
 }
 
 function sameLayout(
@@ -370,8 +412,17 @@ export interface RenderCaptionSource {
     actorId: string,
     transcriptId: string,
     format: 'ass',
-    options: { revision: number; startMs: number; endMs: number },
+    options: {
+      revision: number;
+      startMs: number;
+      endMs: number;
+      style?: ResolvedCaptionStyle;
+    },
   ): Promise<{ content: string; cues: readonly TranscriptSegment[] }>;
+}
+
+export interface CaptionFontVerifier {
+  verify(fontId: string): Promise<void>;
 }
 
 function resolveBanner(
@@ -563,6 +614,18 @@ function framingEffect(parameters: RenderParameters) {
     : [];
 }
 
+function captionsEffect(parameters: RenderParameters) {
+  return parameters.captions
+    ? [
+        {
+          kind: 'captions' as const,
+          ...parameters.captions,
+          style: parameters.captionStyle,
+        },
+      ]
+    : [];
+}
+
 function insertionEditSpec(
   parameters: RenderParameters,
   source: ArtifactWithLink,
@@ -587,9 +650,7 @@ function insertionEditSpec(
         cutSourceMs: map.cutSourceMs,
         punchlineOutputMs: map.punchlineOutputMs,
       },
-      ...(parameters.captions
-        ? [{ kind: 'captions', ...parameters.captions }]
-        : []),
+      ...captionsEffect(parameters),
     ],
   });
 }
@@ -627,7 +688,7 @@ function bannerEditSpec(
         settings: parameters.banner,
         interval: banner.layer.interval,
       },
-      ...(captions ? [{ kind: 'captions', ...captions }] : []),
+      ...captionsEffect(parameters),
     ],
   });
 }
@@ -656,10 +717,7 @@ function basicEditSpec(
         outputEndMs: outputDurationMs,
       },
     ],
-    effects: [
-      ...framingEffect(parameters),
-      ...(captions ? [{ kind: 'captions', ...captions }] : []),
-    ],
+    effects: [...framingEffect(parameters), ...captionsEffect(parameters)],
   });
 }
 
@@ -723,6 +781,7 @@ export class WorkRenderService {
     private readonly resources: WorkRenderResources,
     private readonly captions?: RenderCaptionSource,
     private readonly registrar?: Pick<ClipLibrary, 'registerAccepted'>,
+    private readonly fontVerifier?: CaptionFontVerifier,
   ) {}
 
   async prepare(
@@ -924,6 +983,7 @@ export class WorkRenderService {
         banner.layer.rect,
         banner.layer.interval,
         exported.cues,
+        parameters.captionStyle ?? parseCaptionStyle(undefined),
       );
       if (conflict) throw new BannerCaptionOverlapError(conflict);
       checkedCaptions = exported.content;
@@ -936,6 +996,7 @@ export class WorkRenderService {
         insertion,
         source,
         links,
+        parameters.captionStyle,
       );
     }
     return {
@@ -1031,6 +1092,7 @@ export class WorkRenderService {
         revision: captions.revision,
         startMs: parameters.startMs,
         endMs: parameters.endMs,
+        ...(parameters.captionStyle ? { style: parameters.captionStyle } : {}),
       },
     );
     if (exported.cues.length === 0)
@@ -1045,6 +1107,7 @@ export class WorkRenderService {
     insertion: NonNullable<ResolvedRenderRequest['insertion']>,
     source: ArtifactWithLink,
     links: readonly ArtifactWithLink[],
+    captionStyle: ResolvedCaptionStyle | undefined,
   ): Promise<string> {
     if (!this.captions?.loadInsertCaptionSource)
       throw new WorkRenderError('INVALID_REQUEST');
@@ -1065,7 +1128,7 @@ export class WorkRenderService {
           link.metadata.sourceSha256 === source.artifact.sha256,
       );
     if (!sameSource) throw new InsertSettingsError('captions.transcriptId');
-    const { cues, conflicts } = projectInsertCaptions(
+    const { cues, cueWords, conflicts } = projectInsertCaptions(
       transcript.segments,
       insertion.layer.map,
       insertion.captions === 'source',
@@ -1076,7 +1139,7 @@ export class WorkRenderService {
     if (!cues.length)
       throw new TranscriptionError('CAPTIONS_EMPTY_IN_RANGE', 'captions');
     try {
-      return generateAss(cues);
+      return generateAss(cues, captionStyle, cueWords);
     } catch (error) {
       if (!(error instanceof CaptionLayoutError)) throw error;
       throw new TranscriptionError(
@@ -1114,6 +1177,9 @@ export class WorkRenderService {
           let subtitlePath: string | undefined;
           let assSha256: string | undefined;
           if (captions) {
+            if (!parameters.captionStyle)
+              throw new WorkRenderError('INVALID_CAPTION_STYLE');
+            await this.fontVerifier?.verify(parameters.captionStyle.fontId);
             const content =
               checkedCaptions ??
               (await this.exportCaptions(workId, actorId, parameters, captions))

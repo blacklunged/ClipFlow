@@ -1,4 +1,11 @@
 import type { TranscriptSegment } from '../../transcription/importers.js';
+import type { TrustedCaptionWord } from '../../transcription/caption-words.js';
+import {
+  DEFAULT_CAPTION_STYLE,
+  isDefaultCaptionStyle,
+  resolveCaptionStyle,
+  type ResolvedCaptionStyle,
+} from './caption-fonts.js';
 
 export const CAPTION_STYLE_REF = 'ru-default-v1';
 
@@ -57,8 +64,8 @@ function normalizeText(value: string): string {
 
 export function wrapCaptionText(
   value: string,
-  maxCharsPerLine = CAPTION_LAYOUT.maxCharsPerLine,
-  maxLines = CAPTION_LAYOUT.maxLines,
+  maxCharsPerLine: number = CAPTION_LAYOUT.maxCharsPerLine,
+  maxLines: number = CAPTION_LAYOUT.maxLines,
 ): WrappedCaption {
   const text = normalizeText(value);
   if (!text) return { lines: [], overflow: false };
@@ -79,6 +86,27 @@ export function wrapCaptionText(
   if (line) lines.push(line);
   if (lines.length > maxLines) overflow = true;
   return { lines, overflow };
+}
+
+function styleLineCapacity(style: ResolvedCaptionStyle): number {
+  return Math.max(
+    8,
+    Math.floor(
+      (CAPTION_LAYOUT.maxCharsPerLine * CAPTION_STYLE.fontSize) /
+        style.fontSize,
+    ),
+  );
+}
+
+export function wrapCaptionTextForStyle(
+  value: string,
+  style: ResolvedCaptionStyle,
+): WrappedCaption {
+  return wrapCaptionText(
+    value,
+    styleLineCapacity(style),
+    CAPTION_LAYOUT.maxLines,
+  );
 }
 
 export function escapeAssText(value: string): string {
@@ -105,21 +133,142 @@ export function assCueTiming(cue: TranscriptSegment) {
   };
 }
 
-export function generateAss(segments: readonly TranscriptSegment[]): string {
+function assRangeTiming(startMs: number, endMs: number) {
+  const roundedStart = Math.round(startMs / 10) * 10;
+  return {
+    startMs: roundedStart,
+    endMs: Math.max(roundedStart + 10, Math.round(endMs / 10) * 10),
+  };
+}
+
+function normalizeCueText(value: string): string {
+  return value.trim().replace(/\s+/g, ' ');
+}
+
+function joinWordText(words: readonly TrustedCaptionWord[]): string {
+  let text = '';
+  for (const word of words) {
+    const token = normalizeCueText(word.text);
+    if (!token) continue;
+    const attachesLeft = /^[,.;:!?…%)\]}»]/u.test(token);
+    text += `${text && !attachesLeft ? ' ' : ''}${token}`;
+  }
+  return text;
+}
+
+function trustedCueWords(
+  cue: TranscriptSegment,
+  words: readonly TrustedCaptionWord[] | undefined,
+): readonly TrustedCaptionWord[] | undefined {
+  if (!words?.length) return undefined;
+  if (normalizeCueText(joinWordText(words)) !== normalizeCueText(cue.text))
+    return undefined;
+  let previousEnd = -1;
+  for (const word of words) {
+    if (
+      word.startMs < cue.startMs ||
+      word.endMs > cue.endMs ||
+      word.endMs <= word.startMs ||
+      word.startMs < previousEnd
+    )
+      return undefined;
+    previousEnd = word.endMs;
+  }
+  return words;
+}
+
+function cueEventText(
+  lines: readonly string[],
+  words: readonly TrustedCaptionWord[] | undefined,
+  activeWord: number | undefined,
+): string {
+  if (!words || activeWord === undefined)
+    return lines.map(escapeAssText).join('\\N');
+  const tokens = lines.flatMap((line) => line.split(' '));
+  if (tokens.length !== words.length)
+    return lines.map(escapeAssText).join('\\N');
+  let tokenIndex = 0;
+  return lines
+    .map((line) =>
+      line
+        .split(' ')
+        .map((token) => {
+          const index = tokenIndex;
+          tokenIndex += 1;
+          const escaped = escapeAssText(token);
+          if (index !== activeWord) return escaped;
+          return `{\\c${CAPTION_STYLE.secondaryColour}&}${escaped}{\\c${CAPTION_STYLE.primaryColour}&}`;
+        })
+        .join(' '),
+    )
+    .join('\\N');
+}
+
+function dialogueEvent(startMs: number, endMs: number, text: string): string {
+  return `Dialogue: 0,${assTimestamp(startMs)},${assTimestamp(endMs)},Caption,,0,0,0,,${text}`;
+}
+
+export function generateAss(
+  segments: readonly TranscriptSegment[],
+  inputStyle:
+    | Partial<ResolvedCaptionStyle>
+    | ResolvedCaptionStyle = DEFAULT_CAPTION_STYLE,
+  cueWords: readonly (readonly TrustedCaptionWord[] | undefined)[] = [],
+): string {
+  const style = resolveCaptionStyle({
+    fontId: inputStyle.fontId,
+    fontSize: inputStyle.fontSize,
+    wordHighlight: inputStyle.wordHighlight,
+  });
   const events: string[] = [];
   for (const [index, segment] of segments.entries()) {
-    const wrapped = wrapCaptionText(segment.text);
+    const wrapped = wrapCaptionTextForStyle(segment.text, style);
     if (wrapped.overflow || wrapped.lines.length === 0)
       throw new CaptionLayoutError(index, segment.text, wrapped.lines);
-    const { startMs, endMs } = assCueTiming(segment);
-    const text = wrapped.lines.map(escapeAssText).join('\\N');
-    events.push(
-      `Dialogue: 0,${assTimestamp(startMs)},${assTimestamp(endMs)},Caption,,0,0,0,,${text}`,
-    );
+    const words = style.wordHighlight
+      ? trustedCueWords(segment, cueWords[index])
+      : undefined;
+    if (!words) {
+      const { startMs, endMs } = assCueTiming(segment);
+      events.push(
+        dialogueEvent(
+          startMs,
+          endMs,
+          wrapped.lines.map(escapeAssText).join('\\N'),
+        ),
+      );
+      continue;
+    }
+    const firstWord = words[0] as TrustedCaptionWord;
+    if (firstWord.startMs > segment.startMs) {
+      const timing = assRangeTiming(segment.startMs, firstWord.startMs);
+      events.push(
+        dialogueEvent(
+          timing.startMs,
+          timing.endMs,
+          cueEventText(wrapped.lines, undefined, undefined),
+        ),
+      );
+    }
+    for (const [wordIndex, word] of words.entries()) {
+      const endMs = words[wordIndex + 1]?.startMs ?? segment.endMs;
+      if (word.startMs >= endMs) continue;
+      const timing = assRangeTiming(word.startMs, endMs);
+      events.push(
+        dialogueEvent(
+          timing.startMs,
+          timing.endMs,
+          cueEventText(wrapped.lines, words, wordIndex),
+        ),
+      );
+    }
   }
+  const styleRef = isDefaultCaptionStyle(style)
+    ? CAPTION_STYLE_REF
+    : `${style.fontId}-${style.fontSize}-${style.wordHighlight ? 'words' : 'plain'}`;
   return [
     '[Script Info]',
-    `; Generated by ClipFlow ${CAPTION_STYLE_REF}`,
+    `; Generated by ClipFlow ${styleRef}`,
     'ScriptType: v4.00+',
     `PlayResX: ${CAPTION_LAYOUT.width}`,
     `PlayResY: ${CAPTION_LAYOUT.height}`,
@@ -128,7 +277,7 @@ export function generateAss(segments: readonly TranscriptSegment[]): string {
     '',
     '[V4+ Styles]',
     'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
-    `Style: Caption,${CAPTION_STYLE.fontName},${CAPTION_STYLE.fontSize},${CAPTION_STYLE.primaryColour},${CAPTION_STYLE.secondaryColour},${CAPTION_STYLE.outlineColour},${CAPTION_STYLE.backColour},${CAPTION_STYLE.bold},${CAPTION_STYLE.italic},${CAPTION_STYLE.underline},${CAPTION_STYLE.strikeOut},${CAPTION_STYLE.scaleX},${CAPTION_STYLE.scaleY},${CAPTION_STYLE.spacing},${CAPTION_STYLE.angle},${CAPTION_STYLE.borderStyle},${CAPTION_STYLE.outline},${CAPTION_STYLE.shadow},${CAPTION_STYLE.alignment},${CAPTION_STYLE.marginLeft},${CAPTION_STYLE.marginRight},${CAPTION_STYLE.marginVertical},${CAPTION_STYLE.encoding}`,
+    `Style: Caption,${style.family},${style.fontSize},${CAPTION_STYLE.primaryColour},${CAPTION_STYLE.secondaryColour},${CAPTION_STYLE.outlineColour},${CAPTION_STYLE.backColour},${CAPTION_STYLE.bold},${CAPTION_STYLE.italic},${CAPTION_STYLE.underline},${CAPTION_STYLE.strikeOut},${CAPTION_STYLE.scaleX},${CAPTION_STYLE.scaleY},${CAPTION_STYLE.spacing},${CAPTION_STYLE.angle},${CAPTION_STYLE.borderStyle},${CAPTION_STYLE.outline},${CAPTION_STYLE.shadow},${CAPTION_STYLE.alignment},${CAPTION_STYLE.marginLeft},${CAPTION_STYLE.marginRight},${CAPTION_STYLE.marginVertical},${CAPTION_STYLE.encoding}`,
     '',
     '[Events]',
     'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',

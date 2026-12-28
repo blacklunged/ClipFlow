@@ -3,7 +3,11 @@ import {
   BANNER_CANVAS,
   type BannerRect,
 } from '../composition/banner-settings.js';
-import { assCueTiming, CAPTION_STYLE, wrapCaptionText } from './ass.js';
+import { assCueTiming, CAPTION_STYLE, wrapCaptionTextForStyle } from './ass.js';
+import {
+  type ResolvedCaptionStyle,
+  resolveCaptionStyle,
+} from './caption-fonts.js';
 
 export interface BannerCaptionConflict {
   startMs: number;
@@ -15,22 +19,25 @@ export interface BannerCaptionConflict {
 }
 
 const OUTLINE = CAPTION_STYLE.outline;
-const ROW_HEIGHT = Math.ceil(CAPTION_STYLE.fontSize * 1.22) + OUTLINE * 2;
 
-function glyphWidth(character: string): number {
-  if (/\s/u.test(character)) return CAPTION_STYLE.fontSize * 0.34;
-  if (/[ilI1|.,:;'!]/u.test(character)) return CAPTION_STYLE.fontSize * 0.34;
-  if (/[mwMWЖШЩФЫЮ]/u.test(character)) return CAPTION_STYLE.fontSize;
-  if (/[A-ZА-ЯЁ]/u.test(character)) return CAPTION_STYLE.fontSize * 0.78;
-  if (!/[\p{Script=Latin}\p{Script=Cyrillic}\p{N}\p{P}]/u.test(character))
-    return CAPTION_STYLE.fontSize * 1.1;
-  return CAPTION_STYLE.fontSize * 0.62;
+function rowHeight(style: ResolvedCaptionStyle): number {
+  return Math.ceil(style.fontSize * 1.22) + OUTLINE * 2;
 }
 
-function lineWidth(text: string): number {
+function glyphWidth(character: string, style: ResolvedCaptionStyle): number {
+  if (/\s/u.test(character)) return style.fontSize * 0.34;
+  if (/[ilI1|.,:;'!]/u.test(character)) return style.fontSize * 0.34;
+  if (/[mwMWЖШЩФЫЮ]/u.test(character)) return style.fontSize;
+  if (/[A-ZА-ЯЁ]/u.test(character)) return style.fontSize * 0.78;
+  if (!/[\p{Script=Latin}\p{Script=Cyrillic}\p{N}\p{P}]/u.test(character))
+    return style.fontSize * 1.1;
+  return style.fontSize * 0.62;
+}
+
+function lineWidth(text: string, style: ResolvedCaptionStyle): number {
   return Math.ceil(
     Array.from(text).reduce(
-      (sum, character) => sum + glyphWidth(character),
+      (sum, character) => sum + glyphWidth(character, style),
       0,
     ) +
       OUTLINE * 2 +
@@ -38,21 +45,25 @@ function lineWidth(text: string): number {
   );
 }
 
-function lineRects(cue: TranscriptSegment): BannerRect[] {
-  const { lines } = wrapCaptionText(cue.text);
-  const blockHeight = lines.length * ROW_HEIGHT;
+function lineRects(
+  cue: TranscriptSegment,
+  style: ResolvedCaptionStyle,
+): BannerRect[] {
+  const { lines } = wrapCaptionTextForStyle(cue.text, style);
+  const height = rowHeight(style);
+  const blockHeight = lines.length * height;
   // ASS alignment=2 anchors the text block at the horizontal center and the
   // bottom margin (1920 - 220). Include the outline around every row.
   const blockBottom =
     BANNER_CANVAS.height - CAPTION_STYLE.marginVertical + OUTLINE;
   const blockTop = blockBottom - blockHeight;
   return lines.map((line, index) => {
-    const width = lineWidth(line);
+    const width = lineWidth(line, style);
     return {
       x: Math.floor((BANNER_CANVAS.width - width) / 2),
-      y: blockTop + index * ROW_HEIGHT,
+      y: blockTop + index * height,
       width,
-      height: ROW_HEIGHT,
+      height,
     };
   });
 }
@@ -109,13 +120,14 @@ function findSuggestedRect(
 
 /**
  * Finds the first caption collision for a banner in 1080x1920 output space.
- * Text extents are conservative DejaVu Sans estimates; final libass glyph
+ * Text extents are conservative estimates for the selected font and size; final libass glyph
  * rasterization can differ slightly and should still be visually reviewed.
  */
 export function findBannerCaptionOverlap(
   rect: BannerRect,
   interval: { startMs: number; endMs: number },
   cues: readonly TranscriptSegment[],
+  inputStyle: ResolvedCaptionStyle = resolveCaptionStyle(),
 ): BannerCaptionConflict | undefined {
   if (
     !Number.isSafeInteger(interval.startMs) ||
@@ -130,7 +142,7 @@ export function findBannerCaptionOverlap(
     const startMs = Math.max(interval.startMs, rendered.startMs);
     const endMs = Math.min(interval.endMs, rendered.endMs);
     if (startMs >= endMs) return [];
-    return [{ cueIndex, startMs, endMs, rects: lineRects(cue) }];
+    return [{ cueIndex, startMs, endMs, rects: lineRects(cue, inputStyle) }];
   });
   const conflict = active.find((entry) =>
     entry.rects.some((caption) => overlaps(rect, caption)),

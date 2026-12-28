@@ -312,7 +312,20 @@ test('queues a second render instead of rejecting it as busy', async () => {
         'actor-1',
         'transcript-1',
         'ass',
-        { revision: 2, startMs: 0, endMs: 500 },
+        {
+          revision: 2,
+          startMs: 0,
+          endMs: 500,
+          style: {
+            fontId: 'dejavu-sans',
+            fontSize: 64,
+            wordHighlight: false,
+            family: 'DejaVu Sans',
+            version: '2.37-8',
+            sha256:
+              'ae7b7855e115a5966d8b1b3f80f254ccc117ec86f9965e202ee2940453837280',
+          },
+        },
       ],
     ]);
     assert.deepEqual(acceptedMetadata[0]?.captions, {
@@ -351,7 +364,20 @@ test('queues a second render instead of rejecting it as busy', async () => {
         },
       ],
       effects: [
-        { kind: 'captions', transcriptId: 'transcript-1', revision: 2 },
+        {
+          kind: 'captions',
+          transcriptId: 'transcript-1',
+          revision: 2,
+          style: {
+            fontId: 'dejavu-sans',
+            fontSize: 64,
+            wordHighlight: false,
+            family: 'DejaVu Sans',
+            version: '2.37-8',
+            sha256:
+              'ae7b7855e115a5966d8b1b3f80f254ccc117ec86f9965e202ee2940453837280',
+          },
+        },
       ],
     });
     assert.equal(

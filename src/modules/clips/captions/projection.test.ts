@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { parseTranscriptImport } from '../../transcription/importers.js';
-import { formatSrt, projectCaptionRange } from './projection.js';
+import {
+  formatSrt,
+  projectCaptionRange,
+  projectCaptionRangeWithWords,
+} from './projection.js';
 
 const segments = [
   { startMs: 118_000, endMs: 121_000, text: 'Край начала' },
@@ -33,4 +37,32 @@ test('exported SRT is read back without changing projected timing or text', () =
     parseTranscriptImport('srt', srt, { timeBase: 'source' }),
     projected,
   );
+});
+
+test('keeps trusted word times only for fully covered unedited cues', () => {
+  const trusted = [
+    {
+      cueIndex: 1,
+      words: [{ startMs: 130_000, endMs: 130_700, text: 'Середина' }],
+    },
+  ];
+  const projected = projectCaptionRangeWithWords(
+    segments,
+    { startMs: 120_000, endMs: 165_000 },
+    trusted,
+  );
+  assert.deepEqual(projected.cueWords, [
+    undefined,
+    [{ startMs: 10_000, endMs: 10_700, text: 'Середина' }],
+    undefined,
+  ]);
+  const partial = projectCaptionRangeWithWords(
+    segments,
+    { startMs: 120_500, endMs: 165_000 },
+    trusted,
+  );
+  assert.equal(partial.cueWords[0], undefined);
+  assert.deepEqual(partial.cueWords[1], [
+    { startMs: 9_500, endMs: 10_200, text: 'Середина' },
+  ]);
 });

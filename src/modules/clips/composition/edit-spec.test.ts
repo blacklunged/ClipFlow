@@ -10,6 +10,7 @@ import {
   resolveLayoutWindow,
   validateCompositionLayout,
 } from './layout.js';
+import { resolveCaptionStyle } from '../captions/caption-fonts.js';
 
 const sha256 = '0'.repeat(64);
 const spec = () => ({
@@ -134,6 +135,41 @@ test('keeps one validated framing map in the render recipe', () => {
     (error: unknown) =>
       error instanceof EditSpecValidationError &&
       error.field === 'editSpec.effects.1',
+  );
+});
+
+test('binds the resolved caption font provenance into the snapshot', () => {
+  const style = resolveCaptionStyle({
+    fontId: 'lato',
+    fontSize: 72,
+    wordHighlight: true,
+  });
+  const input = {
+    ...spec(),
+    effects: [
+      {
+        kind: 'captions',
+        transcriptId: 'transcript-1',
+        revision: 2,
+        style,
+      },
+    ],
+  };
+  assert.deepEqual(validateEditSpecSnapshot(input).effects, input.effects);
+  assert.throws(
+    () =>
+      validateEditSpecSnapshot({
+        ...input,
+        effects: [
+          {
+            ...input.effects[0],
+            style: { ...style, sha256: '0'.repeat(64) },
+          },
+        ],
+      }),
+    (error: unknown) =>
+      error instanceof EditSpecValidationError &&
+      error.field === 'editSpec.effects.0.style',
   );
 });
 

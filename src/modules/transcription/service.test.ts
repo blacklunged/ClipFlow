@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import type { ManualResult, WorkView } from '../pipeline/work.js';
 import { RevisionConflict } from '../pipeline/work.js';
 import type { ArtifactWithLink } from '../sources/work-artifacts.js';
+import { resolveCaptionStyle } from '../clips/captions/caption-fonts.js';
 import { TranscriptionError } from './errors.js';
 import { TranscriptionService } from './service.js';
 
@@ -206,4 +207,56 @@ test('loads trusted caption words only for the exact unchanged source revision',
   );
   assert.equal(changed.trustedWords.length, 0);
   assert.deepEqual(calls, [1]);
+});
+
+test('uses word timings only for the unchanged caption revision', async () => {
+  const works = new MemoryWorks();
+  const service = new TranscriptionService(
+    works,
+    { list: async () => [source] },
+    () => 'transcript-run-2',
+    {
+      load: async () => [
+        {
+          cueIndex: 0,
+          words: [
+            { startMs: 10_000, endMs: 10_400, text: 'Привет,' },
+            { startMs: 10_400, endMs: 10_900, text: 'мир!' },
+          ],
+        },
+      ],
+    },
+  );
+  const transcript = await service.import('work-1', 'operator-1', {
+    format: 'srt',
+    content: '1\n00:00:10,000 --> 00:00:11,000\nПривет, мир!\n',
+    timeBase: 'source',
+    audioArtifactId: 'video-1',
+  });
+  const style = resolveCaptionStyle({
+    fontId: 'dejavu-sans',
+    fontSize: 64,
+    wordHighlight: true,
+  });
+  const original = await service.export(
+    'work-1',
+    'operator-1',
+    transcript.id,
+    'ass',
+    { style },
+  );
+  assert.match(original.content, /\\c&H000000FF&/);
+
+  await service.update('work-1', 'operator-1', transcript.id, {
+    expectedRevision: 1,
+    segments: [{ startMs: 10_000, endMs: 10_900, text: 'Привет, друг!' }],
+  });
+  const edited = await service.export(
+    'work-1',
+    'operator-1',
+    transcript.id,
+    'ass',
+    { style },
+  );
+  assert.doesNotMatch(edited.content, /\\c&H000000FF&/);
 });
