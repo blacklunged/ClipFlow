@@ -9,6 +9,7 @@ import {
   MediaResourceManager,
 } from '../process/media-resources.js';
 import { FfmpegClipRenderer } from './ffmpeg-clip-renderer.js';
+import { PinnedCaptionFontVerifier } from './pinned-caption-font.js';
 
 const probe = {
   streams: [
@@ -37,6 +38,14 @@ const probe = {
   sizeBytes: 1,
   bitRate: null,
 };
+
+test('verifies the pinned Cyrillic font bytes before rendering', async () => {
+  await new PinnedCaptionFontVerifier().verify('dejavu-sans');
+  await assert.rejects(
+    () => new PinnedCaptionFontVerifier().verify('missing'),
+    /CAPTION_FONT_UNKNOWN/,
+  );
+});
 
 test('propagates timeout and commits a same-filesystem temporary output', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'clipflow-adapter-test-'));
