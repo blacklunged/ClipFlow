@@ -528,7 +528,14 @@ export class ClipyyyAdapter implements ClipEngine {
       if (durationMs <= 0)
         throw new ClipEngineError('INVALID_OUTPUT', 'clip duration invalid');
       const title = text(clip.title) ?? `Clip ${index + 1}`;
+      const clipId = text(clip.id);
+      const rank =
+        Number.isSafeInteger(clip.rank) && (clip.rank as number) > 0
+          ? (clip.rank as number)
+          : undefined;
       clips.push({
+        ...(clipId ? { id: clipId } : {}),
+        ...(rank ? { rank } : {}),
         filePath: resolved,
         title,
         postTitle: text(clip.post_title) ?? '',

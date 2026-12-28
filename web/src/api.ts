@@ -277,6 +277,7 @@ export interface ClipCandidateSelectionResultView {
   model: string;
   provider: string;
   cost: { status: 'reported'; usd: number } | { status: 'unknown' };
+  metadataSource: 'clipyyy-public' | 'clipflow-fallback';
   requestedCount: number;
   acceptedCount: number;
   accepted: HighlightSceneView[];

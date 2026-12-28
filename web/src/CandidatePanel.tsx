@@ -661,6 +661,13 @@ export function CandidatePanel({
               ? `$${selection.cost.usd}`
               : 'unknown'}
           </p>
+          {selection.metadataSource === 'clipflow-fallback' && (
+            <p className="notice">
+              Границы выбраны clipyyy; реплики, панчлайн и центральное
+              кадрирование выведены из принятой транскрипции ClipFlow и исходной
+              геометрии. Проверьте точки перед экспортом.
+            </p>
+          )}
           {selection.duplicates.length > 0 && (
             <ul>
               {selection.duplicates.map((duplicate) => (

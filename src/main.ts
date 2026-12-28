@@ -1737,6 +1737,7 @@ class WorksController {
         model: selected.model,
         provider: selected.provider,
         cost: selected.cost,
+        metadataSource: selected.metadataSource,
         requestedCount: Number(
           (body.options as { count?: unknown } | undefined)?.count ?? 1,
         ),
@@ -2245,6 +2246,7 @@ async function bootstrap(): Promise<void> {
     modelCacheDir,
     checker,
     library,
+    transcripts,
   );
   const copy = new BackgroundCopyService(uploads, runs);
   const backgroundRenders = new BackgroundRenderService(renders, runs);

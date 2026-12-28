@@ -19,6 +19,11 @@ import {
   type MediaIntake,
   MediaIntakeError,
 } from './media-intake.js';
+import {
+  displayVideoGeometry,
+  type NormalizedMediaProbe,
+  primaryVideo,
+} from './media-probe.js';
 import type {
   ArtifactWithLink,
   WorkArtifactRepository,
@@ -62,6 +67,8 @@ export interface ClipEngineRequest extends ClipEngineOptions {
 }
 
 export interface ProducedClip {
+  id?: string;
+  rank?: number;
   filePath: string;
   title: string;
   postTitle: string;
@@ -202,6 +209,22 @@ export interface ClipSelectionResult {
   provider: string;
   cost: ClipCost;
   candidates: ClipCandidate[];
+  metadataSource: 'clipyyy-public' | 'clipflow-fallback';
+}
+
+export interface ClipTranscriptView {
+  id: string;
+  revision: number;
+  audioArtifactId: string;
+  segments: readonly {
+    startMs: number;
+    endMs: number;
+    text: string;
+  }[];
+}
+
+export interface ClipTranscriptCatalog {
+  list(workId: string, actorId: string): Promise<readonly ClipTranscriptView[]>;
 }
 
 export interface ClipWorkAccess {
@@ -273,6 +296,38 @@ function requestFingerprint(input: {
       'utf8',
     )
     .digest('hex');
+}
+
+function centeredFraming(
+  sourceWidth: number,
+  sourceHeight: number,
+  aspect: ClipEngineOptions['aspect'],
+  startMs: number,
+): ClipFramingMap {
+  const ratio = aspect === '4:5' ? 4 / 5 : aspect === '1:1' ? 1 : 9 / 16;
+  let cropWidth: number;
+  let cropHeight: number;
+  if (sourceWidth / sourceHeight > ratio) {
+    cropHeight = sourceHeight;
+    cropWidth = Math.max(2, Math.floor((cropHeight * ratio) / 2) * 2);
+  } else {
+    cropWidth = sourceWidth;
+    cropHeight = Math.max(2, Math.floor(cropWidth / ratio / 2) * 2);
+  }
+  return {
+    mode: 'center',
+    sourceWidth,
+    sourceHeight,
+    boxes: [
+      {
+        startMs,
+        x: Math.floor((sourceWidth - cropWidth) / 2),
+        y: Math.floor((sourceHeight - cropHeight) / 2),
+        width: Math.min(sourceWidth, cropWidth),
+        height: Math.min(sourceHeight, cropHeight),
+      },
+    ],
+  };
 }
 
 function clipEditSpec(source: ArtifactWithLink, clip: ProducedClip) {
@@ -399,6 +454,7 @@ export class ClipProductionService {
     private readonly modelCacheDirectory: string,
     private readonly qualityChecker?: Pick<Mp4QualityChecker, 'inspect'>,
     private readonly registrar?: Pick<ClipLibrary, 'registerAccepted'>,
+    private readonly transcriptCatalog?: ClipTranscriptCatalog,
   ) {}
 
   async produce(input: ClipProductionInput): Promise<ClipProductionResult> {
@@ -613,10 +669,22 @@ export class ClipProductionService {
         fallbackModel,
       );
       if (result.candidates.length === 0)
-        throw new ClipProductionError(
-          'CLIP_ENGINE_FAILED',
-          'clipyyy response does not contain structured candidate metadata',
-        );
+        return {
+          engine: result.engine,
+          runId: result.runId,
+          requestedModel,
+          model: result.model,
+          provider: result.provider,
+          cost: result.cost,
+          candidates: await this.deriveLegacyCandidates(
+            input.workId,
+            input.actorId,
+            source,
+            result.clips,
+            options,
+          ),
+          metadataSource: 'clipflow-fallback',
+        };
       return {
         engine: result.engine,
         runId: result.runId,
@@ -625,12 +693,129 @@ export class ClipProductionService {
         provider: result.provider,
         cost: result.cost,
         candidates: result.candidates,
+        metadataSource: 'clipyyy-public',
       };
     } finally {
       await rm(jobDirectory, { recursive: true, force: true }).catch(
         () => undefined,
       );
     }
+  }
+
+  private async deriveLegacyCandidates(
+    workId: string,
+    actorId: string,
+    source: ArtifactWithLink,
+    clips: readonly ProducedClip[],
+    options: ClipEngineOptions,
+  ): Promise<ClipCandidate[]> {
+    if (!this.transcriptCatalog)
+      throw new ClipProductionError(
+        'CLIP_ENGINE_FAILED',
+        'clipyyy response has no structured metadata and ClipFlow transcription is unavailable',
+      );
+    const links = await this.links.list(workId, actorId);
+    const transcripts = await this.transcriptCatalog.list(workId, actorId);
+    const matching = transcripts.filter(
+      (transcript) =>
+        transcript.audioArtifactId === source.artifact.id ||
+        links.some(
+          (item) =>
+            item.artifact.id === transcript.audioArtifactId &&
+            item.link.origin === 'extractedAudio' &&
+            item.link.metadata.sourceArtifactId === source.artifact.id &&
+            item.link.metadata.sourceSha256 === source.artifact.sha256,
+        ),
+    );
+    if (matching.length === 0)
+      throw new ClipProductionError(
+        'CLIP_ENGINE_FAILED',
+        'clipyyy response has no structured metadata and ClipFlow transcription is unavailable',
+      );
+    const probe = source.link.metadata.probe as
+      | NormalizedMediaProbe
+      | undefined;
+    const video = primaryVideo(probe);
+    const geometry = video ? displayVideoGeometry(video) : undefined;
+    if (!geometry)
+      throw new ClipProductionError(
+        'CLIP_ENGINE_FAILED',
+        'source geometry is unavailable for clip framing',
+      );
+    const candidates: ClipCandidate[] = [];
+    for (const [index, clip] of clips.entries()) {
+      let selected:
+        | {
+            transcript: ClipTranscriptView;
+            sentences: ClipTranscriptView['segments'];
+          }
+        | undefined;
+      for (const transcript of matching) {
+        const sentences = transcript.segments
+          .filter(
+            (segment) =>
+              segment.startMs >= clip.startMs &&
+              segment.endMs <= clip.endMs &&
+              segment.text.trim().length > 0,
+          )
+          .sort(
+            (left, right) =>
+              left.startMs - right.startMs || left.endMs - right.endMs,
+          );
+        if (
+          sentences.length > 0 &&
+          (!selected || sentences.length > selected.sentences.length)
+        )
+          selected = { transcript, sentences };
+      }
+      if (!selected) continue;
+      const first = selected
+        .sentences[0] as ClipTranscriptView['segments'][number];
+      const last = selected.sentences.at(
+        -1,
+      ) as ClipTranscriptView['segments'][number];
+      const hookStartMs = Math.max(clip.startMs, first.startMs);
+      const lastSentenceEndMs = Math.min(clip.endMs, last.endMs);
+      let punchlineStartMs = Math.max(hookStartMs, last.startMs);
+      if (punchlineStartMs >= lastSentenceEndMs)
+        punchlineStartMs = Math.max(
+          hookStartMs,
+          Math.min(lastSentenceEndMs - 1, hookStartMs + 1),
+        );
+      if (
+        hookStartMs >= punchlineStartMs ||
+        punchlineStartMs > lastSentenceEndMs ||
+        lastSentenceEndMs > clip.endMs
+      )
+        continue;
+      candidates.push({
+        id: clip.id ?? `legacy-clip-${clip.rank ?? index + 1}`,
+        rank: clip.rank ?? index + 1,
+        startMs: clip.startMs,
+        hookStartMs,
+        punchlineStartMs,
+        lastSentenceEndMs,
+        endMs: clip.endMs,
+        title: clip.title,
+        sentences: selected.sentences.map((sentence) => ({
+          startMs: sentence.startMs,
+          endMs: sentence.endMs,
+          text: sentence.text.trim(),
+        })),
+        framing: centeredFraming(
+          geometry.width,
+          geometry.height,
+          options.aspect,
+          clip.startMs,
+        ),
+      });
+    }
+    if (candidates.length === 0)
+      throw new ClipProductionError(
+        'CLIP_ENGINE_FAILED',
+        'no ClipFlow transcript sentences fit the clipyyy intervals',
+      );
+    return candidates;
   }
 
   private async reusePrior(input: {
