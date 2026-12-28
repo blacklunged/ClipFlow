@@ -1,5 +1,3 @@
-# syntax=docker/dockerfile:1.7
-
 ARG NODE_IMAGE=node:24.13.0-bookworm-slim@sha256:4660b1ca8b28d6d1906fd644abe34b2ed81d15434d26d845ef0aced307cf4b6f
 
 FROM ${NODE_IMAGE} AS node-base
@@ -7,7 +5,11 @@ ENV PNPM_HOME=/pnpm
 RUN corepack enable && corepack prepare pnpm@12.16.1 --activate
 WORKDIR /app
 
-FROM node-base AS dependencies
+FROM node-base AS package-manager
+COPY package.json ./
+RUN pnpm --version
+
+FROM package-manager AS dependencies
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY web/package.json web/package.json
 RUN pnpm install --frozen-lockfile
@@ -18,7 +20,7 @@ COPY src ./src
 COPY web ./web
 RUN pnpm build
 
-FROM node-base AS production-dependencies
+FROM package-manager AS production-dependencies
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY web/package.json web/package.json
 RUN pnpm install --frozen-lockfile --prod
@@ -72,15 +74,20 @@ RUN apt-get update \
       libgomp1 \
       python3 \
     && rm -rf /var/lib/apt/lists/*
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libegl1 libgles2 \
+    && rm -rf /var/lib/apt/lists/*
 COPY --from=clipyyy /opt/clipyyy /opt/clipyyy
 COPY --from=production-dependencies /app/node_modules /app/node_modules
 COPY --from=build /app/dist /app/dist
 COPY --from=build /app/dist-web /app/dist-web
-COPY deploy/clipyyy/transcribe.py /app/deploy/clipyyy/transcribe.py
+COPY migrations /app/migrations
+COPY deploy/clipyyy/transcribe.py deploy/clipyyy/prepare-model.py /app/deploy/clipyyy/
 RUN ln -s /opt/clipyyy/.venv/bin/clipyyy /usr/local/bin/clipyyy \
     && chmod -R a+rX /opt/clipyyy \
     && mkdir -p /data /run/clipflow \
     && chown -R node:node /app /data /run/clipflow
+ENV CLIPFLOW_WEB_ROOT=/app/dist-web
 USER node
 ARG CLIPFLOW_REVISION=unknown
 ARG CLIPYYY_REVISION=fb45e2b0efc300e8f5a090618dc4f4a3c61016e2

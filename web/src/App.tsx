@@ -49,6 +49,7 @@ import {
   type SceneRenderSelection,
 } from './HighlightEditor.js';
 import { InsertEditor } from './InsertEditor.js';
+import { MontagePresetForm } from './MontagePresetForm.js';
 import { RemoteSourcePanel } from './RemoteSourcePanel.js';
 import { TranscriptEditor } from './TranscriptEditor.js';
 
@@ -1268,12 +1269,28 @@ export function App() {
         <span className="badge">Карточка работы · Stage A</span>
       </header>
       <section className="heading">
-        <h1>Приём источника и автоматический клип</h1>
-        <p>
-          Откройте сеанс и работу, чтобы загрузить файл с компьютера или из S3,
-          сохранить ручной черновик и запустить clipyyy.
-        </p>
+        <h1>Монтаж видео</h1>
+        {!session && <p>Откройте сеанс, чтобы собрать ролик по пресету.</p>}
       </section>
+      {session && (
+        <MontagePresetForm
+          key={session.csrfToken}
+          api={api}
+          csrfToken={session.csrfToken}
+          formatError={renderErrorText}
+          showWork={(target) => {
+            setWorkId(target.id);
+            void run(async () => {
+              setWork(null);
+              resetIntake();
+              setWork(await api.getWork(target.id));
+              await refreshArtifacts(target.id);
+              setTranscriptRefreshToken((current) => current + 1);
+              setMessage(`Работа ${target.id} загружена.`);
+            });
+          }}
+        />
+      )}
       <div className="columns">
         <section className="panel">
           <h2>Сеанс и работа</h2>
