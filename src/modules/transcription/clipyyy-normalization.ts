@@ -68,6 +68,7 @@ function normalizeItem(
   field: string,
   coverage: TranscriptTimeRange,
   allowZeroDuration: boolean,
+  textField: 'word' | 'text',
 ): TranscriptSegment {
   if (!isRecord(value)) invalid(field);
   const startOffsetMs = secondsToMs(value.start, `${field}.start`);
@@ -91,10 +92,7 @@ function normalizeItem(
   return {
     startMs,
     endMs,
-    text: normalizeText(
-      allowZeroDuration ? value.word : value.text,
-      `${field}.text`,
-    ),
+    text: normalizeText(value[textField], `${field}.text`),
   };
 }
 
@@ -127,13 +125,13 @@ export function normalizeClipyyyChunk(
 
   const words = validateOrdered(
     value.words.map((item, index) =>
-      normalizeItem(item, `words.${index}`, coverage, true),
+      normalizeItem(item, `words.${index}`, coverage, true, 'word'),
     ),
     'words',
   );
   const segments = validateOrdered(
     value.sentences.map((item, index) =>
-      normalizeItem(item, `sentences.${index}`, coverage, false),
+      normalizeItem(item, `sentences.${index}`, coverage, true, 'text'),
     ),
     'sentences',
   );

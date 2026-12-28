@@ -47,24 +47,30 @@ test('normalizes pinned clipyyy words and sentences to absolute integer millisec
   );
 });
 
-test('accepts a realistic zero-duration Whisper token as one millisecond', () => {
-  const result = chunk([{ word: 'а', start: 1, end: 1 }]);
+test('accepts realistic zero-duration Whisper tokens and sentences as one millisecond', () => {
+  const result = chunk(
+    [{ word: 'а', start: 1, end: 1 }],
+    [{ text: 'А.', start: 1, end: 1 }],
+  );
   assert.deepEqual(result.words, [
     { startMs: 11_000, endMs: 11_001, text: 'а' },
   ]);
+  assert.deepEqual(result.segments, [
+    { startMs: 11_000, endMs: 11_001, text: 'А.' },
+  ]);
 });
 
-test('rejects zero-duration sentences and words at the exclusive coverage end', () => {
-  assert.throws(
-    () => chunk([], [{ text: 'слово', start: 1, end: 1 }]),
-    (error: unknown) =>
-      error instanceof ClipyyyNormalizationError &&
-      error.field === 'sentences.0',
-  );
+test('rejects zero-duration tokens at the exclusive coverage end', () => {
   assert.throws(
     () => chunk([{ word: 'слово', start: 4, end: 4 }]),
     (error: unknown) =>
       error instanceof ClipyyyNormalizationError && error.field === 'words.0',
+  );
+  assert.throws(
+    () => chunk([], [{ text: 'слово', start: 4, end: 4 }]),
+    (error: unknown) =>
+      error instanceof ClipyyyNormalizationError &&
+      error.field === 'sentences.0',
   );
 });
 
