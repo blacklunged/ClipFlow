@@ -39,6 +39,7 @@ import {
   type WorkView,
 } from './api.js';
 import { BannerEditor } from './BannerEditor.js';
+import { CandidatePanel } from './CandidatePanel.js';
 import { ClipLibraryPanel } from './ClipLibraryPanel.js';
 import { CompositionEditor } from './CompositionEditor.js';
 import { type CaptionMatch, captionSceneSeek } from './captions.js';
@@ -1783,6 +1784,25 @@ export function App() {
           </div>
         )}
       </section>
+      {work && session && (
+        <CandidatePanel
+          key={`candidates-${work.id}`}
+          api={api}
+          workId={work.id}
+          csrfToken={session.csrfToken}
+          videos={videoArtifacts}
+          onAccepted={(result) =>
+            setArtifacts((current) =>
+              current.some(({ link }) => link.id === result.link.id)
+                ? current
+                : [
+                    ...current,
+                    { artifact: result.artifact, link: result.link },
+                  ],
+            )
+          }
+        />
+      )}
       {work && session && (
         <section className="panel captions-panel">
           <h2>Реплики и титры</h2>

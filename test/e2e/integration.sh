@@ -202,10 +202,15 @@ if [[ -z "$source_path" || ! -f "$source_path" ]]; then
 fi
 shift 2
 out=""
+count=1
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --out)
       out="${2:-}"
+      shift 2
+      ;;
+    --count)
+      count="${2:-1}"
       shift 2
       ;;
     *)
@@ -219,7 +224,12 @@ if [[ -z "$out" ]]; then
 fi
 mkdir -p "$out"
 cp "$script_dir/vertical.mp4" "$out/clip-01.mp4"
-printf '{"run_id":"fake-run-1","status":"completed","clips":[{"id":"clip-1","rank":1,"status":"ready","title":"Тестовая сцена","post_title":"Заголовок","caption":"Русская подпись","hashtags":["#тест"],"start_seconds":0.5,"end_seconds":2.5,"duration_seconds":2.0,"file":"%s"}]}\n' "$out/clip-01.mp4"
+if [[ "$count" -gt 1 ]]; then
+  cp "$script_dir/vertical.mp4" "$out/clip-02.mp4"
+  printf '{"run_id":"fake-run-2","status":"completed","clips":[{"id":"clip-1","rank":1,"status":"ready","title":"Первая сцена","start_seconds":0.25,"end_seconds":0.95,"duration_seconds":0.7,"file":"%s","hook_start_seconds":0.25,"punchline_start_seconds":0.65,"last_sentence_end_seconds":0.9,"sentences":[{"start_seconds":0.25,"end_seconds":0.65,"text":"Завязка первой шутки."},{"start_seconds":0.65,"end_seconds":0.9,"text":"Полный панчлайн."}],"framing":{"mode":"center","source_width":360,"source_height":640,"boxes":[{"at_seconds":0.25,"x":78,"y":0,"width":203,"height":360}]}},{"id":"clip-2","rank":2,"status":"ready","title":"Вторая сцена","start_seconds":1.05,"end_seconds":1.7,"duration_seconds":0.65,"file":"%s","hook_start_seconds":1.05,"punchline_start_seconds":1.4,"last_sentence_end_seconds":1.65,"sentences":[{"start_seconds":1.05,"end_seconds":1.4,"text":"Другая подводка."},{"start_seconds":1.4,"end_seconds":1.65,"text":"Другая развязка."}],"framing":{"mode":"face","source_width":360,"source_height":640,"boxes":[{"at_seconds":1.05,"x":78,"y":0,"width":203,"height":360}]}}]}\n' "$out/clip-01.mp4" "$out/clip-02.mp4"
+else
+  printf '{"run_id":"fake-run-1","status":"completed","clips":[{"id":"clip-1","rank":1,"status":"ready","title":"Тестовая сцена","post_title":"Заголовок","caption":"Русская подпись","hashtags":["#тест"],"start_seconds":0.5,"end_seconds":2.5,"duration_seconds":2.0,"file":"%s"}]}\n' "$out/clip-01.mp4"
+fi
 SCRIPT
 chmod 755 "$fake_clipyyy_dir/clipyyy"
 
@@ -376,6 +386,10 @@ TEST_API_URL="http://127.0.0.1:${api_port}" \
   TEST_SHORT_FIXTURE="$fixture_dir/short.mp4" \
   TEST_VFR_FIXTURE="$fixture_dir/vfr.mp4" \
   node --test dist/integration/api-highlights.integration.test.js
+TEST_API_URL="http://127.0.0.1:${api_port}" \
+  TEST_OPERATOR_TOKEN=local-integration-token \
+  TEST_VERTICAL_FIXTURE="$fixture_dir/vertical.mp4" \
+  node --test dist/integration/api-clip-candidates.integration.test.js
 TEST_API_URL="http://127.0.0.1:${api_port}" \
   TEST_OPERATOR_TOKEN=local-integration-token \
   TEST_AUDIO_FIXTURE="$fixture_dir/audio.wav" \

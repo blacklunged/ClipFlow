@@ -7,6 +7,8 @@ import type {
 } from '../../src/modules/clips/composition/banner-settings.js';
 import type { InsertSettings } from '../../src/modules/clips/composition/insert-settings.js';
 import type { CompositionLayout } from '../../src/modules/clips/composition/layout.js';
+import type { FramingMap } from '../../src/modules/clips/composition/framing.js';
+import type { CaptionStyleSettings } from '../../src/modules/clips/captions/caption-fonts.js';
 import type { RenderProfileName } from '../../src/modules/clips/render/clip-renderer.js';
 
 export type {
@@ -14,6 +16,9 @@ export type {
   BannerRect,
   BannerSettings,
   InsertSettings,
+  CompositionLayout,
+  FramingMap,
+  CaptionStyleSettings,
   RenderProfileName,
 };
 
@@ -245,6 +250,48 @@ export interface ClipInput {
   options?: ClipOptions;
 }
 
+export interface ClipCandidateSelectionInput {
+  sourceArtifactId: string;
+  model?: string;
+  fallbackModel?: string;
+  options?: ClipOptions;
+}
+
+export interface ClipCandidateMatchView {
+  candidateId: string;
+  matchedHighlightId: string;
+  acceptedHighlightId?: string;
+  textSimilarity: number;
+  punchlineOverlap: number;
+}
+
+export interface ClipCandidateRejectionView {
+  candidateId: string | null;
+  field: string;
+}
+
+export interface ClipCandidateSelectionResultView {
+  engine: { name: 'clipyyy'; version: string; revision: string };
+  runId: string;
+  requestedModel: string;
+  model: string;
+  provider: string;
+  cost: { status: 'reported'; usd: number } | { status: 'unknown' };
+  requestedCount: number;
+  acceptedCount: number;
+  accepted: HighlightSceneView[];
+  rejected: ClipCandidateRejectionView[];
+  duplicates: ClipCandidateMatchView[];
+  boundaryMatches: ClipCandidateMatchView[];
+}
+
+export interface CaptionFontView {
+  id: string;
+  family: string;
+  version: string;
+  sha256: string;
+}
+
 export interface ClipResultView extends AcceptedMediaView {
   engine: { name: 'clipyyy'; version: string; revision: string };
   runId: string | null;
@@ -260,7 +307,9 @@ export interface RenderInput {
   endMs: number;
   profile?: RenderProfileName;
   captions?: RenderCaptionReference | null;
+  captionStyle?: CaptionStyleSettings;
   layout?: CompositionLayout;
+  framing?: FramingMap;
   banner?: BannerSettings;
   insertion?: InsertSettings;
   idempotencyKey?: string;
@@ -297,8 +346,14 @@ export interface HighlightSceneView {
   punchlineMs: number | null;
   endMs: number;
   leadMs: number;
+  hookStartMs: number | null;
+  lastSentenceEndMs: number | null;
+  sentences: TranscriptSegmentView[];
+  framing: FramingMap | null;
+  candidateId: string | null;
+  selectionRunId: string | null;
   draft: boolean;
-  origin: 'manual' | 'import';
+  origin: 'manual' | 'import' | 'clipyyy';
   actorId: string;
   createdAt: string;
 }
@@ -490,7 +545,11 @@ export interface HighlightCreateInput {
   leadMs?: number;
 }
 
-export type HighlightUpdateInput = Partial<HighlightCreateInput>;
+export type HighlightUpdateInput = Partial<HighlightCreateInput> & {
+  hookStartMs?: number | null;
+  lastSentenceEndMs?: number | null;
+  framing?: FramingMap | null;
+};
 
 export type HighlightFrameDirection = 'previous' | 'next';
 
@@ -1792,6 +1851,23 @@ export class ClipFlowApi {
       input,
       csrfToken,
     );
+  }
+  selectClipCandidates(
+    workId: string,
+    input: ClipCandidateSelectionInput,
+    csrfToken: string,
+    signal?: AbortSignal,
+  ): Promise<ClipCandidateSelectionResultView> {
+    return this.json(
+      `/works/${encodeURIComponent(workId)}/clip-selections`,
+      'POST',
+      input,
+      csrfToken,
+      signal,
+    );
+  }
+  listCaptionFonts(): Promise<CaptionFontView[]> {
+    return this.json('/caption-fonts', 'GET');
   }
   renderClip(
     workId: string,

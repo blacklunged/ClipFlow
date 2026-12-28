@@ -3,6 +3,12 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { ClipFlowApi } from './api.ts';
 import {
+  candidateEditDraft,
+  candidateRenderInput,
+  candidateSelectionSummary,
+  parseCandidateEditDraft,
+} from './candidates.ts';
+import {
   formatTimecodeMs,
   isEditableTarget,
   markerKeyAction,
@@ -104,6 +110,96 @@ test('unsaved highlight draft survives serialization during an interruption', ()
   };
   assert.deepEqual(parseHighlightDraft(JSON.stringify(draft)), draft);
   assert.equal(parseHighlightDraft('{'), null);
+});
+
+const candidateScene = {
+  id: 'highlight-1',
+  workId: 'work-1',
+  revision: 1,
+  sourceArtifactId: 'video-1',
+  timeBase: 'source',
+  unit: 'ms',
+  sourceDurationMs: 180_000,
+  startMs: 120_000,
+  punchlineMs: 140_000,
+  endMs: 165_000,
+  leadMs: 0,
+  hookStartMs: 120_500,
+  lastSentenceEndMs: 145_000,
+  sentences: [{ startMs: 120_500, endMs: 145_000, text: 'Шутка' }],
+  framing: {
+    mode: 'face',
+    sourceWidth: 1920,
+    sourceHeight: 1080,
+    boxes: [{ startMs: 120_000, x: 500, y: 0, width: 608, height: 1080 }],
+  },
+  candidateId: 'clip-1',
+  selectionRunId: 'run-1',
+  draft: false,
+  origin: 'clipyyy',
+  actorId: 'operator-1',
+  createdAt: '2026-12-28T00:00:00Z',
+};
+
+test('candidate edits preserve framing and produce a source-based render request', () => {
+  const draft = candidateEditDraft(candidateScene);
+  const parsed = parseCandidateEditDraft(draft);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.ok && parsed.input.endMs, 165_000);
+  const broken = {
+    ...draft,
+    framing: {
+      ...draft.framing,
+      boxes: [{ ...draft.framing.boxes[0], x: '1800' }],
+    },
+  };
+  assert.equal(parseCandidateEditDraft(broken).ok, false);
+
+  const input = candidateRenderInput(candidateScene, {
+    profile: 'vertical-1080-v1',
+    layout: { kind: 'cover', focusX: 0.5, focusY: 0.5, zoom: 1 },
+    captions: { transcriptId: 'transcript-1', revision: 2 },
+    captionStyle: {
+      fontId: 'lato',
+      fontSize: 72,
+      wordHighlight: true,
+    },
+    idempotencyKey: 'candidate-render-1',
+  });
+  assert.equal(input.sourceArtifactId, 'video-1');
+  assert.deepEqual(input.framing, candidateScene.framing);
+  assert.deepEqual(input.captionStyle, {
+    fontId: 'lato',
+    fontSize: 72,
+    wordHighlight: true,
+  });
+});
+
+test('candidate summary reports actual unique and rejected counts', () => {
+  assert.deepEqual(
+    candidateSelectionSummary({
+      requestedCount: 4,
+      accepted: [candidateScene],
+      duplicates: [
+        {
+          candidateId: 'dup',
+          matchedHighlightId: 'old',
+          textSimilarity: 1,
+          punchlineOverlap: 1,
+        },
+      ],
+      boundaryMatches: [],
+      rejected: [{ candidateId: 'bad', field: 'framing' }],
+    }),
+    {
+      requested: 4,
+      returned: 3,
+      accepted: 1,
+      duplicates: 1,
+      boundaryMatches: 0,
+      rejected: 1,
+    },
+  );
 });
 
 const windowPreview = {

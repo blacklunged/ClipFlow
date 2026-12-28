@@ -117,6 +117,38 @@ test('banner frame request uses the accepted work route and CSRF header', async 
   assert.equal(result.artifact.id, 'png-1');
 });
 
+test('candidate selection posts structured options and loads pinned caption fonts', async () => {
+  const calls = [];
+  const api = new ClipFlowApi(async (path, init = {}) => {
+    calls.push({ path, init });
+    if (path.endsWith('/clip-selections')) {
+      return Response.json({
+        accepted: [],
+        rejected: [],
+        duplicates: [],
+        boundaryMatches: [],
+        acceptedCount: 0,
+      });
+    }
+    return Response.json([{ id: 'dejavu-sans', family: 'DejaVu Sans' }]);
+  });
+  await api.selectClipCandidates(
+    'work /1',
+    {
+      sourceArtifactId: 'video-1',
+      model: 'moonshotai/kimi-k3.1-pro',
+      options: { count: 3, minSeconds: 15, maxSeconds: 45 },
+    },
+    'csrf',
+  );
+  await api.listCaptionFonts();
+  assert.equal(calls[0]?.path, '/api/v1/works/work%20%2F1/clip-selections');
+  assert.equal(calls[0]?.init.headers['X-CSRF-Token'], 'csrf');
+  assert.equal(JSON.parse(calls[0]?.init.body).options.count, 3);
+  assert.equal(calls[1]?.path, '/api/v1/caption-fonts');
+  assert.equal(calls[1]?.init.method, 'GET');
+});
+
 test('chunked upload resumes missing parts and reports progress', async () => {
   const bytes = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
   let session = {
