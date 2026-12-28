@@ -395,6 +395,8 @@ function mapDomainError(error: unknown): never {
       throw new ServiceUnavailableException(payload);
     if (error.code === 'QUALITY_CHECK_FAILED')
       throw new UnprocessableEntityException(payload);
+    if (error.code === 'INVALID_FRAMING')
+      throw new UnprocessableEntityException(payload);
     if (error.code === 'RENDER_FAILED') throw new BadGatewayException(payload);
     throw new BadRequestException(payload);
   }

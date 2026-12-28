@@ -3,6 +3,7 @@ import { resolveBannerInterval } from './banner-timing.js';
 import { EditSpecValidationError } from './edit-spec-error.js';
 import { InsertSettingsError, parseInsertSettings } from './insert-settings.js';
 import { buildInsertMap } from './insert-timing.js';
+import { FramingMapError, parseFramingMap } from './framing.js';
 import {
   type CompositionLayout,
   CompositionLayoutError,
@@ -136,11 +137,23 @@ export function validateEditSpecSnapshot(value: unknown): EditSpecSnapshot {
   if (!Array.isArray(spec.effects)) return fail('editSpec.effects');
   let hasBanner = false;
   let hasInsert = false;
+  let hasCrop = false;
   for (const [index, item] of spec.effects.entries()) {
     const field = `editSpec.effects.${index}`;
     const effect = record(item, field);
     const kind = text(effect.kind, `${field}.kind`);
     if (!SUPPORTED_EFFECTS.has(kind)) return fail(`${field}.kind`);
+    if (kind === 'crop') {
+      if (hasCrop) return fail(field);
+      hasCrop = true;
+      try {
+        parseFramingMap(effect.framing);
+      } catch (error) {
+        if (error instanceof FramingMapError)
+          return fail(`${field}.framing.${error.field}`);
+        throw error;
+      }
+    }
     if (kind === 'insert') {
       if (hasInsert || hasBanner || map.length !== 3) return fail(field);
       hasInsert = true;

@@ -10,6 +10,7 @@ import {
 } from '../../sources/media-intake.js';
 import {
   type NormalizedMediaProbe,
+  displayVideoGeometry,
   primaryVideo,
 } from '../../sources/media-probe.js';
 import { stageObject } from '../../sources/stage-object.js';
@@ -39,6 +40,11 @@ import {
   EditSpecValidationError,
   validateEditSpecSnapshot,
 } from '../composition/edit-spec.js';
+import {
+  type FramingMap,
+  FramingMapError,
+  parseFramingMap,
+} from '../composition/framing.js';
 import {
   type InsertSettings,
   InsertSettingsError,
@@ -78,6 +84,7 @@ export interface RenderParameters {
   profile: RenderProfileName;
   captions?: RenderCaptionReference;
   layout?: CompositionLayout;
+  framing?: FramingMap;
   banner?: BannerSettings;
   insertion?: InsertSettings;
 }
@@ -124,6 +131,7 @@ type ErrorCode =
   | 'INVALID_RANGE'
   | 'INVALID_PROFILE'
   | 'INVALID_LAYOUT'
+  | 'INVALID_FRAMING'
   | 'INVALID_IDEMPOTENCY_KEY'
   | 'IDEMPOTENCY_CONFLICT'
   | 'RENDER_BUSY'
@@ -205,6 +213,7 @@ function parseRequest(body: unknown) {
           'profile',
           'captions',
           'layout',
+          'framing',
           'banner',
           'insertion',
           'idempotencyKey',
@@ -219,6 +228,7 @@ function parseRequest(body: unknown) {
     profile,
     captions: rawCaptions,
     layout: rawLayout,
+    framing: rawFraming,
     banner: rawBanner,
     insertion: rawInsertion,
     idempotencyKey,
@@ -276,6 +286,18 @@ function parseRequest(body: unknown) {
   const profileName =
     (profile as RenderProfileName | undefined) ?? 'vertical-1080-v1';
   const layout = parseRenderLayout(rawLayout, profileName);
+  let framing: FramingMap | undefined;
+  if (rawFraming !== undefined && rawFraming !== null) {
+    try {
+      framing = parseFramingMap(rawFraming);
+    } catch (error) {
+      if (error instanceof FramingMapError)
+        throw new WorkRenderError('INVALID_FRAMING', undefined, {
+          cause: error,
+        });
+      throw error;
+    }
+  }
   const parameters: RenderParameters = {
     sourceArtifactId,
     startMs,
@@ -283,6 +305,7 @@ function parseRequest(body: unknown) {
     profile: profileName,
     ...(captions ? { captions } : {}),
     ...(layout ? { layout } : {}),
+    ...(framing ? { framing } : {}),
     ...(rawBanner != null ? { banner: parseBannerSettings(rawBanner) } : {}),
     ...(rawInsertion != null
       ? { insertion: parseInsertSettings(rawInsertion) }
@@ -302,6 +325,7 @@ function assertSameParameters(
     previous.profile !== requested.profile ||
     !sameCaptionReference(previous.captions, requested.captions) ||
     !sameLayout(previous.layout, requested.layout) ||
+    !isDeepStrictEqual(previous.framing ?? undefined, requested.framing) ||
     !isDeepStrictEqual(previous.banner ?? undefined, requested.banner) ||
     !isDeepStrictEqual(previous.insertion ?? undefined, requested.insertion)
   )
@@ -533,6 +557,12 @@ function editSpecInputFiles(
   }));
 }
 
+function framingEffect(parameters: RenderParameters) {
+  return parameters.framing
+    ? [{ kind: 'crop' as const, framing: parameters.framing }]
+    : [];
+}
+
 function insertionEditSpec(
   parameters: RenderParameters,
   source: ArtifactWithLink,
@@ -550,6 +580,7 @@ function insertionEditSpec(
     ...(parameters.layout ? { layout: parameters.layout } : {}),
     timeMap: map.spans,
     effects: [
+      ...framingEffect(parameters),
       {
         kind: 'insert',
         settings: parameters.insertion,
@@ -590,6 +621,7 @@ function bannerEditSpec(
       },
     ],
     effects: [
+      ...framingEffect(parameters),
       {
         kind: 'banner',
         settings: parameters.banner,
@@ -624,7 +656,10 @@ function basicEditSpec(
         outputEndMs: outputDurationMs,
       },
     ],
-    effects: captions ? [{ kind: 'captions', ...captions }] : [],
+    effects: [
+      ...framingEffect(parameters),
+      ...(captions ? [{ kind: 'captions', ...captions }] : []),
+    ],
   });
 }
 
@@ -832,6 +867,31 @@ export class WorkRenderService {
       parameters.endMs > duration
     )
       throw new WorkRenderError('INVALID_RANGE');
+    if (parameters.framing) {
+      const normalizedProbe =
+        probe !== null && typeof probe === 'object' && !Array.isArray(probe)
+          ? (probe as NormalizedMediaProbe)
+          : undefined;
+      const stream = primaryVideo(normalizedProbe);
+      const geometry = stream ? displayVideoGeometry(stream) : undefined;
+      if (!geometry)
+        throw new WorkRenderError('INVALID_FRAMING', undefined, {
+          cause: new FramingMapError('source'),
+        });
+      try {
+        parameters.framing = parseFramingMap(parameters.framing, {
+          durationMs: duration,
+          sourceWidth: geometry.width,
+          sourceHeight: geometry.height,
+        });
+      } catch (error) {
+        if (error instanceof FramingMapError)
+          throw new WorkRenderError('INVALID_FRAMING', undefined, {
+            cause: error,
+          });
+        throw error;
+      }
+    }
 
     if (originRef) {
       const prior = await this.links.findByOrigin(workId, 'render', originRef);
@@ -1081,6 +1141,7 @@ export class WorkRenderService {
               endMs,
               profile,
               ...(parameters.layout ? { layout: parameters.layout } : {}),
+              ...(parameters.framing ? { framing: parameters.framing } : {}),
               ...(background ? { background: background.layer } : {}),
               ...(subtitlePath ? { subtitlePath } : {}),
               ...(banner ? { banner: banner.layer } : {}),

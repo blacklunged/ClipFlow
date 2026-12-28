@@ -2,6 +2,7 @@ import {
   type CompositionLayout,
   resolveLayoutWindow,
 } from '../../modules/clips/composition/layout.js';
+import type { FramingMap } from '../../modules/clips/composition/framing.js';
 import {
   type BackgroundRenderLayer,
   buildFocusedVideoFilter,
@@ -9,6 +10,7 @@ import {
   rotationFilter,
 } from '../../modules/clips/render/clip-renderer.js';
 import type { MediaStreamSummary } from '../../modules/sources/media-probe.js';
+import { buildFramingFilter } from './ffmpeg-framing.js';
 
 export interface PreparedBackgroundSegments {
   filters: string[];
@@ -22,6 +24,8 @@ export interface CanvasSegmentOptions {
   outputLabel: string;
   layout?: CompositionLayout;
   backgroundLabel?: string;
+  framing?: FramingMap;
+  framingStartMs?: number;
 }
 
 function validLabel(value: string): boolean {
@@ -119,25 +123,47 @@ export function buildCanvasSegmentFilters(
     outputLabel,
     layout,
     backgroundLabel,
+    framing,
+    framingStartMs = 0,
   } = options;
   if (!validLabel(contentLabel) || !validLabel(outputLabel))
     throw new Error('INVALID_COMPOSITION: label');
+  const filters: string[] = [];
+  let sourceLabel = contentLabel;
+  let sourceStream = stream;
+  if (framing) {
+    const normalized = `${outputLabel}SourceNormalized`;
+    const framed = `${outputLabel}SourceFramed`;
+    filters.push(normalizedContentFilter(contentLabel, stream, normalized));
+    filters.push(
+      buildFramingFilter(normalized, framed, framing, framingStartMs),
+    );
+    sourceLabel = framed;
+    sourceStream = {
+      ...stream,
+      rotationDegrees: null,
+      sampleAspectRatio: '1:1',
+    };
+  }
+
   if (!layout) {
-    return [
-      `[${contentLabel}]scale=${profile.width}:${profile.height}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos,pad=${profile.width}:${profile.height}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=yuv420p[${outputLabel}]`,
-    ];
+    filters.push(
+      `[${sourceLabel}]scale=${profile.width}:${profile.height}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos,pad=${profile.width}:${profile.height}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=yuv420p[${outputLabel}]`,
+    );
+    return filters;
   }
   if (layout.kind === 'cover') {
-    return [
-      `[${contentLabel}]${buildFocusedVideoFilter(profile.width, profile.height, layout)},format=yuv420p[${outputLabel}]`,
-    ];
+    filters.push(
+      `[${sourceLabel}]${buildFocusedVideoFilter(profile.width, profile.height, layout)},format=yuv420p[${outputLabel}]`,
+    );
+    return filters;
   }
 
   const window = resolveLayoutWindow(layout, profile.width, profile.height);
   const normalizedLabel = `${outputLabel}Normalized`;
-  const filters = [
-    normalizedContentFilter(contentLabel, stream, normalizedLabel),
-  ];
+  filters.push(
+    normalizedContentFilter(sourceLabel, sourceStream, normalizedLabel),
+  );
   let foregroundSource = normalizedLabel;
   let background = backgroundLabel;
   const backgroundOutput = `${outputLabel}Background`;

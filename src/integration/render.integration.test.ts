@@ -175,6 +175,61 @@ test('renders preview and final profiles with verified MP4 properties', async ()
   }
 });
 
+test('applies framing boxes from the original timeline before composition', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'clipflow-framing-test-'));
+  const source = join(directory, 'source.mp4');
+  const output = join(directory, 'output.mp4');
+  const executor = new FfmpegExecutor();
+  const probe = new FfprobeMediaProbe();
+  try {
+    await executor.run([
+      '-hide_banner',
+      '-nostdin',
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=c=red:size=240x240:rate=30',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=c=blue:size=240x240:rate=30',
+      '-filter_complex',
+      '[0:v][1:v]hstack=inputs=2,format=yuv420p[v]',
+      '-map',
+      '[v]',
+      '-t',
+      '2',
+      '-c:v',
+      'libx264',
+      source,
+    ]);
+    await new FfmpegClipRenderer(executor, probe).render({
+      inputPath: source,
+      outputPath: output,
+      startMs: 0,
+      endMs: 2_000,
+      profile: 'vertical-360-preview',
+      framing: {
+        mode: 'manual',
+        sourceWidth: 480,
+        sourceHeight: 240,
+        boxes: [
+          { startMs: 0, x: 0, y: 0, width: 135, height: 240 },
+          { startMs: 1_000, x: 345, y: 0, width: 135, height: 240 },
+        ],
+      },
+    });
+    const first = await rgbFrame(output, 360, 640, 0.3);
+    const second = await rgbFrame(output, 360, 640, 1.3);
+    const center = (320 * 360 + 180) * 3;
+    assert.ok((first[center] ?? 0) > 180 && (first[center + 2] ?? 0) < 80);
+    assert.ok((second[center + 2] ?? 0) > 180 && (second[center] ?? 0) < 80);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test('keeps the exact non-keyframe start frame and audio boundary', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'clipflow-render-sync-'));
   const source = join(directory, 'source.mp4');

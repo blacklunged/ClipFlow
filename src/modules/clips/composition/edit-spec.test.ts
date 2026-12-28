@@ -105,6 +105,38 @@ test('binds the banner effect to a fixed input and recomputes its output interva
   );
 });
 
+test('keeps one validated framing map in the render recipe', () => {
+  const framing = {
+    mode: 'face',
+    sourceWidth: 1920,
+    sourceHeight: 1080,
+    boxes: [
+      { startMs: 0, x: 500, y: 0, width: 608, height: 1080 },
+      { startMs: 500, x: 900, y: 0, width: 608, height: 1080 },
+    ],
+  };
+  assert.deepEqual(
+    validateEditSpecSnapshot({
+      ...spec(),
+      effects: [{ kind: 'crop', framing }],
+    }).effects,
+    [{ kind: 'crop', framing }],
+  );
+  assert.throws(
+    () =>
+      validateEditSpecSnapshot({
+        ...spec(),
+        effects: [
+          { kind: 'crop', framing },
+          { kind: 'crop', framing },
+        ],
+      }),
+    (error: unknown) =>
+      error instanceof EditSpecValidationError &&
+      error.field === 'editSpec.effects.1',
+  );
+});
+
 test('binds an insert snapshot to its three computed occurrences', () => {
   const settings = {
     artifactId: 'source-1',

@@ -139,6 +139,44 @@ test('burns ASS from an isolated working directory without changing the source',
   }
 });
 
+test('applies the framing map to the source before canvas composition', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'clipflow-adapter-test-'));
+  const inputPath = join(directory, 'input.mp4');
+  const outputPath = join(directory, 'output.mp4');
+  await writeFile(inputPath, 'input');
+  let observedFilter = '';
+  const executor = {
+    run: async (args: readonly string[]) => {
+      observedFilter = args[args.indexOf('-filter_complex') + 1] ?? '';
+      await writeFile(args.at(-1) as string, 'rendered');
+    },
+  };
+  try {
+    await new FfmpegClipRenderer(executor, { probe: async () => probe }).render(
+      {
+        inputPath,
+        outputPath,
+        startMs: 0,
+        endMs: 1000,
+        profile: 'vertical-360-preview',
+        framing: {
+          mode: 'face',
+          sourceWidth: 100,
+          sourceHeight: 100,
+          boxes: [
+            { startMs: 0, x: 20, y: 0, width: 60, height: 60 },
+            { startMs: 500, x: 0, y: 20, width: 60, height: 60 },
+          ],
+        },
+      },
+    );
+    assert.match(observedFilter, /crop=w=60:h=60/);
+    assert.match(observedFilter, /if\(lt\(t,0\.500\)/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test('rejects a layout with an out-of-bounds window before running FFmpeg', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'clipflow-adapter-test-'));
   const inputPath = join(directory, 'input.mp4');

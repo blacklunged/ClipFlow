@@ -1,5 +1,6 @@
 import { resolve } from 'node:path';
 import type { CompositionLayout } from '../../modules/clips/composition/layout.js';
+import type { FramingMap } from '../../modules/clips/composition/framing.js';
 import type {
   BackgroundRenderLayer,
   InsertRenderLayer,
@@ -35,6 +36,7 @@ export interface InsertJoinPlan {
 
 export interface InsertJoinComposition {
   layout?: CompositionLayout;
+  framing?: FramingMap;
   background?: BackgroundRenderLayer;
   backgroundInputIndex?: number;
   backgroundStream?: MediaStreamSummary;
@@ -345,6 +347,8 @@ export function buildInsertJoinPlan(
           outputLabel: 'mainBefore',
           layout,
           backgroundLabel: backgroundLabels[0],
+          ...(composition.framing ? { framing: composition.framing } : {}),
+          framingStartMs: before.sourceStartMs,
         }),
       );
       graph.push(
@@ -356,6 +360,8 @@ export function buildInsertJoinPlan(
           outputLabel: 'insertCompositeBase',
           layout,
           backgroundLabel: backgroundLabels[1],
+          ...(composition.framing ? { framing: composition.framing } : {}),
+          framingStartMs: before.sourceEndMs,
         }),
       );
     } else {
@@ -367,6 +373,8 @@ export function buildInsertJoinPlan(
           outputLabel: 'mainBefore',
           layout,
           backgroundLabel: backgroundLabels[0],
+          ...(composition.framing ? { framing: composition.framing } : {}),
+          framingStartMs: before.sourceStartMs,
         }),
         ...buildCanvasSegmentFilters({
           contentLabel: 'insertCfr',
@@ -386,6 +394,8 @@ export function buildInsertJoinPlan(
         outputLabel: 'mainAfter',
         layout,
         backgroundLabel: backgroundLabels[2],
+        ...(composition.framing ? { framing: composition.framing } : {}),
+        framingStartMs: after.sourceStartMs,
       }),
     );
     if (keyedInsertion) {
@@ -401,18 +411,39 @@ export function buildInsertJoinPlan(
     }
   } else {
     graph.push(
-      buildInsertSegmentSpatialFilter(
-        'mainBeforeCfr',
-        mainVideo,
-        profile,
-        'mainBefore',
-      ),
-      buildInsertSegmentSpatialFilter(
-        'mainAfterCfr',
-        mainVideo,
-        profile,
-        'mainAfter',
-      ),
+      ...(composition?.framing
+        ? [
+            ...buildCanvasSegmentFilters({
+              contentLabel: 'mainBeforeCfr',
+              stream: mainVideo,
+              profile,
+              outputLabel: 'mainBefore',
+              framing: composition.framing,
+              framingStartMs: before.sourceStartMs,
+            }),
+            ...buildCanvasSegmentFilters({
+              contentLabel: 'mainAfterCfr',
+              stream: mainVideo,
+              profile,
+              outputLabel: 'mainAfter',
+              framing: composition.framing,
+              framingStartMs: after.sourceStartMs,
+            }),
+          ]
+        : [
+            buildInsertSegmentSpatialFilter(
+              'mainBeforeCfr',
+              mainVideo,
+              profile,
+              'mainBefore',
+            ),
+            buildInsertSegmentSpatialFilter(
+              'mainAfterCfr',
+              mainVideo,
+              profile,
+              'mainAfter',
+            ),
+          ]),
     );
     if (keyedInsertion) {
       graph.push(
