@@ -245,7 +245,8 @@ export function MontagePresetForm({
               onChange={(event) => setKeyColor(event.target.value)}
             />
             <p className="meta">
-              Видеобаннер показывается с начала ролика один раз и без звука.
+              Видеобаннер занимает весь вертикальный холст и повторяется без
+              звука.
             </p>
           </>
         )}

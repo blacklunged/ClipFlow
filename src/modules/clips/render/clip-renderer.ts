@@ -27,7 +27,7 @@ export interface BannerRenderLayer {
   streamIndex: number;
   interval: { startMs: number; endMs: number };
   rect: BannerRect;
-  video?: { startMs: number; key: BannerKey };
+  video?: { startMs: number; key: BannerKey; loop?: true };
 }
 
 export interface BackgroundRenderLayer {

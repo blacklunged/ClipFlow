@@ -1,3 +1,4 @@
+import { BANNER_CANVAS } from '../../src/modules/clips/composition/banner-settings.js';
 import {
   type NormalizedMediaProbe,
   primaryVideo,
@@ -87,7 +88,6 @@ function buildFunnyVideoRender({
     profile: 'vertical-1080-v1',
     layout: {
       kind: 'circle',
-      // Keep the window clear of the banner above and captions below.
       centerX: 0.5,
       centerY: 0.453125,
       sizeByWidth: 5 / 6,
@@ -103,31 +103,26 @@ function buildFunnyVideoRender({
   if (ad.kind === 'none') return input;
 
   const artifactId = ad.media.artifact.id;
-  const rect = { x: 90, y: 120, width: 900, height: 240 };
+  const rect = { x: 0, y: 0, ...BANNER_CANVAS };
   if (ad.kind === 'png') {
     input.banner = {
       material: { kind: 'png', artifactId },
+      captionsOnTop: true,
       rect,
       timing: { mode: 'all' },
     };
   } else if (ad.kind === 'video') {
-    const videoDuration = requireDuration(
-      primaryVideo(readProbe(ad.media))?.durationMs,
-      ad.media.link.filename,
-    );
     input.banner = {
       material: {
         kind: 'video',
         artifactId,
         startMs: 0,
+        loop: true,
         key: { color: ad.keyColor, similarity: 0.2, blend: 0.1 },
       },
       rect,
-      timing: {
-        mode: 'interval',
-        startMs: 0,
-        endMs: Math.min(endMs, videoDuration),
-      },
+      captionsOnTop: true,
+      timing: { mode: 'all' },
     };
   } else {
     if (
@@ -162,8 +157,9 @@ export const MONTAGE_PRESETS: readonly MontagePreset[] = [
     buildRender: buildFunnyVideoRender,
     captionStyle: {
       fontId: 'dejavu-sans',
-      fontSize: 56,
-      wordHighlight: false,
+      fontSize: 84,
+      wordHighlight: true,
+      singleLine: true,
       splitLongCues: true,
     },
   },

@@ -356,6 +356,78 @@ test('renders a silent chromakey video layer from its offset with aspect ratio p
   }
 });
 
+test('repeats a full-canvas chromakey banner with advancing frames until output ends', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'clipflow-loop-banner-'));
+  const source = join(directory, 'source.mp4');
+  const banner = join(directory, 'banner.mp4');
+  const output = join(directory, 'output.mp4');
+  const executor = new FfmpegExecutor();
+  const probe = new FfprobeMediaProbe();
+  const generate = (input: string, duration: string, path: string) =>
+    executor.run([
+      '-v',
+      'error',
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      input,
+      '-t',
+      duration,
+      '-c:v',
+      'libx264',
+      '-pix_fmt',
+      'yuv420p',
+      path,
+    ]);
+  try {
+    await generate('color=black:size=180x320:rate=30', '1.2', source);
+    await generate(
+      "color=lime:size=90x160:rate=30,drawbox=w=iw:h=ih/4:color=red:t=fill,drawbox=w=iw:h=ih/4:color=blue:t=fill:enable='gte(t,0.2)'",
+      '0.4',
+      banner,
+    );
+    await new FfmpegClipRenderer(executor, probe).render({
+      inputPath: source,
+      outputPath: output,
+      startMs: 0,
+      endMs: 1200,
+      profile: 'vertical-360-preview',
+      banner: {
+        inputPath: banner,
+        streamIndex: 0,
+        interval: { startMs: 0, endMs: 1200 },
+        rect: { x: 0, y: 0, width: 1080, height: 1920 },
+        video: {
+          startMs: 0,
+          key: { color: '00ff00', similarity: 0.2, blend: 0 },
+          loop: true,
+        },
+      },
+    });
+    for (const [frame, redFrame] of [
+      [3, true],
+      [9, false],
+      [15, true],
+      [21, false],
+      [27, true],
+      [33, false],
+    ] as const) {
+      const [red, , blue] = await pixelAt(output, frame, 10, 10);
+      assert.ok(
+        (redFrame ? red : blue) > 160,
+        `banner colors at frame ${frame}`,
+      );
+    }
+    const keyedPixel = await pixelAt(output, 15, 180, 400);
+    assert.ok(keyedPixel.every((value) => value < 30));
+    const rendered = await probe.probe(output);
+    assert.ok(Math.abs((rendered.durationMs ?? 0) - 1200) <= 35);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test('rejects a short banner video before creating temporary output', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'clipflow-short-banner-'));
   const source = join(directory, 'source.mp4');

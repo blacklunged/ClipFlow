@@ -386,6 +386,9 @@ export class BackgroundRenderHandler {
                   fontId: request.captionStyle.fontId,
                   fontSize: request.captionStyle.fontSize,
                   wordHighlight: request.captionStyle.wordHighlight,
+                  ...(request.captionStyle.singleLine
+                    ? { singleLine: true }
+                    : {}),
                   ...(request.captionStyle.splitLongCues
                     ? { splitLongCues: true }
                     : {}),

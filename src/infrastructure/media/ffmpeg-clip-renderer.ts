@@ -287,10 +287,11 @@ export class FfmpegClipRenderer {
               !stream.attachedPicture,
           );
           if (!bannerVideo) throw new Error('BANNER_VIDEO_STREAM_MISSING');
+          const { startMs, loop } = request.banner.video;
+          const { startMs: showFrom, endMs: showUntil } =
+            request.banner.interval;
           const requiredDurationMs =
-            request.banner.video.startMs +
-            request.banner.interval.endMs -
-            request.banner.interval.startMs;
+            startMs + (loop ? 1 : showUntil - showFrom);
           if (
             bannerVideo.durationMs === null ||
             bannerVideo.durationMs < requiredDurationMs
@@ -335,6 +336,7 @@ export class FfmpegClipRenderer {
           const bannerInputArgs = request.banner
             ? [
                 ...(request.banner.video ? [] : ['-framerate', '30']),
+                ...(request.banner.video?.loop ? ['-stream_loop', '-1'] : []),
                 '-i',
                 request.banner.inputPath,
               ]

@@ -472,13 +472,17 @@ function resolveBanner(
     interval,
   };
   if (material.kind === 'video') {
-    const length = interval.endMs - interval.startMs;
+    const length = material.loop ? 1 : interval.endMs - interval.startMs;
     if (!video.durationMs || length > video.durationMs - material.startMs)
       throw new BannerSettingsError(
         'banner.material.startMs',
         'BANNER_VIDEO_TOO_SHORT',
       );
-    layer.video = { startMs: material.startMs, key: material.key };
+    layer.video = {
+      startMs: material.startMs,
+      key: material.key,
+      ...(material.loop ? { loop: true } : {}),
+    };
   }
   return { layer, asset };
 }
@@ -983,12 +987,14 @@ export class WorkRenderService {
         parameters,
         parameters.captions,
       );
-      const conflict = findBannerCaptionOverlap(
-        banner.layer.rect,
-        banner.layer.interval,
-        exported.cues,
-        parameters.captionStyle ?? parseCaptionStyle(undefined),
-      );
+      const conflict = parameters.banner?.captionsOnTop
+        ? undefined
+        : findBannerCaptionOverlap(
+            banner.layer.rect,
+            banner.layer.interval,
+            exported.cues,
+            parameters.captionStyle ?? parseCaptionStyle(undefined),
+          );
       if (conflict) throw new BannerCaptionOverlapError(conflict);
       checkedCaptions = exported.content;
     }

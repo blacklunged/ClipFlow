@@ -147,3 +147,37 @@ test('a long montage cue stays within two lines with source word boundaries or e
   assert.equal(timed.segments[1]?.startMs, timed.words[1]?.[0]?.startMs);
   assert.notEqual(timed.segments[1]?.startMs, estimated.segments[1]?.startMs);
 });
+
+test('large single-line cues retain timed highlighting and fit an indivisible word', () => {
+  const style = resolveCaptionStyle({
+    fontSize: 84,
+    singleLine: true,
+    splitLongCues: true,
+    wordHighlight: true,
+  });
+  const words = ['Длинная', 'первая', 'фраза', 'вторая', 'фраза'].map(
+    (text, index) => ({
+      text,
+      startMs: index * 300,
+      endMs: index * 300 + 250,
+    }),
+  );
+  const cue = {
+    startMs: 0,
+    endMs: 1500,
+    text: words.map(({ text }) => text).join(' '),
+  };
+  const longWord = {
+    startMs: 1500,
+    endMs: 2500,
+    text: 'электроэнцефалографический',
+  };
+  const prepared = prepareCaptionCues([cue, longWord], [words], style);
+  const ass = generateAss(prepared.segments, style, prepared.words);
+  assert.match(ass, /Style: Caption,DejaVu Sans,84,/);
+  assert.ok(prepared.segments.length > 2);
+  assert.ok(!ass.includes('\\N'));
+  assert.ok(ass.includes('{\\c&H000000FF&}Длинная'));
+  assert.ok(ass.includes('{\\c&H000000FF&}вторая'));
+  assert.match(ass, /fscx[1-9]\d\}электроэнцефалографический/);
+});

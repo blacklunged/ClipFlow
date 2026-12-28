@@ -17,13 +17,20 @@ export interface BannerKey {
 
 type BannerMaterial =
   | { kind: 'png' | 'frame'; artifactId: string }
-  | { kind: 'video'; artifactId: string; startMs: number; key: BannerKey };
+  | {
+      kind: 'video';
+      artifactId: string;
+      startMs: number;
+      key: BannerKey;
+      loop?: true;
+    };
 
 export interface BannerSettings {
   material: BannerMaterial;
   rect: BannerRect;
   timing: BannerTiming;
   punchlineMs?: number;
+  captionsOnTop?: true;
 }
 
 export class BannerSettingsError extends Error {
@@ -86,7 +93,7 @@ function keyNumber(value: unknown, min: number, field: string): number {
 function parseMaterial(value: unknown): BannerMaterial {
   const material = bannerObject(
     value,
-    ['kind', 'artifactId', 'startMs', 'key'],
+    ['kind', 'artifactId', 'startMs', 'key', 'loop'],
     'banner.material',
   );
   const artifactId = bannerArtifactId(
@@ -94,6 +101,8 @@ function parseMaterial(value: unknown): BannerMaterial {
     'banner.material.artifactId',
   );
   if (material.kind === 'video') {
+    if (material.loop !== undefined && typeof material.loop !== 'boolean')
+      throw new BannerSettingsError('banner.material.loop');
     const key = bannerObject(
       material.key,
       ['color', 'similarity', 'blend'],
@@ -105,6 +114,7 @@ function parseMaterial(value: unknown): BannerMaterial {
       kind: 'video',
       artifactId,
       startMs: bannerInteger(material.startMs, 'banner.material.startMs'),
+      ...(material.loop ? { loop: true as const } : {}),
       key: {
         color: key.color.toLowerCase(),
         similarity: keyNumber(
@@ -119,7 +129,8 @@ function parseMaterial(value: unknown): BannerMaterial {
   if (
     (material.kind === 'png' || material.kind === 'frame') &&
     material.startMs === undefined &&
-    material.key === undefined
+    material.key === undefined &&
+    material.loop === undefined
   )
     return { kind: material.kind, artifactId };
   throw new BannerSettingsError('banner.material.kind');
@@ -158,7 +169,7 @@ function parseTiming(value: unknown): BannerTiming {
 export function parseBannerSettings(value: unknown): BannerSettings {
   const settings = bannerObject(
     value,
-    ['material', 'rect', 'timing', 'punchlineMs'],
+    ['material', 'rect', 'timing', 'punchlineMs', 'captionsOnTop'],
     'banner',
   );
   const material = parseMaterial(settings.material);
@@ -169,14 +180,23 @@ export function parseBannerSettings(value: unknown): BannerSettings {
   )
     throw new BannerSettingsError('banner.rect');
   const timing = parseTiming(settings.timing);
+  if (
+    settings.captionsOnTop !== undefined &&
+    typeof settings.captionsOnTop !== 'boolean'
+  )
+    throw new BannerSettingsError('banner.captionsOnTop');
+  const parsed: BannerSettings = {
+    material,
+    rect,
+    timing,
+    ...(settings.captionsOnTop ? { captionsOnTop: true } : {}),
+  };
   if (timing.mode === 'beforePunchline')
     return {
-      material,
-      rect,
-      timing,
+      ...parsed,
       punchlineMs: bannerInteger(settings.punchlineMs, 'banner.punchlineMs'),
     };
   if (settings.punchlineMs !== undefined)
     throw new BannerSettingsError('banner.punchlineMs');
-  return { material, rect, timing };
+  return parsed;
 }
