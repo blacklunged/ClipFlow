@@ -36,6 +36,7 @@ import {
 } from '../process/temporary-artifacts.js';
 
 export interface ClipyyyAdapterOptions {
+  whisperSmallDirectory?: string;
   binaryPath?: string;
   openRouterApiKey?: string;
   timeoutMs?: number;
@@ -661,7 +662,10 @@ export class ClipyyyAdapter implements ClipEngine {
     env.CLIPYYY_HOME = homeDirectory;
     env.CLIPYYY_LLM_PROVIDER = 'openrouter';
     env.CLIPYYY_LLM_MODEL = request.model;
-    env.CLIPYYY_WHISPER_MODEL = request.whisperModel;
+    env.CLIPYYY_WHISPER_MODEL =
+      request.whisperModel === 'small'
+        ? this.options.whisperSmallDirectory || request.whisperModel
+        : request.whisperModel;
     if (this.options.openRouterApiKey)
       env.OPENROUTER_API_KEY = this.options.openRouterApiKey;
     return env;

@@ -1,6 +1,7 @@
 import 'reflect-metadata';
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { isAbsolute } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import {
   BadGatewayException,
@@ -29,6 +30,7 @@ import {
   UnprocessableEntityException,
 } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
+import type { NestExpressApplication } from '@nestjs/platform-express';
 import postgres, { type Sql } from 'postgres';
 import {
   apiHost,
@@ -2234,6 +2236,7 @@ async function bootstrap(): Promise<void> {
   const clipyyy = new ClipyyyAdapter({
     binaryPath: env.CLIPFLOW_CLIPYYY_BIN ?? 'clipyyy',
     openRouterApiKey: env.OPENROUTER_API_KEY,
+    whisperSmallDirectory: env.CLIPFLOW_CLIPYYY_WHISPER_SMALL_DIR,
     timeoutMs: clipyyyTimeoutMs,
   });
   const clips = new ClipProductionService(
@@ -2311,7 +2314,14 @@ async function bootstrap(): Promise<void> {
     ],
   })
   class AppModule {}
-  const app = await NestFactory.create(AppModule);
+  const webRoot = env.CLIPFLOW_WEB_ROOT;
+  if (webRoot && !isAbsolute(webRoot)) {
+    throw new Error('CLIPFLOW_WEB_ROOT must be an absolute path');
+  }
+
+  const app = await NestFactory.create<NestExpressApplication>(AppModule);
+  // biome-ignore lint/correctness/useHookAtTopLevel: Nest registers static middleware here.
+  if (webRoot) app.useStaticAssets(webRoot);
   app.enableShutdownHooks();
   await app.listen(apiPort(env.PORT), apiHost(env.CLIPFLOW_API_HOST));
 }

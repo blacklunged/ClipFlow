@@ -10,9 +10,10 @@ source deploy/.env.example
 set +a
 
 export CLIPFLOW_IMAGE="$image"
+export CLIPFLOW_PREPARE_MODEL=0
 export CLIPFLOW_API_PORT="$(node -e 'const net=require("node:net"); const server=net.createServer(); server.listen(0,"127.0.0.1",()=>{process.stdout.write(String(server.address().port)); server.close();});')"
 
-compose=(docker compose -p "$project" --env-file deploy/.env.example -f deploy/compose.release.yml)
+compose=(docker compose -p "$project" --env-file deploy/.env.example -f deploy/compose.release.yml -f deploy/compose.bootstrap.yml)
 cleanup() {
   "${compose[@]}" down --volumes --remove-orphans >/dev/null 2>&1 || true
 }
@@ -25,15 +26,18 @@ fi
 test "$(docker image inspect --format '{{index .Config.Labels "io.clipflow.clipyyy.revision"}}' "$image")" = "fb45e2b0efc300e8f5a090618dc4f4a3c61016e2"
 
 "${compose[@]}" config --quiet
-"${compose[@]}" up -d --wait --wait-timeout 120 postgres redis
-for migration in migrations/[0-9][0-9][0-9][0-9]_*.sql; do
-  docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < "$migration" >/dev/null
-done
+"${compose[@]}" up -d --wait --wait-timeout 120
+test "$("${compose[@]}" run --rm --no-deps migrate)" = 'Database is up to date'
 for verification in migrations/verify_*.sql; do
-  docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < "$verification" >/dev/null
+  "${compose[@]}" exec -T postgres psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < "$verification" >/dev/null
 done
 
-"${compose[@]}" up -d --wait --wait-timeout 120 api worker
+web_url="http://127.0.0.1:${CLIPFLOW_API_PORT}"
+index="$(curl --silent --show-error --fail "$web_url/")"
+grep -Fq '<div id="root"></div>' <<< "$index"
+bundle="$(sed -n 's/.*src="\(\/assets\/[^"]*\.js\)".*/\1/p' <<< "$index")"
+test -n "$bundle"
+curl --silent --show-error --fail --output /dev/null "$web_url$bundle"
 
 api_container="$("${compose[@]}" ps -q api)"
 worker_container="$("${compose[@]}" ps -q worker)"
@@ -47,6 +51,7 @@ dejavu_match="$("${compose[@]}" exec -T api fc-match 'DejaVu Sans:lang=ru')"
 [[ "$dejavu_match" == *'DejaVu Sans'* ]]
 filters="$("${compose[@]}" exec -T api ffmpeg -hide_banner -filters)"
 grep -Eq ' (ass|subtitles) ' <<< "$filters"
+"${compose[@]}" exec -T api /opt/clipyyy/.venv/bin/python -c 'import mediapipe'
 "${compose[@]}" exec -T api test -x /usr/local/bin/clipyyy
 test "$("${compose[@]}" exec -T api clipyyy --version | tr -d '\r')" = "clipyyy 0.1.0"
 "${compose[@]}" exec -T worker /opt/clipyyy/.venv/bin/python -I /app/deploy/clipyyy/transcribe.py --help >/dev/null
