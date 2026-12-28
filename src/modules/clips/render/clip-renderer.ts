@@ -1,5 +1,3 @@
-import type { SpeechRange } from '../captions/speech-ranges.js';
-
 import type { BannerKey, BannerRect } from '../composition/banner-settings.js';
 import type { InsertSettings } from '../composition/insert-settings.js';
 import type { InsertMap } from '../composition/insert-timing.js';
@@ -53,7 +51,6 @@ export type RenderRequest = Readonly<{
   background?: BackgroundRenderLayer;
   framing?: FramingMap;
   subtitlePath?: string;
-  dialogueRanges?: readonly SpeechRange[];
   banner?: BannerRenderLayer;
   insertion?: InsertRenderLayer;
   timeoutMs?: number;

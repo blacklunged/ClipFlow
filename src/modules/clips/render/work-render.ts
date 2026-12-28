@@ -44,10 +44,6 @@ import {
   BannerSettingsError,
   parseBannerSettings,
 } from '../composition/banner-settings.js';
-import {
-  buildSpeechRanges,
-  type SpeechRange,
-} from '../captions/speech-ranges.js';
 import { resolveBannerInterval } from '../composition/banner-timing.js';
 import {
   EditSpecValidationError,
@@ -95,7 +91,6 @@ export interface RenderParameters {
   startMs: number;
   endMs: number;
   profile: RenderProfileName;
-  sourceAudio?: 'dialogue';
   captions?: RenderCaptionReference;
   captionStyle?: ResolvedCaptionStyle;
   layout?: CompositionLayout;
@@ -227,7 +222,6 @@ function parseRequest(body: unknown) {
           'startMs',
           'endMs',
           'profile',
-          'sourceAudio',
           'captions',
           'captionStyle',
           'layout',
@@ -244,7 +238,6 @@ function parseRequest(body: unknown) {
     startMs,
     endMs,
     profile,
-    sourceAudio,
     captions: rawCaptions,
     captionStyle: rawCaptionStyle,
     layout: rawLayout,
@@ -253,8 +246,6 @@ function parseRequest(body: unknown) {
     insertion: rawInsertion,
     idempotencyKey,
   } = body as Record<string, unknown>;
-  if (sourceAudio !== undefined && sourceAudio !== 'dialogue')
-    throw new WorkRenderError('INVALID_REQUEST');
   if (typeof sourceArtifactId !== 'string' || !sourceArtifactId.trim())
     throw new WorkRenderError('INVALID_SOURCE');
   if (
@@ -346,7 +337,6 @@ function parseRequest(body: unknown) {
     startMs,
     endMs,
     profile: profileName,
-    ...(sourceAudio ? { sourceAudio } : {}),
     ...(captions ? { captions } : {}),
     ...(captionStyle ? { captionStyle } : {}),
     ...(layout ? { layout } : {}),
@@ -368,7 +358,6 @@ function assertSameParameters(
     previous.startMs !== requested.startMs ||
     previous.endMs !== requested.endMs ||
     previous.profile !== requested.profile ||
-    previous.sourceAudio !== requested.sourceAudio ||
     !sameCaptionReference(previous.captions, requested.captions) ||
     !sameCaptionStyle(previous.captionStyle, requested.captionStyle) ||
     !sameLayout(previous.layout, requested.layout) ||
@@ -1223,37 +1212,6 @@ export class WorkRenderService {
             : insertion
               ? insertionEditSpec(parameters, source, insertion, background)
               : basicEditSpec(parameters, source, background);
-          let dialogueRanges: SpeechRange[] | undefined;
-          if (parameters.sourceAudio === 'dialogue') {
-            if (captions && this.captions?.loadInsertCaptionSource) {
-              const { transcript, trustedWords } =
-                await this.captions.loadInsertCaptionSource(
-                  workId,
-                  actorId,
-                  captions.transcriptId,
-                  captions.revision,
-                );
-              if (transcript.audioArtifactId !== source.artifact.id) {
-                const links = await this.links.list(workId, actorId);
-                const sameSource = links.some(
-                  ({ artifact, link }) =>
-                    artifact.id === transcript.audioArtifactId &&
-                    link.origin === 'extractedAudio' &&
-                    link.metadata.sourceArtifactId === source.artifact.id &&
-                    link.metadata.sourceSha256 === source.artifact.sha256,
-                );
-                if (!sameSource)
-                  throw new TranscriptionError('SOURCE_NOT_FOUND', 'captions');
-              }
-              dialogueRanges = buildSpeechRanges(
-                transcript.segments,
-                trustedWords,
-                { startMs, endMs },
-              );
-            } else {
-              dialogueRanges = [];
-            }
-          }
           let timing: InsertRenderTiming | undefined;
           try {
             const observed = await this.renderer.render({
@@ -1266,7 +1224,6 @@ export class WorkRenderService {
               ...(parameters.framing ? { framing: parameters.framing } : {}),
               ...(background ? { background: background.layer } : {}),
               ...(subtitlePath ? { subtitlePath } : {}),
-              ...(dialogueRanges ? { dialogueRanges } : {}),
               ...(banner ? { banner: banner.layer } : {}),
               ...(insertion ? { insertion: insertion.layer } : {}),
               signal,
@@ -1320,9 +1277,7 @@ export class WorkRenderService {
               staged,
               metadata: {
                 ...parameters,
-                editSpec: dialogueRanges
-                  ? validateEditSpecSnapshot({ ...editSpec, dialogueRanges })
-                  : editSpec,
+                editSpec,
                 ...(assSha256 ? { assSha256 } : {}),
                 ...(banner ? { bannerInterval: banner.layer.interval } : {}),
                 ...(insertion

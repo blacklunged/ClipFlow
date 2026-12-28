@@ -59,7 +59,6 @@ interface BackgroundRenderPayload {
   startMs: number;
   endMs: number;
   profile: RenderProfileName;
-  sourceAudio?: 'dialogue';
   captions?: RenderParameters['captions'];
   captionStyle?: RenderParameters['captionStyle'];
   layout?: RenderParameters['layout'];
@@ -111,7 +110,6 @@ function parseRenderPayload(value: unknown): BackgroundRenderPayload {
   }
   if (
     payload.kind !== 'render' ||
-    (payload.sourceAudio !== undefined && payload.sourceAudio !== 'dialogue') ||
     typeof payload.sourceArtifactId !== 'string' ||
     !payload.sourceArtifactId.trim() ||
     typeof payload.startMs !== 'number' ||
@@ -170,7 +168,6 @@ function parseRenderPayload(value: unknown): BackgroundRenderPayload {
     startMs: payload.startMs,
     endMs: payload.endMs,
     profile,
-    ...(payload.sourceAudio ? { sourceAudio: payload.sourceAudio } : {}),
     ...(captions ? { captions } : {}),
     ...(captionStyle ? { captionStyle } : {}),
     ...(layout ? { layout } : {}),
@@ -382,7 +379,6 @@ export class BackgroundRenderHandler {
           startMs: request.startMs,
           endMs: request.endMs,
           profile: request.profile,
-          ...(request.sourceAudio ? { sourceAudio: request.sourceAudio } : {}),
           ...(request.captions ? { captions: request.captions } : {}),
           ...(request.captionStyle
             ? {

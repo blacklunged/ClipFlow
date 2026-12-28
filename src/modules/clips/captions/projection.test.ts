@@ -7,8 +7,6 @@ import {
   projectCaptionRangeWithWords,
 } from './projection.js';
 
-import { buildSpeechRanges } from './speech-ranges.js';
-
 const segments = [
   { startMs: 118_000, endMs: 121_000, text: 'Край начала' },
   { startMs: 130_000, endMs: 132_000, text: 'Середина' },
@@ -67,35 +65,4 @@ test('keeps trusted word times only for fully covered unedited cues', () => {
   assert.deepEqual(partial.cueWords[1], [
     { startMs: 9_500, endMs: 10_200, text: 'Середина' },
   ]);
-});
-
-test('source dialogue follows complete word timings and keeps a whole cue when words are incomplete', () => {
-  const cues = [
-    { startMs: 200, endMs: 2500, text: 'Один два' },
-    { startMs: 4000, endMs: 4600, text: 'Три четыре' },
-  ];
-  assert.deepEqual(
-    buildSpeechRanges(
-      cues,
-      [
-        {
-          cueIndex: 0,
-          words: [
-            { startMs: 250, endMs: 600, text: 'Один' },
-            { startMs: 2100, endMs: 2400, text: 'два' },
-          ],
-        },
-        {
-          cueIndex: 1,
-          words: [{ startMs: 4300, endMs: 4500, text: 'четыре' }],
-        },
-      ],
-      { startMs: 200, endMs: 4600 },
-    ),
-    [
-      { startMs: 200, endMs: 830 },
-      { startMs: 1950, endMs: 2630 },
-      { startMs: 3850, endMs: 4600 },
-    ],
-  );
 });

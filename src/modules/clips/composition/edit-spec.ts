@@ -138,26 +138,6 @@ export function validateEditSpecSnapshot(value: unknown): EditSpecSnapshot {
     output = outputEnd;
   }
   if (output !== duration) return fail('editSpec.timeMap');
-  if (spec.dialogueRanges !== undefined) {
-    if (!Array.isArray(spec.dialogueRanges))
-      return fail('editSpec.dialogueRanges');
-    const first = record(map[0], 'editSpec.timeMap.0');
-    const last = record(map.at(-1), 'editSpec.timeMap');
-    let previousEnd = ms(
-      first.sourceStartMs,
-      'editSpec.timeMap.0.sourceStartMs',
-    );
-    const sourceEnd = ms(last.sourceEndMs, 'editSpec.timeMap.sourceEndMs');
-    for (const [index, item] of spec.dialogueRanges.entries()) {
-      const field = `editSpec.dialogueRanges.${index}`;
-      const range = record(item, field);
-      const start = ms(range.startMs, `${field}.startMs`);
-      const end = ms(range.endMs, `${field}.endMs`);
-      if (start < previousEnd || end <= start || end > sourceEnd)
-        return fail(field);
-      previousEnd = end;
-    }
-  }
   if (!Array.isArray(spec.effects)) return fail('editSpec.effects');
   let hasBanner = false;
   let hasInsert = false;
