@@ -18,6 +18,7 @@ export interface CaptionStyleSettings {
   fontId: string;
   fontSize: number;
   wordHighlight: boolean;
+  splitLongCues?: boolean;
 }
 
 export interface ResolvedCaptionStyle extends CaptionStyleSettings {
@@ -88,6 +89,11 @@ export function resolveCaptionStyle(
     typeof input.wordHighlight !== 'boolean'
   )
     throw new CaptionFontError('CAPTION_FONT_UNKNOWN', 'wordHighlight');
+  if (
+    input?.splitLongCues !== undefined &&
+    typeof input.splitLongCues !== 'boolean'
+  )
+    throw new CaptionFontError('CAPTION_FONT_UNKNOWN', 'splitLongCues');
   const fontId = input?.fontId ?? DEFAULT_CAPTION_STYLE.fontId;
   const fontSize = input?.fontSize ?? DEFAULT_CAPTION_STYLE.fontSize;
   const wordHighlight =
@@ -99,6 +105,7 @@ export function resolveCaptionStyle(
     fontId: font.id,
     fontSize,
     wordHighlight,
+    ...(input?.splitLongCues ? { splitLongCues: true } : {}),
     family: font.family,
     version: font.version,
     sha256: font.sha256,
@@ -112,7 +119,8 @@ export function parseCaptionStyle(value: unknown): ResolvedCaptionStyle {
   const input = value as Record<string, unknown>;
   if (
     Object.keys(input).some(
-      (key) => !['fontId', 'fontSize', 'wordHighlight'].includes(key),
+      (key) =>
+        !['fontId', 'fontSize', 'wordHighlight', 'splitLongCues'].includes(key),
     )
   )
     throw new CaptionFontError('CAPTION_FONT_UNKNOWN', 'captionStyle');
@@ -129,7 +137,13 @@ export function parseCaptionStyle(value: unknown): ResolvedCaptionStyle {
     typeof input.wordHighlight !== 'boolean'
   )
     throw new CaptionFontError('CAPTION_FONT_UNKNOWN', 'wordHighlight');
+  if (
+    input.splitLongCues !== undefined &&
+    typeof input.splitLongCues !== 'boolean'
+  )
+    throw new CaptionFontError('CAPTION_FONT_UNKNOWN', 'splitLongCues');
   return resolveCaptionStyle({
+    splitLongCues: input.splitLongCues,
     fontId: input.fontId,
     fontSize: input.fontSize as number,
     ...(input.wordHighlight === undefined
@@ -144,7 +158,13 @@ export function parseResolvedCaptionStyle(
   if (value === null || typeof value !== 'object' || Array.isArray(value))
     throw new CaptionFontError('CAPTION_FONT_UNKNOWN', 'captionStyle');
   const input = value as Record<string, unknown>;
+  if (
+    input.splitLongCues !== undefined &&
+    typeof input.splitLongCues !== 'boolean'
+  )
+    throw new CaptionFontError('CAPTION_FONT_UNKNOWN', 'splitLongCues');
   const style = resolveCaptionStyle({
+    splitLongCues: input.splitLongCues,
     fontId: typeof input.fontId === 'string' ? input.fontId : undefined,
     fontSize: typeof input.fontSize === 'number' ? input.fontSize : undefined,
     wordHighlight:
@@ -167,6 +187,7 @@ export function isDefaultCaptionStyle(style: ResolvedCaptionStyle): boolean {
   return (
     style.fontId === DEFAULT_CAPTION_STYLE.fontId &&
     style.fontSize === DEFAULT_CAPTION_STYLE.fontSize &&
-    !style.wordHighlight
+    !style.wordHighlight &&
+    !style.splitLongCues
   );
 }
