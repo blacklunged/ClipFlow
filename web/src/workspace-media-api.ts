@@ -1,4 +1,4 @@
-import type { ClipFlowApi, UploadRole } from './api.js';
+import type { ClipFlowApi, UploadRole, UploadSessionView } from './api.js';
 
 export type CatalogKind = 'source' | 'material';
 export type MaterialRole =
@@ -39,11 +39,102 @@ export interface MediaCatalogQuery {
   sort?: 'recent' | 'oldest';
 }
 
+export interface WorkspaceRunSummary {
+  id: string;
+  sourceArtifactId: string;
+  sourceWorkId: string;
+  presetName: string;
+  status: string;
+  createdAt: string;
+  sceneCount: number | null;
+}
+
 export interface LinkMediaInput {
   role?: 'video' | 'audio' | 'image' | 'clip';
   filename?: string;
   catalogKind?: CatalogKind;
   materialRole?: MaterialRole;
+}
+
+export interface PersistedUploadDraft {
+  workId: string;
+  filename: string;
+  sizeBytes: number;
+  lastModified: number;
+  role: UploadRole;
+  catalogKind: CatalogKind;
+  materialRole: MaterialRole;
+  session?: UploadSessionView;
+}
+
+const UPLOAD_DRAFTS_KEY = 'clipflow.media.upload-drafts.v1';
+
+export function readUploadDrafts(): PersistedUploadDraft[] {
+  if (typeof localStorage === 'undefined') return [];
+  try {
+    const parsed: unknown = JSON.parse(
+      localStorage.getItem(UPLOAD_DRAFTS_KEY) ?? '[]',
+    );
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is PersistedUploadDraft =>
+        item !== null &&
+        typeof item === 'object' &&
+        typeof item.workId === 'string' &&
+        typeof item.filename === 'string' &&
+        Number.isSafeInteger(item.sizeBytes) &&
+        Number.isSafeInteger(item.lastModified) &&
+        (item.catalogKind === 'source' || item.catalogKind === 'material') &&
+        (item.role === 'video' ||
+          item.role === 'audio' ||
+          item.role === 'image') &&
+        (item.materialRole === 'background' ||
+          item.materialRole === 'banner' ||
+          item.materialRole === 'midroll' ||
+          item.materialRole === 'audio' ||
+          item.materialRole === 'other'),
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function saveUploadDraft(draft: PersistedUploadDraft): void {
+  if (typeof localStorage === 'undefined') return;
+  const drafts = readUploadDrafts();
+  const index = drafts.findIndex(
+    (item) =>
+      item.workId === draft.workId &&
+      item.filename === draft.filename &&
+      item.sizeBytes === draft.sizeBytes &&
+      item.lastModified === draft.lastModified,
+  );
+  if (index < 0) drafts.push(draft);
+  else drafts[index] = draft;
+  localStorage.setItem(UPLOAD_DRAFTS_KEY, JSON.stringify(drafts));
+}
+
+export function removeUploadDraft(
+  workId: string,
+  filename: string,
+  sizeBytes: number,
+  lastModified?: number,
+): void {
+  if (typeof localStorage === 'undefined') return;
+  localStorage.setItem(
+    UPLOAD_DRAFTS_KEY,
+    JSON.stringify(
+      readUploadDrafts().filter(
+        (draft) =>
+          !(
+            draft.workId === workId &&
+            draft.filename === filename &&
+            draft.sizeBytes === sizeBytes &&
+            (lastModified === undefined || draft.lastModified === lastModified)
+          ),
+      ),
+    ),
+  );
 }
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
@@ -89,6 +180,28 @@ export function getMediaCatalogEntry(
   return requestJson(`/media/${encodeURIComponent(artifactId)}`, { signal });
 }
 
+export async function listWorkspaceRuns(
+  signal?: AbortSignal,
+): Promise<WorkspaceRunSummary[]> {
+  const value = await requestJson<{ items?: unknown }>('/workspace/runs', {
+    signal,
+  });
+  if (!Array.isArray(value.items))
+    throw new Error('Сервер не вернул историю запусков.');
+  return value.items.filter(
+    (item): item is WorkspaceRunSummary =>
+      item !== null &&
+      typeof item === 'object' &&
+      typeof item.id === 'string' &&
+      typeof item.sourceArtifactId === 'string' &&
+      typeof item.sourceWorkId === 'string' &&
+      typeof item.presetName === 'string' &&
+      typeof item.status === 'string' &&
+      typeof item.createdAt === 'string' &&
+      (item.sceneCount === null || Number.isSafeInteger(item.sceneCount)),
+  );
+}
+
 export function linkMediaToWork(
   workId: string,
   artifactId: string,
@@ -109,26 +222,8 @@ export function linkMediaToWork(
 }
 
 export async function loadMediaThumbnail(
-  api: ClipFlowApi,
   entry: MediaCatalogEntry,
-  csrfToken: string,
 ): Promise<string> {
-  if (entry.catalogKind === 'source') {
-    const [thumbnail] = await api.createPreviewThumbnails(
-      entry.link.workId,
-      {
-        sourceArtifactId: entry.artifact.id,
-        positionsMs: [0],
-      },
-      csrfToken,
-    );
-    if (!thumbnail) throw new Error('Миниатюра недоступна.');
-    const preview = await api.getPreviewContent(
-      entry.link.workId,
-      thumbnail.contentUrl,
-    );
-    return URL.createObjectURL(preview);
-  }
   const response = await fetch(entry.thumbnailUrl, { credentials: 'include' });
   if (!response.ok) throw new Error('Миниатюра недоступна.');
   return URL.createObjectURL(await response.blob());
@@ -142,6 +237,10 @@ export async function uploadCatalogMedia(
   materialRole: MaterialRole,
   csrfToken: string,
   onProgress?: (percent: number) => void,
+  options: {
+    session?: UploadSessionView;
+    onSession?: (session: UploadSessionView) => void;
+  } = {},
 ): Promise<MediaCatalogEntry> {
   const role: UploadRole = file.type.startsWith('audio/')
     ? 'audio'
@@ -149,6 +248,8 @@ export async function uploadCatalogMedia(
       ? 'image'
       : 'video';
   const completed = await api.uploadFile(workId, file, role, csrfToken, {
+    ...(options.session ? { session: options.session } : {}),
+    onSession: options.onSession,
     onProgress: (session) => {
       if (session.sizeBytes > 0)
         onProgress?.(

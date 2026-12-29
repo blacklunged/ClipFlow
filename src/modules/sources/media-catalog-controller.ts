@@ -1,4 +1,4 @@
-import type { IncomingMessage } from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
   BadRequestException,
   Body,
@@ -11,6 +11,7 @@ import {
   Post,
   Query,
   Req,
+  Res,
 } from '@nestjs/common';
 import type { OperatorSession } from '../access/session.js';
 import {
@@ -19,6 +20,10 @@ import {
   type MediaCatalogKind,
   type MediaCatalogService,
 } from './media-catalog.js';
+import {
+  MediaThumbnailError,
+  type MediaThumbnailService,
+} from './media-thumbnail.js';
 import type { MediaRole } from './work-artifacts.js';
 
 const kinds = new Set<MediaCatalogKind>(['source', 'material']);
@@ -144,6 +149,57 @@ export class WorkMediaLinkController {
       if (error instanceof MediaCatalogError)
         throw new NotFoundException(error.code);
       throw error;
+    }
+  }
+}
+
+@Controller('api/v1/media')
+export class MediaThumbnailController {
+  constructor(
+    @Inject('SESSION') private readonly session: OperatorSession,
+    @Inject('MEDIA_THUMBNAILS')
+    private readonly thumbnails: MediaThumbnailService,
+  ) {}
+
+  @Get(':artifactId/thumbnail')
+  async get(
+    @Req() request: IncomingMessage,
+    @Param('artifactId') artifactId: string,
+    @Res() response: ServerResponse,
+  ): Promise<void> {
+    const { actorId } = this.session.require(request);
+    const abort = new AbortController();
+    const onClose = () => {
+      if (!response.writableEnded) abort.abort();
+    };
+    response.once('close', onClose);
+    try {
+      const thumbnail = await this.thumbnails.get(
+        actorId,
+        artifactId,
+        abort.signal,
+      );
+      response.setHeader('Content-Type', thumbnail.mediaType);
+      response.setHeader('Content-Length', thumbnail.bytes.byteLength);
+      response.setHeader(
+        'Content-Disposition',
+        'inline; filename="thumbnail.jpg"',
+      );
+      response.setHeader('X-Content-Type-Options', 'nosniff');
+      response.setHeader('Cache-Control', 'private, max-age=900');
+      response.setHeader('ETag', thumbnail.etag);
+      response.end(thumbnail.bytes);
+    } catch (error) {
+      if (
+        error instanceof MediaThumbnailError &&
+        error.code === 'MEDIA_NOT_FOUND'
+      )
+        throw new NotFoundException();
+      if (error instanceof MediaThumbnailError)
+        throw new NotFoundException(error.code);
+      throw error;
+    } finally {
+      response.off('close', onClose);
     }
   }
 }

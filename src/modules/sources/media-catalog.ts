@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Sql } from 'postgres';
+import type { AcceptedObject } from './accepted-object.js';
 import type { ArtifactWithLink, MediaRole } from './work-artifacts.js';
 
 export type MediaCatalogKind = 'source' | 'material';
@@ -119,9 +120,12 @@ const selectCatalog = (sql: Sql) => sql`
     a.media_type as "mediaType",
     coalesce(wa.metadata->>'catalogKind', 'source') as "catalogKind",
     wa.metadata->>'materialRole' as "materialRole",
-    coalesce((wa.metadata->>'durationMs')::integer, null) as "durationMs",
-    coalesce((wa.metadata->>'width')::integer, null) as width,
-    coalesce((wa.metadata->>'height')::integer, null) as height,
+    case when coalesce(wa.metadata->>'durationMs', wa.metadata #>> '{probe,durationMs}') ~ '^[0-9]+$'
+      then coalesce(wa.metadata->>'durationMs', wa.metadata #>> '{probe,durationMs}')::integer end as "durationMs",
+    case when coalesce(wa.metadata->>'width', wa.metadata #>> '{probe,streams,0,width}') ~ '^[0-9]+$'
+      then coalesce(wa.metadata->>'width', wa.metadata #>> '{probe,streams,0,width}')::integer end as width,
+    case when coalesce(wa.metadata->>'height', wa.metadata #>> '{probe,streams,0,height}') ~ '^[0-9]+$'
+      then coalesce(wa.metadata->>'height', wa.metadata #>> '{probe,streams,0,height}')::integer end as height,
     coalesce(array_agg(distinct t.value) filter (where t.value is not null), '{}') as tags
   from work_artifacts wa
   join works w on w.id = wa.work_id
@@ -169,6 +173,80 @@ export class MediaCatalogService {
       limit 1
     `;
     return rows[0] ? fromRow(rows[0]) : null;
+  }
+
+  async getStoredMedia(
+    actorId: string,
+    artifactId: string,
+  ): Promise<{
+    artifact: AcceptedObject;
+    link: ArtifactWithLink['link'];
+  } | null> {
+    const rows = await this.sql<
+      {
+        id: string;
+        workId: string;
+        artifactId: string;
+        role: MediaRole;
+        origin: ArtifactWithLink['link']['origin'];
+        originRef: string | null;
+        filename: string;
+        actorId: string;
+        metadata: Record<string, unknown>;
+        createdAt: Date | string;
+        storageKey: string;
+        backend: 'local' | 's3';
+        versionId: string | null;
+        etag: string | null;
+        sizeBytes: number;
+        sha256: string;
+        kind: string;
+        mediaType: string;
+      }[]
+    >`
+      select wa.id, wa.work_id as "workId", wa.artifact_id as "artifactId",
+        wa.role, wa.origin, wa.origin_ref as "originRef", wa.filename,
+        wa.actor_id as "actorId", wa.metadata, wa.created_at as "createdAt",
+        a.storage_key as "storageKey", a.storage_backend as backend,
+        a.storage_version as "versionId", a.storage_etag as etag,
+        a.size_bytes as "sizeBytes", a.sha256, a.kind, a.media_type as "mediaType"
+      from work_artifacts wa
+      join works w on w.id = wa.work_id
+      join artifacts a on a.id = wa.artifact_id
+      where wa.artifact_id = ${artifactId} and w.owner_id = ${actorId}
+      order by wa.created_at desc, wa.id desc limit 1
+    `;
+    const row = rows[0];
+    if (!row) return null;
+    const createdAt =
+      row.createdAt instanceof Date
+        ? row.createdAt.toISOString()
+        : new Date(row.createdAt).toISOString();
+    return {
+      artifact: {
+        id: row.artifactId,
+        storageKey: row.storageKey,
+        backend: row.backend,
+        versionId: row.versionId,
+        etag: row.etag,
+        sizeBytes: Number(row.sizeBytes),
+        sha256: row.sha256,
+        kind: row.kind,
+        mediaType: row.mediaType,
+      },
+      link: {
+        id: row.id,
+        workId: row.workId,
+        artifactId: row.artifactId,
+        role: row.role,
+        origin: row.origin,
+        originRef: row.originRef,
+        filename: row.filename,
+        actorId: row.actorId,
+        metadata: row.metadata,
+        createdAt,
+      },
+    };
   }
 
   async linkToWork(input: LinkMediaInput): Promise<ArtifactWithLink> {

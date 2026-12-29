@@ -4,10 +4,16 @@ import {
   type CatalogKind,
   getMediaCatalogEntry,
   listMediaCatalog,
+  listWorkspaceRuns,
   loadMediaThumbnail,
   type MaterialRole,
   type MediaCatalogEntry,
+  type PersistedUploadDraft,
+  readUploadDrafts,
+  removeUploadDraft,
+  saveUploadDraft,
   uploadCatalogMedia,
+  type WorkspaceRunSummary,
 } from './workspace-media-api.js';
 
 export interface MediaPageProps {
@@ -40,25 +46,32 @@ function formatDuration(durationMs: number | null): string {
   return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
 }
 
-function mediaStatus(entry: MediaCatalogEntry): string {
-  const state = entry.link.metadata.pipelineStatus;
-  if (typeof state === 'string') {
-    if (state === 'running' || state === 'queued') return 'Идёт разметка';
-    if (state === 'completed' || state === 'succeeded') return 'Размечен';
-    if (state === 'failed') return 'Ошибка разметки';
-  }
-  return 'Загружен';
+function runStatusLabel(status: string): string {
+  const labels: Record<string, string> = {
+    pending: 'Ожидает запуска',
+    queued: 'В очереди',
+    running: 'Идёт разметка',
+    waiting_manual: 'Ожидает решения',
+    waiting_review: 'Ожидает проверки',
+    succeeded: 'Размечен',
+    failed: 'Ошибка разметки',
+    cancelled: 'Отменён',
+    skipped: 'Пропущен',
+  };
+  return labels[status] ?? status;
 }
 
-function Thumbnail({
-  api,
-  entry,
-  csrfToken,
-}: {
-  api: ClipFlowApi;
-  entry: MediaCatalogEntry;
-  csrfToken: string;
-}) {
+function mediaStatus(
+  entry: MediaCatalogEntry,
+  runs: readonly WorkspaceRunSummary[],
+): string {
+  const latest = runs
+    .filter((run) => run.sourceArtifactId === entry.artifact.id)
+    .sort((left, right) => right.createdAt.localeCompare(left.createdAt))[0];
+  return latest ? runStatusLabel(latest.status) : 'Загружен';
+}
+
+function Thumbnail({ entry }: { entry: MediaCatalogEntry }) {
   const element = useRef<HTMLDivElement>(null);
   const [url, setUrl] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
@@ -71,7 +84,7 @@ function Thumbnail({
       (records) => {
         if (!records.some((record) => record.isIntersecting)) return;
         observer.disconnect();
-        void loadMediaThumbnail(api, entry, csrfToken)
+        void loadMediaThumbnail(entry)
           .then((value) => {
             objectUrl = value;
             if (active) setUrl(value);
@@ -88,7 +101,7 @@ function Thumbnail({
       observer.disconnect();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [api, csrfToken, entry]);
+  }, [entry]);
   return (
     <div ref={element} className="workspace-media-thumb">
       {url ? (
@@ -123,7 +136,13 @@ function UploadDialog({
   onUploaded: () => void;
 }) {
   const [files, setFiles] = useState<
-    Array<{ file: File; progress: number; state: string }>
+    Array<{
+      file: File;
+      progress: number;
+      state: string;
+      workId?: string;
+      session?: PersistedUploadDraft['session'];
+    }>
   >([]);
   const [role, setRole] = useState<MaterialRole>('background');
   const [busy, setBusy] = useState(false);
@@ -131,35 +150,84 @@ function UploadDialog({
   const inputRef = useRef<HTMLInputElement>(null);
   const addFiles = (selected: FileList | null) => {
     if (!selected) return;
+    const drafts = readUploadDrafts();
     setFiles((current) => [
       ...current,
-      ...Array.from(selected).map((file) => ({
-        file,
-        progress: 0,
-        state: 'Ожидает загрузки',
-      })),
+      ...Array.from(selected)
+        .filter(
+          (file) =>
+            !current.some(
+              (item) =>
+                item.file.name === file.name &&
+                item.file.size === file.size &&
+                item.file.lastModified === file.lastModified,
+            ),
+        )
+        .map((file) => {
+          const draft = drafts.find(
+            (item) =>
+              item.filename === file.name &&
+              item.sizeBytes === file.size &&
+              item.lastModified === file.lastModified &&
+              item.catalogKind === kind,
+          );
+          return {
+            file,
+            progress: draft?.session
+              ? Math.round(
+                  (draft.session.receivedBytes /
+                    Math.max(1, draft.session.sizeBytes)) *
+                    100,
+                )
+              : 0,
+            state: draft ? 'Можно продолжить загрузку' : 'Ожидает загрузки',
+            ...(draft ? { workId: draft.workId, session: draft.session } : {}),
+          };
+        }),
     ]);
   };
   const upload = async () => {
     if (!files.length) return;
-    if (!workId) {
-      setError('Для загрузки выберите работу, к которой будет привязан файл.');
-      return;
-    }
     setBusy(true);
     setError(null);
+    let hasFailure = false;
     for (let index = 0; index < files.length; index += 1) {
       const current = files[index];
       if (current.state === 'Загружен') continue;
+      const fileRole: UploadRole = current.file.type.startsWith('audio/')
+        ? 'audio'
+        : current.file.type.startsWith('image/')
+          ? 'image'
+          : 'video';
       setFiles((items) =>
         items.map((item, at) =>
           at === index ? { ...item, state: 'Загрузка' } : item,
         ),
       );
       try {
+        let destinationWorkId = current.workId ?? workId;
+        if (!destinationWorkId) {
+          const created = await api.createWork(current.file.name, csrfToken);
+          destinationWorkId = created.id;
+          setFiles((items) =>
+            items.map((item, at) =>
+              at === index ? { ...item, workId: created.id } : item,
+            ),
+          );
+          saveUploadDraft({
+            workId: created.id,
+            filename: current.file.name,
+            sizeBytes: current.file.size,
+            lastModified: current.file.lastModified,
+            role: fileRole,
+            catalogKind: kind,
+            materialRole: role,
+            ...(current.session ? { session: current.session } : {}),
+          });
+        }
         await uploadCatalogMedia(
           api,
-          workId,
+          destinationWorkId,
           current.file,
           kind,
           role,
@@ -171,6 +239,32 @@ function UploadDialog({
               ),
             );
           },
+          {
+            ...(current.session ? { session: current.session } : {}),
+            onSession: (session) => {
+              setFiles((items) =>
+                items.map((item, at) =>
+                  at === index ? { ...item, session } : item,
+                ),
+              );
+              saveUploadDraft({
+                workId: destinationWorkId,
+                filename: current.file.name,
+                sizeBytes: current.file.size,
+                lastModified: current.file.lastModified,
+                role: fileRole,
+                catalogKind: kind,
+                materialRole: role,
+                session,
+              });
+            },
+          },
+        );
+        removeUploadDraft(
+          destinationWorkId,
+          current.file.name,
+          current.file.size,
+          current.file.lastModified,
         );
         setFiles((items) =>
           items.map((item, at) =>
@@ -178,6 +272,7 @@ function UploadDialog({
           ),
         );
       } catch (reason) {
+        hasFailure = true;
         setFiles((items) =>
           items.map((item, at) =>
             at === index ? { ...item, state: 'Ошибка' } : item,
@@ -187,7 +282,7 @@ function UploadDialog({
       }
     }
     setBusy(false);
-    onUploaded();
+    if (!hasFailure) onUploaded();
   };
   return (
     <div
@@ -219,7 +314,10 @@ function UploadDialog({
         type="file"
         multiple
         hidden
-        onChange={(event) => addFiles(event.currentTarget.files)}
+        onChange={(event) => {
+          addFiles(event.currentTarget.files);
+          event.currentTarget.value = '';
+        }}
       />
       {kind === 'material' && (
         <label>
@@ -237,13 +335,18 @@ function UploadDialog({
         </label>
       )}
       <ul className="workspace-grid">
-        {files.map(({ file, progress, state }) => (
+        {files.map(({ file, progress, state, workId: uploadWorkId }) => (
           <li
             className="workspace-card"
             key={`${file.name}-${file.lastModified}-${file.size}`}
           >
             {file.name} · {Math.ceil(file.size / 1024)} КБ{' '}
             <progress value={progress} max={100} /> <span>{state}</span>
+            {uploadWorkId && (
+              <a href={`/works/${encodeURIComponent(uploadWorkId)}`}>
+                Открыть работу
+              </a>
+            )}
           </li>
         ))}
       </ul>
@@ -275,6 +378,9 @@ export function MediaPage({ api, csrfToken, id, tab }: MediaPageProps) {
   const [error, setError] = useState<string | null>(null);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [detail, setDetail] = useState<MediaCatalogEntry | null>(null);
+  const [workspaceRuns, setWorkspaceRuns] = useState<WorkspaceRunSummary[]>([]);
+  const [runsLoading, setRunsLoading] = useState(false);
+  const [runsError, setRunsError] = useState<string | null>(null);
   const [refresh, setRefresh] = useState(0);
   useEffect(() => {
     setKind(tab === 'materials' ? 'material' : 'source');
@@ -307,6 +413,24 @@ export function MediaPage({ api, csrfToken, id, tab }: MediaPageProps) {
       .catch((reason) => setError(errorText(reason)));
     return () => controller.abort();
   }, [id, refresh]);
+  useEffect(() => {
+    const controller = new AbortController();
+    setRunsLoading(true);
+    setRunsError(null);
+    void listWorkspaceRuns(controller.signal)
+      .then(setWorkspaceRuns)
+      .catch((reason) => {
+        if (!controller.signal.aborted) setRunsError(errorText(reason));
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setRunsLoading(false);
+      });
+    return () => controller.abort();
+  }, [refresh]);
+  const detailRuns = useMemo(
+    () => workspaceRuns.filter((run) => run.sourceArtifactId === id),
+    [id, workspaceRuns],
+  );
   const selectedIds = useMemo(() => [...selected], [selected]);
   const toggleSelected = (artifactId: string) => {
     setSelected((current) => {
@@ -361,7 +485,26 @@ export function MediaPage({ api, csrfToken, id, tab }: MediaPageProps) {
         </div>
         <section className="workspace-panel">
           <h2>История разметок</h2>
-          <p>История запусков появится после подключения каталога разметок.</p>
+          {runsLoading ? (
+            <p role="status">Загрузка истории…</p>
+          ) : runsError ? (
+            <p role="alert">{runsError}</p>
+          ) : detailRuns.length === 0 ? (
+            <p>Для этого исходника запусков пока нет.</p>
+          ) : (
+            <ul className="workspace-grid">
+              {detailRuns.map((run) => (
+                <li className="workspace-card" key={run.id}>
+                  <a href={`/queue/${encodeURIComponent(run.id)}`}>
+                    {run.presetName}
+                  </a>
+                  <p>{runStatusLabel(run.status)}</p>
+                  <p>{new Date(run.createdAt).toLocaleString('ru-RU')}</p>
+                  {run.sceneCount !== null && <p>Сцен: {run.sceneCount}</p>}
+                </li>
+              ))}
+            </ul>
+          )}
         </section>
       </main>
     );
@@ -492,13 +635,13 @@ export function MediaPage({ api, csrfToken, id, tab }: MediaPageProps) {
                 href={`/media/${encodeURIComponent(entry.artifact.id)}`}
                 className="workspace-media-card-link"
               >
-                <Thumbnail api={api} entry={entry} csrfToken={csrfToken} />
+                <Thumbnail entry={entry} />
                 <h2>{entry.link.filename}</h2>
               </a>
               <p>
                 {entry.catalogKind === 'material'
                   ? (entry.materialRole ?? 'Материал')
-                  : mediaStatus(entry)}
+                  : mediaStatus(entry, workspaceRuns)}
               </p>
               <div className="workspace-actions">
                 {entry.catalogKind === 'source' ? (
@@ -581,21 +724,60 @@ export function MaterialPicker({
         ? 'image'
         : 'video';
     try {
-      if (workId) {
+      if (onUpload) {
+        await onUpload(file, uploadRole);
+      } else {
+        const draft = readUploadDrafts().find(
+          (item) =>
+            item.filename === file.name &&
+            item.sizeBytes === file.size &&
+            item.lastModified === file.lastModified &&
+            item.catalogKind === 'material',
+        );
+        const destinationWorkId =
+          workId ??
+          draft?.workId ??
+          (await api.createWork(`Материал: ${file.name}`, csrfToken)).id;
+        saveUploadDraft({
+          workId: destinationWorkId,
+          filename: file.name,
+          sizeBytes: file.size,
+          lastModified: file.lastModified,
+          role: uploadRole,
+          catalogKind: 'material',
+          materialRole: materialRole ?? 'other',
+          ...(draft?.session ? { session: draft.session } : {}),
+        });
         const entry = await uploadCatalogMedia(
           api,
-          workId,
+          destinationWorkId,
           file,
           'material',
           materialRole ?? 'other',
           csrfToken,
           setUploadProgress,
+          {
+            ...(draft?.session ? { session: draft.session } : {}),
+            onSession: (session) =>
+              saveUploadDraft({
+                workId: destinationWorkId,
+                filename: file.name,
+                sizeBytes: file.size,
+                lastModified: file.lastModified,
+                role: uploadRole,
+                catalogKind: 'material',
+                materialRole: materialRole ?? 'other',
+                session,
+              }),
+          },
+        );
+        removeUploadDraft(
+          destinationWorkId,
+          file.name,
+          file.size,
+          file.lastModified,
         );
         onChange(entry);
-      } else if (onUpload) {
-        await onUpload(file, uploadRole);
-      } else {
-        throw new Error('Для загрузки материала нужна работа назначения.');
       }
       refresh();
     } catch (reason) {
@@ -614,20 +796,17 @@ export function MaterialPicker({
             onChange={(event) => setQuery(event.target.value)}
           />
         </label>
-        {workId || onUpload ? (
-          <label className="workspace-button">
-            Загрузить материал
-            <input
-              type="file"
-              hidden
-              onChange={(event) =>
-                void uploadOne(event.currentTarget.files?.[0])
-              }
-            />
-          </label>
-        ) : (
-          <a href="/media/materials">Загрузить материал через медиатеку</a>
-        )}
+        <label className="workspace-button">
+          Загрузить материал
+          <input
+            type="file"
+            hidden
+            onChange={(event) => {
+              void uploadOne(event.currentTarget.files?.[0]);
+              event.currentTarget.value = '';
+            }}
+          />
+        </label>
       </div>
       {uploadProgress !== null && (
         <label>
@@ -652,7 +831,7 @@ export function MaterialPicker({
                 onChange(value === entry.artifact.id ? null : entry)
               }
             >
-              <Thumbnail api={api} entry={entry} csrfToken={csrfToken} />
+              <Thumbnail entry={entry} />
               <span>
                 {entry.materialRole ?? 'Материал'} · {entry.link.filename}
               </span>
