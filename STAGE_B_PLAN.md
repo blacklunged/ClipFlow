@@ -421,7 +421,52 @@ Production object storage и VPS выбираются по измерениям 
 
 HTTP-запросы не принимают произвольные FFmpeg-команды, локальные пути, bucket и credentials YouTube. Длительные действия возвращают устойчивый ID, по которому клиент может восстановить состояние после закрытия вкладки.
 
-## 11. Источники
+## 11. Выполнение
+
+Состояние на ветке `feature/stage-b/implementation`. Базовый `pnpm quality` и полный `bash test/e2e/integration.sh` прошли на итоговом дереве. В integration входят PostgreSQL, Redis, MinIO-backed Artifacts, реальные FFmpeg audio-mix тесты, API catalog/direct/UGC и проверки OAuth/upload/scheduler/reconciliation SQL. Push не выполнялся.
+
+| ID | Статус | Подтверждение и граница |
+|---|---|---|
+| B01.01 | принята | `38a1ae3`, `ObjectRef`/`ObjectStorage`, contract tests |
+| B01.02 | принята | `38a1ae3`, S3 adapter, multipart/range/version и fake S3 tests |
+| B01.03 | принята | `92eef03`, API/worker используют S3, MinIO integration и legacy-local routing проверены |
+| B01.04 | частично | `507e398`, локальный MinIO-перенос и rollback проверены; production backup/окно ожидают внешнего окружения |
+| B01.05 | частично | `4ee490b`, stale cleanup, disk reserve и metrics есть; release после каждой операции ещё не подключён ко всем consumers |
+| B02.01 | принята | `07df5a2`, `c91ada3`, `eae6fe6`, tags domain, SQL и API |
+| B02.02 | принята | `07df5a2`, code registry четырёх versioned processing preset |
+| B02.03 | принята | `07df5a2`, `c91ada3`, `eae6fe6`, immutable RenderPreset, copy и API |
+| B02.04 | частично | `07df5a2`, AudioMixSpec validation; точный loudness/ducking profile ждёт контрольных записей |
+| B02.05 | частично | `ab5c86a`, реальный FFmpeg mix test прошёл; временный WAV не подключён к финальному AAC render worker |
+| B02.06 | частично | `07df5a2`, `c91ada3`, `eae6fe6`, RenderBatch/SQL/API и idempotency есть; создание PipelineRun и dispatch worker не подключены |
+| B03.01 | принята | `0f65e0e`, `8c2021e`, versioned pass-through profile и test fixtures |
+| B03.02 | принята | `8c2021e`, API создаёт direct ClipVersion без нового MP4; MinIO integration прошёл |
+| B03.03 | принята | `26d65c5`, incompatibility возвращает render alternatives, обычный render path сохранён |
+| B04.01 | принята | `612a30c`, candidate provenance, pause policy и три fixture |
+| B04.02 | частично | `612a30c`, cache identity domain; adapter выбора и paid snapshot wiring ещё открыты |
+| B04.03 | частично | Доменный dedupe есть; SQL-сохранение решений и API ещё не подключены |
+| B04.04 | частично | Standup policy и fixtures готовы; live quality review ждёт подтверждения |
+| B04.05 | частично | Reality policy и synthetic tests готовы; реальное шоу и просмотр оператором открыты |
+| B04.06 | частично | Series policy и synthetic tests готовы; реальный сериал и просмотр открыты |
+| B04.07 | частично | Pause-aware candidate и render/audio contracts готовы; полное применение к candidate pipeline не подключено |
+| B05.01 | принята | `6b07f4e`, официальный контракт с датой и источниками |
+| B05.02 | принята | `e9507e7`, `f218ed4`, SQL и domain Publication/Schedule/Attempt/Event/Override |
+| B05.03 | частично | `755ea6b`, fake OAuth, AES-GCM и SQL готовы; HTTP/DI и live OAuth не подключены |
+| B05.04 | частично | `f546292`, resumable adapter/fake и SQL sessions готовы; worker wiring и live upload не подключены |
+| B05.05 | частично | `e0a8361`, scheduler/quota/lease SQL и tests готовы; worker loop и API не подключены |
+| B05.06 | частично | `6545ba9`, reconciliation/channel-stop service и SQL готовы; production worker wiring открыт |
+| B05.07 | частично | `fc39b3a`, metric windows/immutable policy и published_at есть; SQL snapshots и provider wiring не подключены |
+| B05.08 | заблокирована | Нужны разрешение на публикацию, Google Cloud project, канал, callback origin и VPS |
+| B05.09 | заблокирована | Нужны 3-4 канала, production egress и согласованный пилот 7-14 дней |
+| B06.01 | не начата | Зависит от B02.06, B04.03 и сохранённого каталога materials |
+| B06.02 | частично | Библиотека версий/QC/approval уже существует, но stage-B unified review API ещё не собран |
+| B06.03 | не начата | Зависит от B06.02 и подключённого scheduler/account/publication API |
+| B06.04 | не начата | Зависит от B06.03; auto-approval всё равно требует измерений после пилота |
+| B06.05 | не начата | Нужны подключённые artifacts/publication и выбранный backup provider/RPO |
+| B06.06 | не начата | Интеграционная точка после B01-B06 |
+
+**Фактический статус Stage B:** `PARTIAL`. Кодовая основа S3, каталога пресетов, direct pipeline, audio mix, рецептов, OAuth/upload/scheduler/reconciliation контура собрана и проходит локальные проверки. Stage B нельзя закрыть без worker/API wiring незавершённых карточек, B04/B06 интеграции и реального B05.08-B05.09 пилота.
+
+## 12. Источники
 
 - [Мультиканальная публикация Shorts в YouTube](docs/research/deep/13-multi-account-youtube-shorts-publishing.md).
 - [Архитектурная карта ClipFlow](docs/ARCHITECTURE.md).
