@@ -75,6 +75,7 @@ SQL
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0020_clip_version_history.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0021_clip_candidates.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0022_object_ref_columns.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0023_publications.sql
 docker exec "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow -Atqc \
   "SELECT (snapshot->'version'->>'id') || ':' || snapshot_version || ':' || char_length(input_fingerprint::text) FROM clip_versions WHERE id='legacy-a13-version'" \
   | grep -qx 'legacy-a13-version:1:64'
@@ -90,6 +91,7 @@ docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d cl
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0015.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0021.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0022.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0023.sql
 db_host="$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${project}-postgres-1")"
 minio_host="$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${project}-minio-1")"
 database_url="postgres://clipflow:local-example-only-change-me@${db_host}:5432/clipflow"

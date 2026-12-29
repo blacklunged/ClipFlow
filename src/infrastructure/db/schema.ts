@@ -2,8 +2,10 @@ import { sql } from 'drizzle-orm';
 import {
   type AnyPgColumn,
   bigint,
+  boolean,
   char,
   check,
+  foreignKey,
   index,
   integer,
   jsonb,
@@ -755,6 +757,345 @@ export const recognitionOperations = pgTable(
     check(
       'recognition_operations_reconciled_time_valid',
       sql`(${table.reconciliationStatus} IN ('completed', 'no_charge') AND ${table.reconciledAt} IS NOT NULL) OR (${table.reconciliationStatus} IN ('not_required', 'pending') AND ${table.reconciledAt} IS NULL)`,
+    ),
+  ],
+);
+
+// B05.02 publication model. The source of truth is migrations/0023_publications.sql.
+// clip_version_id references clip_versions(id) in SQL; that table is owned by
+// the library module and is not mirrored here.
+export const socialAccounts = pgTable(
+  'social_accounts',
+  {
+    id: text('id').primaryKey(),
+    platform: text('platform').notNull(),
+    externalChannelId: text('external_channel_id').notNull(),
+    displayName: text('display_name').notNull(),
+    status: text('status').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    unique('social_accounts_platform_channel_unique').on(
+      table.platform,
+      table.externalChannelId,
+    ),
+    check(
+      'social_accounts_id_valid',
+      sql`char_length(${table.id}) BETWEEN 1 AND 128 AND ${table.id} !~ '[[:cntrl:]]'`,
+    ),
+    check(
+      'social_accounts_platform_valid',
+      sql`${table.platform} IN ('youtube')`,
+    ),
+    check(
+      'social_accounts_external_channel_valid',
+      sql`char_length(${table.externalChannelId}) BETWEEN 1 AND 128 AND ${table.externalChannelId} !~ '[[:cntrl:]]'`,
+    ),
+    check(
+      'social_accounts_display_name_valid',
+      sql`char_length(btrim(${table.displayName})) BETWEEN 1 AND 200`,
+    ),
+    check(
+      'social_accounts_status_valid',
+      sql`${table.status} IN ('active', 'authorization_required', 'restricted', 'revoked')`,
+    ),
+  ],
+);
+
+export const publicationOverrides = pgTable(
+  'publication_overrides',
+  {
+    id: text('id').primaryKey(),
+    clipVersionId: text('clip_version_id').notNull(),
+    actorId: text('actor_id').notNull(),
+    reason: text('reason').notNull(),
+    confirmedRisk: boolean('confirmed_risk').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    check(
+      'publication_overrides_id_valid',
+      sql`char_length(${table.id}) BETWEEN 1 AND 128 AND ${table.id} !~ '[[:cntrl:]]'`,
+    ),
+    check(
+      'publication_overrides_actor_valid',
+      sql`char_length(${table.actorId}) BETWEEN 1 AND 128 AND ${table.actorId} !~ '[[:cntrl:]]'`,
+    ),
+    check(
+      'publication_overrides_reason_valid',
+      sql`char_length(${table.reason}) BETWEEN 1 AND 2000 AND btrim(${table.reason}) <> '' AND ${table.reason} !~ '[[:cntrl:]]'`,
+    ),
+  ],
+);
+
+export const publicationOverrideChannels = pgTable(
+  'publication_override_channels',
+  {
+    overrideId: text('override_id')
+      .notNull()
+      .references(() => publicationOverrides.id, { onDelete: 'cascade' }),
+    accountId: text('account_id')
+      .notNull()
+      .references(() => socialAccounts.id, { onDelete: 'restrict' }),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [primaryKey({ columns: [table.overrideId, table.accountId] })],
+);
+
+export const publications = pgTable(
+  'publications',
+  {
+    id: text('id').primaryKey(),
+    accountId: text('account_id')
+      .notNull()
+      .references(() => socialAccounts.id, { onDelete: 'restrict' }),
+    clipVersionId: text('clip_version_id').notNull(),
+    overrideId: text('override_id'),
+    state: text('state').notNull(),
+    scheduledAt: timestamp('scheduled_at', { withTimezone: true }).notNull(),
+    publishAt: timestamp('publish_at', { withTimezone: true }),
+    timezone: text('timezone').notNull(),
+    privacyStatus: text('privacy_status').notNull(),
+    selfDeclaredMadeForKids: boolean('self_declared_made_for_kids').notNull(),
+    containsSyntheticMedia: boolean('contains_synthetic_media').notNull(),
+    notifySubscribers: boolean('notify_subscribers').notNull().default(true),
+    title: text('title').notNull(),
+    description: text('description'),
+    tags: jsonb('tags').notNull().default([]),
+    categoryId: text('category_id'),
+    defaultLanguage: text('default_language'),
+    defaultAudioLanguage: text('default_audio_language'),
+    externalVideoId: text('external_video_id'),
+    failureCode: text('failure_code'),
+    createdBy: text('created_by').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    foreignKey({
+      columns: [table.overrideId, table.accountId],
+      foreignColumns: [
+        publicationOverrideChannels.overrideId,
+        publicationOverrideChannels.accountId,
+      ],
+      name: 'publications_override_channel_fk',
+    }).onDelete('restrict'),
+    uniqueIndex('publications_active_pair_unique')
+      .on(table.clipVersionId, table.accountId)
+      .where(
+        sql`${table.state} IN ('scheduled', 'uploading', 'processing', 'published', 'reconcile_required')`,
+      ),
+    uniqueIndex('publications_default_channel_unique')
+      .on(table.clipVersionId)
+      .where(
+        sql`${table.overrideId} IS NULL AND ${table.state} IN ('scheduled', 'uploading', 'processing', 'published', 'reconcile_required')`,
+      ),
+    index('publications_account_created_idx').on(
+      table.accountId,
+      table.createdAt.desc(),
+      table.id,
+    ),
+    index('publications_due_idx')
+      .on(table.scheduledAt, table.id)
+      .where(sql`${table.state} = 'scheduled'`),
+    check(
+      'publications_id_valid',
+      sql`char_length(${table.id}) BETWEEN 1 AND 128 AND ${table.id} !~ '[[:cntrl:]]'`,
+    ),
+    check(
+      'publications_state_valid',
+      sql`${table.state} IN ('scheduled', 'uploading', 'processing', 'published', 'failed', 'reconcile_required', 'restricted')`,
+    ),
+    check(
+      'publications_privacy_status_valid',
+      sql`${table.privacyStatus} IN ('public', 'private', 'unlisted')`,
+    ),
+    check(
+      'publications_timezone_valid',
+      sql`char_length(${table.timezone}) BETWEEN 1 AND 64 AND ${table.timezone} !~ '[[:cntrl:]]'`,
+    ),
+    check(
+      'publications_title_valid',
+      sql`char_length(${table.title}) BETWEEN 1 AND 100 AND btrim(${table.title}) <> ''`,
+    ),
+    check(
+      'publications_tags_array',
+      sql`jsonb_typeof(${table.tags}) = 'array'`,
+    ),
+    check(
+      'publications_created_by_valid',
+      sql`char_length(${table.createdBy}) BETWEEN 1 AND 128 AND ${table.createdBy} !~ '[[:cntrl:]]'`,
+    ),
+    check(
+      'publications_failure_code_valid',
+      sql`${table.failureCode} IS NULL OR ${table.failureCode} ~ '^[A-Z][A-Z0-9_]{0,63}$'`,
+    ),
+    check(
+      'publications_external_video_valid',
+      sql`${table.externalVideoId} IS NULL OR (char_length(${table.externalVideoId}) BETWEEN 1 AND 64 AND ${table.externalVideoId} !~ '[[:cntrl:]]')`,
+    ),
+    check(
+      'publications_published_external_video',
+      sql`${table.state} <> 'published' OR ${table.externalVideoId} IS NOT NULL`,
+    ),
+    check(
+      'publications_publish_at_after_schedule',
+      sql`${table.publishAt} IS NULL OR ${table.publishAt} > ${table.scheduledAt}`,
+    ),
+  ],
+);
+
+export const publicationScheduleRevisions = pgTable(
+  'publication_schedule_revisions',
+  {
+    publicationId: text('publication_id')
+      .notNull()
+      .references(() => publications.id, { onDelete: 'cascade' }),
+    revision: integer('revision').notNull(),
+    scheduledAt: timestamp('scheduled_at', { withTimezone: true }).notNull(),
+    publishAt: timestamp('publish_at', { withTimezone: true }),
+    timezone: text('timezone').notNull(),
+    actorId: text('actor_id').notNull(),
+    reason: text('reason'),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.publicationId, table.revision] }),
+    check(
+      'publication_schedule_revisions_revision_positive',
+      sql`${table.revision} > 0`,
+    ),
+    check(
+      'publication_schedule_revisions_timezone_valid',
+      sql`char_length(${table.timezone}) BETWEEN 1 AND 64 AND ${table.timezone} !~ '[[:cntrl:]]'`,
+    ),
+    check(
+      'publication_schedule_revisions_actor_valid',
+      sql`char_length(${table.actorId}) BETWEEN 1 AND 128 AND ${table.actorId} !~ '[[:cntrl:]]'`,
+    ),
+    check(
+      'publication_schedule_revisions_reason_valid',
+      sql`${table.reason} IS NULL OR (char_length(${table.reason}) BETWEEN 1 AND 2000 AND btrim(${table.reason}) <> '' AND ${table.reason} !~ '[[:cntrl:]]')`,
+    ),
+  ],
+);
+
+export const publicationAttempts = pgTable(
+  'publication_attempts',
+  {
+    id: text('id').primaryKey(),
+    publicationId: text('publication_id')
+      .notNull()
+      .references(() => publications.id, { onDelete: 'cascade' }),
+    attemptNo: integer('attempt_no').notNull(),
+    state: text('state').notNull(),
+    workerId: text('worker_id'),
+    leaseUntil: timestamp('lease_until', { withTimezone: true }),
+    heartbeatAt: timestamp('heartbeat_at', { withTimezone: true }),
+    externalVideoId: text('external_video_id'),
+    failureCode: text('failure_code'),
+    startedAt: timestamp('started_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    finishedAt: timestamp('finished_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    unique('publication_attempts_number_unique').on(
+      table.publicationId,
+      table.attemptNo,
+    ),
+    uniqueIndex('publication_attempts_one_active_unique')
+      .on(table.publicationId)
+      .where(sql`${table.state} = 'started'`),
+    check(
+      'publication_attempts_id_valid',
+      sql`char_length(${table.id}) BETWEEN 1 AND 128 AND ${table.id} !~ '[[:cntrl:]]'`,
+    ),
+    check('publication_attempts_number_positive', sql`${table.attemptNo} > 0`),
+    check(
+      'publication_attempts_state_valid',
+      sql`${table.state} IN ('started', 'succeeded', 'failed', 'cancelled', 'reconcile_required')`,
+    ),
+    check(
+      'publication_attempts_worker_valid',
+      sql`${table.workerId} IS NULL OR (char_length(${table.workerId}) BETWEEN 1 AND 128 AND ${table.workerId} !~ '[[:cntrl:]]')`,
+    ),
+    check(
+      'publication_attempts_failure_code_valid',
+      sql`${table.failureCode} IS NULL OR ${table.failureCode} ~ '^[A-Z][A-Z0-9_]{0,63}$'`,
+    ),
+    check(
+      'publication_attempts_state_fields',
+      sql`(${table.state} = 'started' AND ${table.workerId} IS NOT NULL AND ${table.leaseUntil} IS NOT NULL AND ${table.finishedAt} IS NULL) OR (${table.state} <> 'started' AND ${table.finishedAt} IS NOT NULL)`,
+    ),
+  ],
+);
+
+export const publicationEvents = pgTable(
+  'publication_events',
+  {
+    id: text('id').primaryKey(),
+    publicationId: text('publication_id')
+      .notNull()
+      .references(() => publications.id, { onDelete: 'cascade' }),
+    attemptId: text('attempt_id').references(() => publicationAttempts.id, {
+      onDelete: 'set null',
+    }),
+    eventType: text('event_type').notNull(),
+    fromState: text('from_state'),
+    toState: text('to_state'),
+    actorId: text('actor_id'),
+    payload: jsonb('payload').notNull().default({}),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index('publication_events_publication_created_idx').on(
+      table.publicationId,
+      table.createdAt,
+      table.id,
+    ),
+    check(
+      'publication_events_id_valid',
+      sql`char_length(${table.id}) BETWEEN 1 AND 128 AND ${table.id} !~ '[[:cntrl:]]'`,
+    ),
+    check(
+      'publication_events_type_valid',
+      sql`${table.eventType} ~ '^[a-z][a-z0-9_]{0,63}$'`,
+    ),
+    check(
+      'publication_events_actor_valid',
+      sql`${table.actorId} IS NULL OR (char_length(${table.actorId}) BETWEEN 1 AND 128 AND ${table.actorId} !~ '[[:cntrl:]]')`,
+    ),
+    check(
+      'publication_events_payload_object',
+      sql`jsonb_typeof(${table.payload}) = 'object'`,
+    ),
+    check(
+      'publication_events_payload_no_secret',
+      sql`${table.payload}::text !~* '"(access_token|refresh_token|client_secret|authorization|upload_uri|uploadurl|sessionuri|code_verifier)"'`,
     ),
   ],
 );
