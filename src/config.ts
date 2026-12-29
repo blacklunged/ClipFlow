@@ -264,6 +264,38 @@ export function googleOAuthConfig(
   };
 }
 
+export interface YouTubeQuotaConfig {
+  readonly projectDailyLimit: number;
+  readonly projectPerMinuteLimit: number;
+  readonly channelDailyLimit: number;
+}
+
+// Limits for the YouTube Video Uploads quota bucket. B05.01 fixed the project
+// defaults; the local channel cap keeps a single channel from consuming the
+// whole project budget. All three are explicit configuration, not magic
+// constants in the scheduler.
+export function youtubeQuotaConfig(
+  env: NodeJS.ProcessEnv = process.env,
+): YouTubeQuotaConfig {
+  return {
+    projectDailyLimit: positiveInteger(
+      env.YOUTUBE_VIDEOS_INSERT_DAILY_LIMIT,
+      100,
+      'YOUTUBE_VIDEOS_INSERT_DAILY_LIMIT',
+    ),
+    projectPerMinuteLimit: positiveInteger(
+      env.YOUTUBE_VIDEOS_INSERT_PER_MINUTE,
+      100,
+      'YOUTUBE_VIDEOS_INSERT_PER_MINUTE',
+    ),
+    channelDailyLimit: positiveInteger(
+      env.YOUTUBE_VIDEOS_INSERT_CHANNEL_DAILY_LIMIT,
+      100,
+      'YOUTUBE_VIDEOS_INSERT_CHANNEL_DAILY_LIMIT',
+    ),
+  };
+}
+
 export interface OAuthEncryptionConfig {
   readonly currentKeyId: string;
   readonly keys: ReadonlyMap<string, Buffer>;

@@ -8,3 +8,5 @@ export * from './video-upload-provider.js';
 export * from './fake-video-upload-provider.js';
 export * from './publication-upload-repository.js';
 export * from './upload-service.js';
+export * from './scheduler-repository.js';
+export * from './scheduler.js';

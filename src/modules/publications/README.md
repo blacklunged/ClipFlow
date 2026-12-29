@@ -6,6 +6,25 @@
 
 `model.ts` описывает состояния `scheduled`, `uploading`, `processing`, `published`, `failed`, `reconcile_required`, `restricted`, независимую ревизию расписания, нумерованные попытки и ручной override. Пара `(clipVersionId, accountId)` имеет не более одной активной или успешной публикации; обычный конфликт не создаёт строку override. Источник истины — PostgreSQL (`migrations/0023_publications.sql`).
 
+## Планировщик и квоты
+
+`scheduler.ts` — устойчивый цикл публикации. За один `runOnce` он арендует наступившие по времени `scheduled`-публикации, атомарно резервирует квоту проекта и канала и только затем запускает `upload-service`. Рестарт worker или повторная доставка находят ту же аренду или ту же активную попытку и не открывают вторую загрузку.
+
+- `scheduler-repository.ts` — порт `PublicationSchedulerRepository`: аренда наступивших публикаций (`claimDue`), идемпотентный резерв квоты (`reserveQuota`) и правка расписания (`saveReschedule`, `cancelScheduled`).
+- `src/infrastructure/storage/sql-publication-scheduler-repository.ts` — реализация на PostgreSQL (`migrations/0028_publication_scheduling.sql`).
+- `youtubeQuotaConfig` в `src/config.ts` даёт `YOUTUBE_VIDEOS_INSERT_DAILY_LIMIT`, `YOUTUBE_VIDEOS_INSERT_PER_MINUTE` и локальный `YOUTUBE_VIDEOS_INSERT_CHANNEL_DAILY_LIMIT`. Значения — конфигурация, а не константы кода.
+
+### Инварианты расписания
+
+- Работа в будущем времени не стартует раньше `scheduled_at`: выборка идёт по `scheduled_at <= now`, квота резервируется до внешнего вызова.
+- Резерв квоты атомарен: project daily, project per-minute и channel daily счётчики обновляются в одной транзакции с публикацией строки резерва. Недостаток квоты оставляет публикацию `scheduled` и не вызывает провайдера.
+- `cancelScheduled` удаляет только `scheduled`-публикацию и освобождает её резерв; после старта `cancel` и `reschedule` отклоняются `SCHEDULE_LOCKED`.
+- Одна пара `(clipVersionId, accountId)` и один `publicationId` не дают второй попытки или второй публикации при повторной доставке.
+
+### Проверка
+
+`scheduler.test.ts` покрывает оркестрацию (аренда, блокировка квотой, отмена, перенос). `src/integration/publication-scheduler-repository.integration.test.ts` и `migrations/verify_0028.sql` проверяют SQL-реализацию на реальном PostgreSQL: атомарность квоты, аренду с истечением lease, идемпотентность резерва и каскад отмены.
+
 ## Загрузка и наблюдение
 
 `upload-service.ts` доводит одну одобренную `ClipVersion` до внешнего `videoId`. За один запуск он создаёт ровно одну попытку, берёт действующий access token, стримит принятые байты во внешний адаптер и сохраняет результат. Повторная доставка для `published`, `processing` или `reconcile_required` не открывает вторую сессию.
