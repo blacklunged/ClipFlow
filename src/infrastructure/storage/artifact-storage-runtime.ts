@@ -1,20 +1,26 @@
-import { join } from 'node:path';
 import { rm } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import type { ArtifactStorageConfig } from '../../config.js';
-import type { ObjectStorage } from '../../contracts/object-storage.js';
+import {
+  type ObjectStorage,
+  ObjectStorageError,
+} from '../../contracts/object-storage.js';
 import {
   type AcceptedObject,
   type ArtifactRegistry,
   LocalAcceptedObjects,
 } from '../../modules/sources/accepted-object.js';
+import { cleanupStaleMaterializedCopies } from '../../modules/sources/materialized-copy-maintenance.js';
 import type { AcceptedObjectCommitter } from '../../modules/sources/media-intake.js';
 import type {
   MaterializedCopyMetrics,
   ObjectMaterializer,
 } from '../../modules/sources/object-materializer.js';
-import { CachedObjectMaterializer } from '../../modules/sources/object-materializer.js';
+import {
+  CachedObjectMaterializer,
+  objectRefFor,
+} from '../../modules/sources/object-materializer.js';
 import { ObjectStoreCommitter } from '../../modules/sources/object-store-committer.js';
-import { cleanupStaleMaterializedCopies } from '../../modules/sources/materialized-copy-maintenance.js';
 import {
   type ArtifactContentReader,
   LocalArtifactContentReader,
@@ -28,6 +34,7 @@ export interface ArtifactStorageRuntime {
   committer: AcceptedObjectCommitter;
   materializer: ObjectMaterializer;
   contentReader: ArtifactContentReader;
+  remove(artifact: AcceptedObject): Promise<void>;
   cleanupStale(): Promise<{
     readonly removedDirectories: number;
     readonly skippedActive: number;
@@ -65,6 +72,20 @@ class LocalObjectMaterializer implements ObjectMaterializer {
   }
 }
 
+async function removeLocalArtifact(
+  directory: string,
+  artifact: AcceptedObject,
+) {
+  if (
+    !/^[a-zA-Z0-9._-]{1,128}$/.test(artifact.id) ||
+    artifact.id === '.' ||
+    artifact.id === '..' ||
+    resolve(artifact.storageKey) !== resolve(directory, artifact.id)
+  )
+    throw new ObjectStorageError('INVALID_REQUEST', 'local artifact path');
+  await rm(artifact.storageKey, { force: true });
+}
+
 export function createArtifactStorageRuntime(input: {
   config: ArtifactStorageConfig;
   registry: ArtifactRegistry;
@@ -82,6 +103,14 @@ export function createArtifactStorageRuntime(input: {
       committer: objects,
       materializer: new LocalObjectMaterializer(),
       contentReader: new LocalArtifactContentReader(objects),
+      remove: async (artifact) => {
+        if (artifact.backend === 's3')
+          throw new ObjectStorageError(
+            'UNAVAILABLE',
+            'S3 storage is not configured',
+          );
+        await removeLocalArtifact(input.artifactDirectory, artifact);
+      },
       cleanupStale: async () => ({
         removedDirectories: 0,
         skippedActive: 0,
@@ -117,6 +146,20 @@ export function createArtifactStorageRuntime(input: {
       new LocalArtifactContentReader(localObjects),
       new S3ArtifactContentReader(storage),
     ),
+    remove: async (artifact) => {
+      if (artifact.backend !== 's3') {
+        await removeLocalArtifact(input.artifactDirectory, artifact);
+        return;
+      }
+      try {
+        await storage.remove(objectRefFor(artifact));
+      } catch (error) {
+        if (
+          !(error instanceof ObjectStorageError && error.code === 'NOT_FOUND')
+        )
+          throw error;
+      }
+    },
     cleanupStale: async () => {
       const report = await cleanupStaleMaterializedCopies(
         input.materializedDirectory,

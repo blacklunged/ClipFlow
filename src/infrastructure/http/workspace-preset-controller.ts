@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import {
   BadRequestException,
@@ -6,6 +6,7 @@ import {
   Controller,
   Get,
   Inject,
+  NotFoundException,
   Post,
   Req,
 } from '@nestjs/common';
@@ -25,7 +26,15 @@ import {
   validateRenderPresetMaterials,
 } from '../../modules/catalog/render-preset.js';
 import { workspaceRenderOptions } from '../../modules/catalog/workspace-render.js';
+import type { BackgroundRenderService } from '../../modules/pipeline/background-render.js';
+import type { MediaCatalogService } from '../../modules/sources/media-catalog.js';
+import {
+  type NormalizedMediaProbe,
+  primaryVideo,
+} from '../../modules/sources/media-probe.js';
+import type { TranscriptionService } from '../../modules/transcription/service.js';
 import type { SqlRenderPresetRepository } from '../storage/sql-render-preset-repository.js';
+import type { SqlWorkArtifactRepository } from '../storage/sql-work-artifact-repository.js';
 
 type MaterialRow = {
   artifactId: string;
@@ -33,6 +42,7 @@ type MaterialRow = {
   kind: 'image' | 'video' | 'audio';
   durationMs: number | null;
   mediaType: string | null;
+  hasAudio: boolean;
 };
 
 @Controller('api/v1/workspace')
@@ -42,6 +52,11 @@ export class WorkspacePresetController {
     @Inject('DATABASE') private readonly sql: Sql,
     @Inject('RENDER_PRESETS')
     private readonly presets: SqlRenderPresetRepository,
+    @Inject('MEDIA_CATALOG') private readonly media: MediaCatalogService,
+    @Inject('LINKS') private readonly links: SqlWorkArtifactRepository,
+    @Inject('TRANSCRIPTS') private readonly transcripts: TranscriptionService,
+    @Inject('BACKGROUND_RENDERS')
+    private readonly renders: BackgroundRenderService,
   ) {}
 
   @Get('presets')
@@ -94,7 +109,10 @@ export class WorkspacePresetController {
         preset.processingPresetId !== 'funny-direct-v1'
       )
         throw new CatalogValidationError('renderProfile');
-      await this.validateMaterials(actorId, preset);
+      await this.renderOptions(actorId, preset, {
+        startMs: 0,
+        endMs: Number.MAX_SAFE_INTEGER,
+      });
       const workId =
         typeof body.workId === 'string'
           ? body.workId
@@ -119,12 +137,105 @@ export class WorkspacePresetController {
     }
   }
 
-  private async validateMaterials(actorId: string, preset: RenderPreset) {
+  @Post('presets/preview')
+  async preview(@Req() request: IncomingMessage, @Body() body: unknown) {
+    const { actorId } = this.session.require(request, true);
+    if (!isPlainObject(body) || !isPlainObject(body.preset))
+      throw new BadRequestException('Пресет обязателен.');
+    const { workId, artifactId, startMs, endMs } = body;
+    if (
+      typeof workId !== 'string' ||
+      typeof artifactId !== 'string' ||
+      typeof startMs !== 'number' ||
+      !Number.isSafeInteger(startMs) ||
+      startMs < 0 ||
+      typeof endMs !== 'number' ||
+      !Number.isSafeInteger(endMs) ||
+      endMs <= startMs ||
+      endMs - startMs > 180_000
+    )
+      throw new BadRequestException('Укажите диапазон до 180 секунд.');
+    const links = await this.links.list(workId, actorId);
+    const source = links.find(
+      ({ artifact, link }) =>
+        artifact.id === artifactId && link.role === 'video',
+    );
+    if (!source) throw new NotFoundException('Исходник не найден.');
+    const probe = source.link.metadata.probe as
+      | NormalizedMediaProbe
+      | undefined;
+    const durationMs = Math.min(
+      probe?.durationMs ?? Infinity,
+      primaryVideo(probe)?.durationMs ?? Infinity,
+    );
+    if (endMs > durationMs)
+      throw new BadRequestException('Диапазон выходит за пределы исходника.');
+    try {
+      const preset = parseRenderPreset({ ...body.preset, version: 1 });
+      const options = await this.renderOptions(actorId, preset, {
+        startMs,
+        endMs,
+      });
+      const transcript = preset.captions.enabled
+        ? (await this.transcripts.list(workId, actorId)).find(
+            ({ audioArtifactId }) =>
+              audioArtifactId === artifactId ||
+              links.some(
+                ({ artifact, link }) =>
+                  artifact.id === audioArtifactId &&
+                  link.metadata.sourceArtifactId === artifactId,
+              ),
+          )
+        : undefined;
+      if (preset.captions.enabled && !transcript)
+        throw new BadRequestException(
+          'Субтитры требуют сохранённой транскрипции исходника.',
+        );
+      for (const ref of collectRenderPresetMaterials(preset)) {
+        await this.media.linkToWork({
+          actorId,
+          workId,
+          artifactId: ref.artifactId,
+        });
+      }
+      return await this.renders.enqueue(workId, actorId, {
+        sourceArtifactId: artifactId,
+        startMs,
+        endMs,
+        profile: 'vertical-360-preview',
+        ...options,
+        ...(transcript
+          ? {
+              captions: {
+                transcriptId: transcript.id,
+                revision: transcript.revision,
+              },
+            }
+          : {}),
+        idempotencyKey: `preset-preview-${randomUUID()}`,
+      });
+    } catch (error) {
+      if (error instanceof CatalogError)
+        throw new BadRequestException({
+          code: error.code,
+          field: error.field,
+          message: error.message,
+        });
+      throw error;
+    }
+  }
+
+  private async renderOptions(
+    actorId: string,
+    preset: RenderPreset,
+    scene: { startMs: number; endMs: number },
+  ) {
     const refs = collectRenderPresetMaterials(preset);
     const materials = refs.length
       ? await this.sql<MaterialRow[]>`
           select distinct on (a.id) a.id as "artifactId", a.sha256,
                  wa.role as kind, a.media_type as "mediaType",
+                 coalesce(wa.metadata->'probe'->'streams' @> '[{"kind":"audio"}]'::jsonb, false) as "hasAudio",
                  case when jsonb_typeof(wa.metadata->'probe'->'durationMs') = 'number'
                    then floor((wa.metadata->'probe'->>'durationMs')::numeric)::int end as "durationMs"
           from artifacts a
@@ -136,13 +247,10 @@ export class WorkspacePresetController {
           order by a.id, wa.created_at desc`
       : [];
     validateRenderPresetMaterials(preset, materials);
-    workspaceRenderOptions(
+    return workspaceRenderOptions(
       preset,
       new Map(materials.map((row) => [row.artifactId, row])),
-      {
-        startMs: 0,
-        endMs: Number.MAX_SAFE_INTEGER,
-      },
+      scene,
     );
   }
 }

@@ -13,6 +13,17 @@ export class SqlArtifactRegistry implements ArtifactRegistry {
   ) {}
 
   async get(id: string): Promise<AcceptedObject | undefined> {
+    return this.lookup(id, false);
+  }
+
+  async getPendingRemoval(id: string): Promise<AcceptedObject | undefined> {
+    return this.lookup(id, true);
+  }
+
+  private async lookup(
+    id: string,
+    pendingRemoval: boolean,
+  ): Promise<AcceptedObject | undefined> {
     const rows = await this.sql<
       {
         id: string;
@@ -27,7 +38,17 @@ export class SqlArtifactRegistry implements ArtifactRegistry {
       select id, storage_key as "storageKey", storage_backend as "backend",
              storage_version as "versionId", storage_etag as "etag",
              size_bytes as "sizeBytes", sha256
-      from artifacts where id = ${id} and validation_status = 'accepted'
+      from artifacts a where id = ${id} and validation_status = 'accepted'
+        and (
+          (${pendingRemoval} and exists (
+            select 1 from clip_version_media_removals m
+            where m.artifact_id = a.id and m.sha256 = a.sha256 and m.status = 'pending'
+          ))
+          or (not ${pendingRemoval} and not exists (
+            select 1 from clip_version_media_removals m
+            where m.artifact_id = a.id and m.status in ('pending', 'deleted')
+          ))
+        )
     `;
     const row = rows[0];
     if (!row) return undefined;
@@ -57,9 +78,13 @@ export class SqlArtifactRegistry implements ArtifactRegistry {
       select id, storage_key as "storageKey", storage_backend as "backend",
              storage_version as "versionId", storage_etag as "etag",
              size_bytes as "sizeBytes", sha256, kind, media_type as "mediaType"
-      from artifacts
+      from artifacts a
       where sha256 = ${sha256} and size_bytes = ${sizeBytes}
         and validation_status = 'accepted'
+        and not exists (
+          select 1 from clip_version_media_removals m
+          where m.artifact_id = a.id and m.status in ('pending', 'deleted')
+        )
       order by created_at, id
       limit 1
     `;

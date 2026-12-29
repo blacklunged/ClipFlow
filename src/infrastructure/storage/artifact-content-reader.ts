@@ -1,4 +1,7 @@
-import type { ObjectStorage } from '../../contracts/object-storage.js';
+import type {
+  ByteRange,
+  ObjectStorage,
+} from '../../contracts/object-storage.js';
 import type {
   AcceptedObject,
   LocalAcceptedObjects,
@@ -6,6 +9,11 @@ import type {
 import { objectRefFor } from '../../modules/sources/object-materializer.js';
 
 export interface ArtifactContentReader {
+  openRange(
+    artifact: AcceptedObject,
+    range: ByteRange,
+    signal?: AbortSignal,
+  ): Promise<AsyncIterable<Uint8Array>>;
   open(
     artifact: AcceptedObject,
     signal?: AbortSignal,
@@ -21,6 +29,14 @@ export class LocalArtifactContentReader implements ArtifactContentReader {
     const grant = await this.objects.grant(artifact.id, 60_000);
     return this.objects.open(grant);
   }
+
+  async openRange(
+    artifact: AcceptedObject,
+    range: ByteRange,
+  ): Promise<AsyncIterable<Uint8Array>> {
+    const grant = await this.objects.grant(artifact.id, 60_000);
+    return this.objects.open(grant, range);
+  }
 }
 
 async function* emptyBytes(): AsyncGenerator<Uint8Array> {
@@ -35,11 +51,19 @@ export class S3ArtifactContentReader implements ArtifactContentReader {
     signal?: AbortSignal,
   ): Promise<AsyncIterable<Uint8Array>> {
     if (artifact.sizeBytes === 0) return emptyBytes();
-    return this.storage.openRange(
-      objectRefFor(artifact),
+    return this.openRange(
+      artifact,
       { startBytes: 0, endBytes: artifact.sizeBytes - 1 },
       signal,
     );
+  }
+
+  async openRange(
+    artifact: AcceptedObject,
+    range: ByteRange,
+    signal?: AbortSignal,
+  ): Promise<AsyncIterable<Uint8Array>> {
+    return this.storage.openRange(objectRefFor(artifact), range, signal);
   }
 }
 
@@ -48,6 +72,15 @@ export class RoutingArtifactContentReader implements ArtifactContentReader {
     private readonly local: ArtifactContentReader,
     private readonly remote: ArtifactContentReader,
   ) {}
+
+  async openRange(
+    artifact: AcceptedObject,
+    range: ByteRange,
+    signal?: AbortSignal,
+  ): Promise<AsyncIterable<Uint8Array>> {
+    const reader = artifact.backend === 's3' ? this.remote : this.local;
+    return reader.openRange(artifact, range, signal);
+  }
 
   async open(
     artifact: AcceptedObject,

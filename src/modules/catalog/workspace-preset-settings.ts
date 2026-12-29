@@ -8,7 +8,6 @@ import {
   parseBannerRect,
 } from '../clips/composition/banner-settings.js';
 import { validateCompositionLayout } from '../clips/composition/layout.js';
-import { isPlainObject } from './canonical.js';
 import { CatalogValidationError } from './errors.js';
 
 export interface WorkspacePresetSettings {
@@ -51,6 +50,10 @@ export const DEFAULT_WORKSPACE_SETTINGS: WorkspacePresetSettings = {
   insertAtMs: null,
 };
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 function fail(field: string): never {
   throw new CatalogValidationError(`workspace.${field}`);
 }
@@ -78,10 +81,7 @@ function unit(value: unknown, field: string) {
 }
 
 function parseLayout(value: unknown): WorkspacePresetSettings['layout'] {
-  if (
-    !isPlainObject(value) ||
-    (value.kind !== 'cover' && value.kind !== 'circle')
-  )
+  if (!isRecord(value) || (value.kind !== 'cover' && value.kind !== 'circle'))
     return fail('layout.kind');
   const layout = {
     kind: value.kind,
@@ -111,7 +111,7 @@ function parseLayout(value: unknown): WorkspacePresetSettings['layout'] {
 
 function parseStyle(value: unknown): CaptionStyleSettings | null {
   if (value === null) return null;
-  if (!isPlainObject(value)) return fail('captionStyle');
+  if (!isRecord(value)) return fail('captionStyle');
   try {
     const { fontId, fontSize, wordHighlight, singleLine, splitLongCues } =
       parseCaptionStyle(value);
@@ -144,7 +144,7 @@ function parseRect(value: unknown): BannerRect {
 export function parseWorkspacePresetSettings(
   value: unknown,
 ): WorkspacePresetSettings {
-  if (!isPlainObject(value)) return fail('settings');
+  if (!isRecord(value)) return fail('settings');
   const {
     title,
     autoRender,
@@ -173,7 +173,7 @@ export function parseWorkspacePresetSettings(
   return {
     title: title.trim(),
     autoRender,
-    sceneCount: integer(sceneCount, 1, 25, 'sceneCount'),
+    sceneCount: integer(sceneCount, 1, 10, 'sceneCount'),
     minDurationMs: min,
     maxDurationMs: max,
     layout: parseLayout(layout),

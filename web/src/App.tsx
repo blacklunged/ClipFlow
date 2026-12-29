@@ -44,11 +44,11 @@ import { ClipLibraryPanel } from './ClipLibraryPanel.js';
 import { CompositionEditor } from './CompositionEditor.js';
 import { type CaptionMatch, captionSceneSeek } from './captions.js';
 import type { CompositionVariant } from './composition.js';
+import { EpisodePresetForm } from './EpisodePresetForm.js';
 import {
   HighlightEditor,
   type SceneRenderSelection,
 } from './HighlightEditor.js';
-import { EpisodePresetForm } from './EpisodePresetForm.js';
 import { InsertEditor } from './InsertEditor.js';
 import { MontagePresetForm } from './MontagePresetForm.js';
 import { RemoteSourcePanel } from './RemoteSourcePanel.js';
@@ -964,7 +964,9 @@ export function App() {
   const [token, setToken] = useState('');
   const [session, setSession] = useState<SessionView | null>(null);
   const [title, setTitle] = useState('Новая работа');
-  const [workId, setWorkId] = useState('');
+  const [workId, setWorkId] = useState(
+    () => new URLSearchParams(location.search).get('workId') ?? '',
+  );
   const [work, setWork] = useState<WorkView | null>(null);
   const [operation, setOperation] = useState('manualReview');
   const [message, setMessage] = useState('');
@@ -1006,6 +1008,29 @@ export function App() {
   const [sceneSeekRequest, setSceneSeekRequest] = useState<ReturnType<
     typeof captionSceneSeek
   > | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const id = new URLSearchParams(location.search).get('workId');
+    async function restore() {
+      const operator = await api.currentSession(controller.signal);
+      if (controller.signal.aborted) return;
+      setSession(operator);
+      if (!id) return;
+      const [savedWork, files] = await Promise.all([
+        api.getWork(id),
+        api.listArtifacts(id),
+      ]);
+      if (controller.signal.aborted) return;
+      setWork(savedWork);
+      setArtifacts(files);
+      setClipSource(
+        files.find(({ link }) => link.role === 'video')?.artifact.id ?? '',
+      );
+    }
+    void restore().catch(() => undefined);
+    return () => controller.abort();
+  }, []);
 
   function openCaptionMatch(match: CaptionMatch): void {
     setSceneSeekRequest((current) =>
@@ -1279,7 +1304,9 @@ export function App() {
   return (
     <main className="shell">
       <header className="topbar">
-        <strong>ClipFlow</strong>
+        <a href="/media">
+          <strong>ClipFlow</strong>
+        </a>
         <span className="badge">Карточка работы · Stage A</span>
       </header>
       <section className="heading">

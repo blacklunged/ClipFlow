@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { link, mkdir, stat, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
+import type { ByteRange } from '../../contracts/object-storage.js';
 import type { StagedObject } from './stage-object.js';
 
 export interface AcceptedObject {
@@ -116,7 +117,10 @@ export class LocalAcceptedObjects {
     return token;
   }
 
-  async open(token: string): Promise<ReturnType<typeof createReadStream>> {
+  async open(
+    token: string,
+    range?: ByteRange,
+  ): Promise<ReturnType<typeof createReadStream>> {
     const grant = this.grants.get(token);
     if (!grant) throw new ObjectError('NOT_FOUND');
     if (this.now() >= grant.expiresAt) {
@@ -126,7 +130,13 @@ export class LocalAcceptedObjects {
     const value = await this.registry.get(grant.id);
     if (!value) throw new ObjectError('NOT_FOUND');
     await stat(value.storageKey);
-    return createReadStream(value.storageKey);
+    return createReadStream(
+      value.storageKey,
+      range && {
+        start: range.startBytes,
+        end: range.endBytes,
+      },
+    );
   }
 
   private assertSame(value: AcceptedObject, staged: StagedObject): void {

@@ -4,7 +4,7 @@ import {
   DEFAULT_WORKSPACE_SETTINGS,
   type WorkspacePresetSettings,
 } from '../../src/modules/catalog/workspace-preset-settings.js';
-import type { ClipFlowApi } from './api.js';
+import type { CaptionStyleSettings, ClipFlowApi } from './api.js';
 import { MaterialPicker } from './workspace-media.js';
 import {
   listMediaCatalog,
@@ -40,7 +40,7 @@ const groups = [
 ] as const;
 type Group = (typeof groups)[number];
 
-const defaultCaptions = {
+const defaultCaptions: CaptionStyleSettings = {
   fontId: 'dejavu-sans',
   fontSize: 64,
   wordHighlight: true,

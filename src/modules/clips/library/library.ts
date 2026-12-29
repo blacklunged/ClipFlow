@@ -1214,6 +1214,9 @@ export class ClipLibrary {
   ): Promise<ClipReview> {
     const input = parseClipReviewInput(body);
     const version = await this.get(workId, actorId, id);
+    const [removal] = await this.db`
+      select 1 from clip_version_media_removals where version_id = ${id}`;
+    if (removal) throw new LibraryError('CLIP_NOT_FOUND');
     const [existing] = await this.db<{ id: string }[]>`
       select id from clip_reviews where version_id=${version.id}`;
     if (existing) throw new LibraryError('REVIEW_CONFLICT');
@@ -1295,6 +1298,9 @@ export class ClipLibrary {
     signal?: AbortSignal,
   ) {
     const version = await this.get(workId, actorId, id);
+    const [removal] = await this.db`
+      select 1 from clip_version_media_removals where version_id = ${id}`;
+    if (removal) throw new LibraryError('CLIP_NOT_FOUND');
     if (!version.quality.passed) throw new LibraryError('QC_FAILED');
     const media = await this.links.get(workId, version.linkId, actorId);
     if (

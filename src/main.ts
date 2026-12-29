@@ -1,7 +1,8 @@
 import 'reflect-metadata';
 import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { pipeline } from 'node:stream/promises';
+import { resolve } from 'node:path';
 import {
   BadGatewayException,
   BadRequestException,
@@ -29,6 +30,7 @@ import {
   UnprocessableEntityException,
 } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
+import type { NestExpressApplication } from '@nestjs/platform-express';
 import postgres, { type Sql } from 'postgres';
 import {
   apiHost,
@@ -48,6 +50,7 @@ import {
   parseReplaceRemoteSourceRequest,
   SourceRequestError,
 } from './contracts/source.js';
+import { sendArtifactBytes } from './infrastructure/http/artifact-bytes.js';
 import { ClipLibraryController } from './infrastructure/http/clip-library-controller.js';
 import { sendPreviewBytes } from './infrastructure/http/range-stream.js';
 import { HttpsSourceUrlNormalizer } from './infrastructure/http/source-url.js';
@@ -177,6 +180,11 @@ import {
   ClipProductionService,
 } from './modules/sources/clip-production.js';
 import { MaterializedWorkArtifactRepository } from './modules/sources/materialized-work-artifacts.js';
+import { MediaCatalogService } from './modules/sources/media-catalog.js';
+import {
+  MediaCatalogController,
+  WorkMediaLinkController,
+} from './modules/sources/media-catalog-controller.js';
 import {
   type AcceptedMedia,
   MediaIntake,
@@ -2191,7 +2199,7 @@ class ArtifactsController {
     if (!(await this.works.hasArtifactReference(actorId, id)))
       throw new NotFoundException();
     const access = await this.links.findByArtifact(id, actorId);
-    const artifact = access?.artifact ?? (await this.artifacts.get(id));
+    const artifact = await this.artifacts.get(id);
     if (!artifact) throw new NotFoundException();
     return { artifact, link: access?.link };
   }
@@ -2211,17 +2219,6 @@ class ArtifactsController {
     @Res() response: ServerResponse,
   ): Promise<void> {
     const { artifact, link } = await this.permitted(request, id);
-    let stream: AsyncIterable<Uint8Array>;
-    try {
-      stream = await this.contentReader.open(artifact);
-    } catch (error) {
-      if (
-        (error as NodeJS.ErrnoException).code === 'ENOENT' ||
-        (error instanceof Error && error.message === 'NOT_FOUND')
-      )
-        throw new NotFoundException();
-      throw error;
-    }
     const mediaType = artifact.mediaType ?? 'application/octet-stream';
     const extension = (mediaType.split('/')[1] ?? 'bin').replace(
       /[^a-z0-9]+/gi,
@@ -2238,13 +2235,11 @@ class ArtifactsController {
         mediaType.startsWith(`${kind}/`),
       );
     response.setHeader('Content-Type', mediaType);
-    response.setHeader('Content-Length', artifact.sizeBytes);
-    response.setHeader('X-Content-Type-Options', 'nosniff');
     response.setHeader(
       'Content-Disposition',
       contentDisposition(inline ? 'inline' : 'attachment', filename),
     );
-    await pipeline(stream, response);
+    await sendArtifactBytes(request, response, artifact, this.contentReader);
   }
 }
 
@@ -2539,6 +2534,8 @@ async function bootstrap(): Promise<void> {
       WorksController,
       CatalogController,
       WorkspacePresetController,
+      MediaCatalogController,
+      WorkMediaLinkController,
       ClipLibraryController,
       PreviewController,
       ArtifactsController,
@@ -2547,6 +2544,7 @@ async function bootstrap(): Promise<void> {
     providers: [
       { provide: 'DATABASE', useValue: db },
       { provide: 'SESSION', useValue: session },
+      { provide: 'MEDIA_CATALOG', useValue: new MediaCatalogService(db) },
       { provide: 'WORKS', useValue: works },
       { provide: 'ARTIFACTS', useValue: artifacts },
       { provide: 'ARTIFACT_TAGS', useValue: artifactTags },
@@ -2590,7 +2588,33 @@ async function bootstrap(): Promise<void> {
     ],
   })
   class AppModule {}
-  const app = await NestFactory.create(AppModule);
+  const app = await NestFactory.create<NestExpressApplication>(AppModule);
+  const webDir = resolve(__dirname, '../dist-web');
+  const webIndex = resolve(webDir, 'index.html');
+  if (existsSync(webIndex)) {
+    // biome-ignore lint/correctness/useHookAtTopLevel: Nest registers static assets outside React.
+    app.useStaticAssets(webDir, { index: false, redirect: false });
+    const html = readFileSync(webIndex, 'utf8');
+    // Keep API misses as API errors even when the browser bundle is installed.
+    app
+      .getHttpAdapter()
+      .use((req: IncomingMessage, res: ServerResponse, next: () => void) => {
+        const path = new URL(req.url ?? '/', 'http://clipflow.local').pathname;
+        if (
+          req.method !== 'GET' ||
+          (!/^\/(?:media|queue|review|publications|presets|channels|workbench)(?:\/|$)/.test(
+            path,
+          ) &&
+            path !== '/')
+        ) {
+          next();
+          return;
+        }
+        res.setHeader('Cache-Control', 'no-cache');
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.end(html);
+      });
+  }
   app.enableShutdownHooks();
   const closeStorage = () => void artifactStorage.close();
   process.once('SIGINT', closeStorage);

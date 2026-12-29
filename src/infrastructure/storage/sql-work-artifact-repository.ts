@@ -76,6 +76,10 @@ const selectLink = (sql: Sql) => sql`
          a.sha256, a.kind, a.media_type as "mediaType"
   from work_artifacts wa
   join artifacts a on a.id = wa.artifact_id
+    and not exists (
+      select 1 from clip_version_media_removals m
+      where m.artifact_id = a.id and m.status in ('pending', 'deleted')
+    )
 `;
 
 export class SqlWorkArtifactRepository implements WorkArtifactRepository {
