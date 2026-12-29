@@ -61,6 +61,7 @@ import { sendPreviewBytes } from './infrastructure/http/range-stream.js';
 import { HttpsSourceUrlNormalizer } from './infrastructure/http/source-url.js';
 import { WorkspacePresetController } from './infrastructure/http/workspace-preset-controller.js';
 import { WorkspacePublishingController } from './infrastructure/http/workspace-publishing-controller.js';
+import { AudioMixExecutor } from './infrastructure/media/audio-mix-executor.js';
 import { ClipyyyAdapter } from './infrastructure/media/clipyyy-adapter.js';
 import { ClipyyyAsrAdapter } from './infrastructure/media/clipyyy-asr-adapter.js';
 import { FfmpegBannerFrameExtractor } from './infrastructure/media/ffmpeg-banner-frame.js';
@@ -141,6 +142,7 @@ import {
   WorkRenderError,
   WorkRenderService,
 } from './modules/clips/render/work-render.js';
+import { WorkRenderAudioMixer } from './modules/clips/render/work-render-audio.js';
 import {
   type HighlightFrameContext,
   type HighlightFrameDirection,
@@ -2472,6 +2474,10 @@ async function bootstrap(): Promise<void> {
     transcripts,
     library,
     new PinnedCaptionFontVerifier(),
+    new WorkRenderAudioMixer(
+      new AudioMixExecutor(executor, probe, mediaResources),
+      executor,
+    ),
   );
   const uploads = new ChunkedUploadService(
     new SqlUploadSessionRepository(db),

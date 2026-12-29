@@ -1,6 +1,5 @@
-import React from 'react';
+import React, { lazy, Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
-import { App } from './App.js';
 import { Workspace } from './workspace.js';
 import { MediaPage } from './workspace-media.js';
 import { PresetsPage } from './workspace-presets.js';
@@ -10,12 +9,17 @@ import '@fontsource-variable/inter';
 import './styles.css';
 import './workspace.css';
 
+const Workbench = lazy(async () => ({
+  default: (await import('./App.js')).App,
+}));
 const root = document.getElementById('root');
 if (!root) throw new Error('Missing root element');
 createRoot(root).render(
   <React.StrictMode>
     {window.location.pathname === '/workbench' ? (
-      <App />
+      <Suspense fallback={<p role="status">Открываем редактор…</p>}>
+        <Workbench />
+      </Suspense>
     ) : (
       <Workspace
         renderPage={({ api, csrfToken, section, path }) => {

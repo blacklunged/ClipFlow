@@ -13,12 +13,23 @@ VALUES
   ('verify-0032-link', 'verify-0032-work', 'verify-0032-artifact', 'clip', 'upload', 'clip.mp4', 'verify-0032-owner');
 INSERT INTO clip_versions
   (id, work_id, clip_id, revision, link_id, artifact_id, sha256, size_bytes,
-   filename, actor_id, provenance, report_id, quality)
+   filename, actor_id, provenance, report_id, quality, snapshot, input_fingerprint)
 VALUES
   ('verify-0032-version', 'verify-0032-work', 'verify-0032-clip', 1,
    'verify-0032-link', 'verify-0032-artifact', repeat('a', 64), 12,
    'clip.mp4', 'verify-0032-owner', '{"kind":"external"}',
-   'verify-0032-report', '{"passed":true}');
+   'verify-0032-report', '{"passed":true}',
+   jsonb_build_object(
+     'version', jsonb_build_object(
+       'id', 'verify-0032-version', 'workId', 'verify-0032-work',
+       'clipId', 'verify-0032-clip', 'revision', 1, 'linkId', 'verify-0032-link',
+       'artifactId', 'verify-0032-artifact', 'sha256', repeat('a', 64),
+       'sizeBytes', 12, 'filename', 'clip.mp4', 'profile', NULL
+     ),
+     'provenance', '{"kind":"external"}'::jsonb,
+     'render', '{}'::jsonb, 'inputs', '[]'::jsonb, 'captions', NULL
+   ),
+   repeat('b', 64));
 INSERT INTO social_accounts
   (id, platform, external_channel_id, display_name, status, channel_url, current_campaign)
 VALUES

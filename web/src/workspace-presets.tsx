@@ -58,6 +58,7 @@ function formatPreset(draft: WorkspacePresetDraft) {
     ...(draft.layers.some(({ role }) => role === 'insert') ? ['Мидролл'] : []),
     ...(draft.layers.some(({ role }) => role === 'banner') ? ['Баннер'] : []),
     ...(draft.captions.enabled ? ['Субтитры'] : []),
+    ...(draft.audioMix?.music ? ['Микс звука'] : []),
   ].join(' · ');
 }
 
@@ -554,13 +555,96 @@ export function WorkspaceStyleFields({
       </>
     );
   }
-  if (group === 'Звук и экспорт')
+  if (group === 'Звук и экспорт') {
+    const mix = draft.audioMix ?? {
+      source: {
+        gainDb: 0,
+        normalize: false,
+        levelChanges: [],
+        muteIntervals: [],
+        fades: [],
+      },
+      music: null,
+    };
     return (
       <>
-        <p>
-          Используется исходная звуковая дорожка. Вставка воспроизводится со
-          своим звуком, если он есть.
-        </p>
+        <NumberField
+          label="Громкость исходной дорожки, дБ"
+          min={-60}
+          max={12}
+          step={0.5}
+          value={mix.source.gainDb}
+          onChange={(value) =>
+            change({
+              ...draft,
+              audioMix: {
+                ...mix,
+                source: { ...mix.source, gainDb: value ?? 0 },
+              },
+            })
+          }
+        />
+        <label>
+          <input
+            type="checkbox"
+            checked={mix.source.normalize}
+            onChange={(event) =>
+              change({
+                ...draft,
+                audioMix: {
+                  ...mix,
+                  source: { ...mix.source, normalize: event.target.checked },
+                },
+              })
+            }
+          />
+          Нормализовать исходную дорожку
+        </label>
+        <p>Дополнительная дорожка</p>
+        <MaterialPicker
+          api={api}
+          csrfToken={csrfToken}
+          materialRole="audio"
+          value={mix.music?.artifactId ?? null}
+          onChange={(asset) => {
+            if (asset) onPick?.(asset);
+            change({
+              ...draft,
+              audioMix: {
+                ...mix,
+                music: asset
+                  ? {
+                      artifactId: asset.artifact.id,
+                      sha256: asset.artifact.sha256,
+                      offsetMs: 0,
+                      loop: true,
+                      gainDb: -18,
+                      ducking: null,
+                    }
+                  : null,
+              },
+            });
+          }}
+        />
+        {mix.music && (
+          <NumberField
+            label="Громкость дополнительной дорожки, дБ"
+            min={-60}
+            max={12}
+            step={0.5}
+            value={mix.music.gainDb}
+            onChange={(value) => {
+              if (mix.music)
+                change({
+                  ...draft,
+                  audioMix: {
+                    ...mix,
+                    music: { ...mix.music, gainDb: value ?? -18 },
+                  },
+                });
+            }}
+          />
+        )}
         <label>
           Профиль экспорта
           <select
@@ -582,6 +666,7 @@ export function WorkspaceStyleFields({
         </label>
       </>
     );
+  }
   return null;
 }
 
@@ -1007,11 +1092,42 @@ function PresetPreview({
               )}
             </div>
             {ad?.role === 'banner' && adImage && (
-              <img className="workspace-preview-banner" src={adImage} alt="" />
+              <img
+                className="workspace-preview-banner"
+                src={adImage}
+                alt=""
+                style={
+                  settings.bannerRect
+                    ? {
+                        left: `${settings.bannerRect.x / 10.8}%`,
+                        top: `${settings.bannerRect.y / 19.2}%`,
+                        width: `${settings.bannerRect.width / 10.8}%`,
+                        height: `${settings.bannerRect.height / 19.2}%`,
+                      }
+                    : undefined
+                }
+              />
             )}
             {draft.captions.enabled && (
-              <span className="workspace-caption-sample">
-                Пример <strong>субтитров</strong>
+              <span
+                className="workspace-caption-sample"
+                style={
+                  settings.captionStyle
+                    ? {
+                        fontSize: `${settings.captionStyle.fontSize / 56}em`,
+                        whiteSpace: settings.captionStyle.singleLine
+                          ? 'nowrap'
+                          : 'normal',
+                      }
+                    : undefined
+                }
+              >
+                Пример{' '}
+                {settings.captionStyle?.wordHighlight ? (
+                  <strong>субтитров</strong>
+                ) : (
+                  'субтитров'
+                )}
               </span>
             )}
           </>
