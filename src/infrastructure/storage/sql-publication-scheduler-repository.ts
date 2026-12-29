@@ -3,13 +3,13 @@ import {
   PublicationDomainError,
   type Publication,
 } from '../../modules/publications/model.js';
-import {
-  type ClaimedPublication,
-  type PublicationSchedulerRepository,
-  type QuotaBlockReason,
-  type QuotaLimits,
-  type QuotaReservation,
-  type RescheduleInput,
+import type {
+  ClaimedPublication,
+  PublicationSchedulerRepository,
+  QuotaBlockReason,
+  QuotaLimits,
+  QuotaReservation,
+  RescheduleInput,
 } from '../../modules/publications/scheduler-repository.js';
 
 type DueRow = {
