@@ -36,6 +36,22 @@ INSERT INTO manual_publications
 VALUES
   ('verify-0032-publication', 'verify-0032-version', 'verify-0032-account',
    'https://youtube.test/watch?v=verify', now(), 'clip.mp4', 'Winter', 'verify-0032-owner');
+DO $$
+BEGIN
+  BEGIN
+    INSERT INTO manual_publications
+      (id, clip_version_id, account_id, published_url, published_at,
+       title_snapshot, campaign_snapshot, created_by)
+    VALUES
+      ('verify-0032-publication-duplicate', 'verify-0032-version', 'verify-0032-account',
+       'https://youtube.test/watch?v=verify', now(), 'clip.mp4', 'Winter', 'verify-0032-owner');
+    RAISE EXCEPTION 'duplicate manual publication was accepted';
+  EXCEPTION WHEN unique_violation THEN
+    NULL;
+  END;
+END;
+$$;
+
 INSERT INTO clip_version_media_removals
   (version_id, artifact_id, sha256, actor_id, status, reason)
 VALUES

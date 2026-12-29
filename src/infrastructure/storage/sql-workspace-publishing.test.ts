@@ -107,6 +107,9 @@ test('final clip media removal records a pending tombstone then completes byte r
         call.text.includes('update clip_version_media_removals'),
       ),
   );
+  const referenceCheck = db.calls.find((call) => call.text.includes('as used'));
+  assert.match(referenceCheck?.text ?? '', /render_presets/);
+  assert.match(referenceCheck?.text ?? '', /audioMix/);
 });
 
 test('shared object removal detaches one version and keeps bytes', async () => {
@@ -160,4 +163,108 @@ test('pending removal retries the idempotent byte remover', async () => {
 
   assert.equal(removed[0], 'artifact-1');
   assert.equal(result.status, 'deleted');
+});
+
+test('channel setup persists explicit YouTube identity without requiring a work', async () => {
+  const queries: string[] = [];
+  const fake = async (strings: TemplateStringsArray) => {
+    const text = strings.join('?');
+    queries.push(text);
+    if (text.includes('select id from social_accounts'))
+      return [{ id: 'channel-1' }];
+    if (text.includes('from social_accounts a'))
+      return [
+        {
+          id: 'channel-1',
+          platform: 'youtube',
+          externalChannelId: 'UC_example',
+          displayName: 'Example channel',
+          status: 'authorization_required',
+          channelUrl: null,
+          currentCampaign: null,
+          publicationCount: 0,
+        },
+      ];
+    return [];
+  };
+  const sql = Object.assign(fake, {
+    begin: (callback: (tx: unknown) => Promise<unknown>) => callback(sql),
+    json: (value: unknown) => value,
+  }) as unknown as Sql;
+  const service = new SqlWorkspacePublishing(sql);
+
+  const channel = await service.createChannel({
+    externalChannelId: 'UC_example',
+    displayName: 'Example channel',
+    channelUrl: null,
+  });
+
+  assert.equal(channel.platform, 'youtube');
+  assert.equal(channel.status, 'authorization_required');
+  assert.ok(queries.some((query) => query.includes("'youtube'")));
+  assert.ok(queries.every((query) => !query.includes('from works')));
+});
+
+test('manual publication retries return the existing version, account, and URL record', async () => {
+  let inserts = 0;
+  let conflictSafeInsert = false;
+  const fake = async (strings: TemplateStringsArray) => {
+    const text = strings.join('?');
+    if (text.includes('select 1 from social_accounts'))
+      return [{ id: 'channel-1' }];
+    if (text.includes('cross join lateral'))
+      return [
+        {
+          id: 'version-1',
+          title: 'clip.mp4',
+          campaign: 'Winter',
+          approved: true,
+          removed: false,
+        },
+      ];
+    if (text.includes('insert into manual_publications')) {
+      inserts += 1;
+      conflictSafeInsert = text.includes(
+        'on conflict (clip_version_id, account_id, published_url) do nothing',
+      );
+      return [];
+    }
+    if (text.includes('from manual_publications mp'))
+      return [
+        {
+          id: 'publication-existing',
+          versionId: 'version-1',
+          accountId: 'channel-1',
+          channelName: 'Example channel',
+          channelUrl: 'https://youtube.test/channel',
+          externalChannelId: 'UC_example',
+          publishedUrl: 'https://youtube.test/watch?v=clip',
+          publishedAt: new Date('2026-12-29T10:00:00Z'),
+          title: 'clip.mp4',
+          campaign: 'Winter',
+          mediaRemoved: false,
+          origin: 'manual',
+        },
+      ];
+    return [];
+  };
+  const sql = Object.assign(fake, {
+    begin: (callback: (tx: unknown) => Promise<unknown>) => callback(sql),
+    json: (value: unknown) => value,
+  }) as unknown as Sql;
+  const service = new SqlWorkspacePublishing(sql);
+  const input = {
+    versionId: 'version-1',
+    accountId: 'channel-1',
+    publishedUrl: 'https://youtube.test/watch?v=clip',
+    publishedAt: '2026-12-29T10:00:00.000Z',
+  };
+
+  const first = await service.createManualPublication('owner-1', input);
+  const retry = await service.createManualPublication('owner-1', input);
+
+  assert.equal(inserts, 2);
+  assert.equal(conflictSafeInsert, true);
+  assert.equal(first.id, 'publication-existing');
+  assert.equal(retry.id, first.id);
 });

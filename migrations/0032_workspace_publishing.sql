@@ -48,6 +48,8 @@ CREATE INDEX manual_publications_account_date_idx
   ON manual_publications (account_id, published_at DESC, id DESC);
 CREATE INDEX manual_publications_version_idx
   ON manual_publications (clip_version_id, published_at DESC, id DESC);
+CREATE UNIQUE INDEX manual_publications_idempotency_unique
+  ON manual_publications (clip_version_id, account_id, published_url);
 
 ALTER TABLE clip_versions
   ADD CONSTRAINT clip_versions_media_removal_identity_unique
@@ -62,7 +64,14 @@ CREATE TABLE clip_version_media_removals (
   ),
   status text NOT NULL CHECK (status IN ('detached', 'pending', 'deleted')),
   removed_at timestamptz NOT NULL DEFAULT now(),
-  reason text NOT NULL CHECK (reason IN ('shared_reference', 'final_object'))
+  reason text NOT NULL CHECK (reason IN ('shared_reference', 'final_object')),
+  CONSTRAINT clip_version_media_removals_version_identity_fk
+    FOREIGN KEY (version_id, artifact_id, sha256)
+    REFERENCES clip_versions (id, artifact_id, sha256) ON DELETE RESTRICT,
+  CONSTRAINT clip_version_media_removals_status_reason CHECK (
+    (status = 'detached' AND reason = 'shared_reference') OR
+    (status IN ('pending', 'deleted') AND reason = 'final_object')
+  )
 );
 
 CREATE UNIQUE INDEX clip_version_media_removals_final_artifact_unique

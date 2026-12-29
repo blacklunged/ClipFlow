@@ -3,6 +3,7 @@ import test from 'node:test';
 
 import {
   clipVersionDownloadUrl,
+  createChannel,
   createManualPublication,
   listReviewQueue,
   removeClipMedia,
@@ -94,5 +95,32 @@ test('channel changes and media removal use authenticated mutations', async () =
   assert.equal(
     clipVersionDownloadUrl('version/1'),
     '/api/v1/publishing/clip-versions/version%2F1/content?download=1',
+  );
+});
+
+test('channel setup is a CSRF protected local request with explicit YouTube identity', async () => {
+  await withFetch(
+    async (input, init) => {
+      assert.equal(String(input), '/api/v1/publishing/channels');
+      assert.equal(init?.method, 'POST');
+      assert.equal(new Headers(init?.headers).get('X-CSRF-Token'), 'csrf');
+      assert.deepEqual(JSON.parse(init?.body), {
+        externalChannelId: 'UC_example',
+        displayName: 'Example channel',
+        channelUrl: null,
+      });
+      return Response.json({ id: 'channel-1', platform: 'youtube' });
+    },
+    async () => {
+      const result = await createChannel(
+        {
+          externalChannelId: 'UC_example',
+          displayName: 'Example channel',
+          channelUrl: null,
+        },
+        'csrf',
+      );
+      assert.equal(result.id, 'channel-1');
+    },
   );
 });
