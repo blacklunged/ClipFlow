@@ -1,0 +1,963 @@
+import { type FormEvent, useEffect, useState } from 'react';
+import { DEFAULT_WORKSPACE_SETTINGS } from '../../src/modules/catalog/workspace-preset-settings.js';
+import type { ClipFlowApi } from './api.js';
+import {
+  listMediaCatalog,
+  type MediaCatalogEntry,
+} from './workspace-media-api.js';
+import {
+  listWorkspacePresets,
+  recipeLabels,
+  type WorkspacePresetDraft,
+} from './workspace-preset-api.js';
+import {
+  WorkspaceStyleFields,
+  workspacePresetName,
+} from './workspace-presets.js';
+import {
+  createWorkspaceRun,
+  getWorkspaceRun,
+  listWorkspaceRuns,
+  previewWorkspaceScene,
+  renderWorkspaceScenes,
+  retryWorkspaceOperation,
+  saveWorkspaceScenes,
+  type WorkspaceRunDetail,
+  type WorkspaceRunOverrides,
+  type WorkspaceRunScene,
+  type WorkspaceRunStatus,
+} from './workspace-runs-api.js';
+import {
+  useWorkspaceData,
+  WorkspaceFeedback,
+  WorkspaceHeading,
+  WorkspaceIcon,
+  workspaceDate,
+  workspaceError,
+  workspaceTime,
+} from './workspace-ui.js';
+
+const statusLabels: Record<WorkspaceRunStatus, string> = {
+  recognizing: 'Распознавание',
+  selecting: 'Отбор сцен',
+  ready: 'Требует решения',
+  rendering: 'Рендер',
+  completed: 'Готово',
+  failed: 'Ошибка',
+  stopped: 'Остановлен',
+};
+const sceneLabels: Record<WorkspaceRunScene['status'], string> = {
+  selected: 'Размечена',
+  queued: 'В очереди',
+  rendering: 'Рендер',
+  completed: 'Готово',
+  failed: 'Ошибка',
+  stopped: 'Остановлена',
+};
+const filters = [
+  { label: 'Все', values: [] },
+  { label: 'В работе', values: ['recognizing', 'selecting', 'rendering'] },
+  { label: 'Требуют действия', values: ['ready', 'stopped'] },
+  { label: 'Готовы', values: ['completed'] },
+  { label: 'С ошибкой', values: ['failed'] },
+] as const;
+
+function RunStatus({ status }: { status: WorkspaceRunStatus }) {
+  return (
+    <span className="workspace-status">
+      <WorkspaceIcon
+        name={
+          status === 'failed'
+            ? 'warning'
+            : status === 'completed'
+              ? 'done'
+              : 'wait'
+        }
+      />
+      {statusLabels[status] ?? status}
+    </span>
+  );
+}
+
+const runUrl = (id: string) => `/queue/${encodeURIComponent(id)}`;
+
+function QueueList({ api }: { api: ClipFlowApi }) {
+  const resource = useWorkspaceData(
+    (signal) => listWorkspaceRuns(api, signal),
+    4000,
+  );
+  const [filter, setFilter] = useState(0);
+  const matches: readonly string[] = filters[filter].values;
+  const runs = (resource.data?.items ?? []).filter(
+    ({ status }) => !matches.length || matches.includes(status),
+  );
+  return (
+    <>
+      <WorkspaceHeading title="Очередь">
+        <a className="workspace-button workspace-primary" href="/queue/new">
+          Новый запуск
+        </a>
+      </WorkspaceHeading>
+      <fieldset className="workspace-tabs" aria-label="Состояние запуска">
+        {filters.map(({ label }, index) => (
+          <button
+            key={label}
+            type="button"
+            aria-pressed={filter === index}
+            onClick={() => setFilter(index)}
+          >
+            {label}
+          </button>
+        ))}
+      </fieldset>
+      {resource.loading || resource.error || !runs.length ? (
+        <WorkspaceFeedback
+          {...resource}
+          retry={resource.refresh}
+          empty={
+            resource.data?.items.length
+              ? 'Нет запусков по этому фильтру.'
+              : 'Выберите в медиатеке исходник для первого запуска.'
+          }
+        >
+          <a href="/media">В медиатеку</a>
+        </WorkspaceFeedback>
+      ) : (
+        <div className="workspace-stack">
+          {runs.map((run) => (
+            <article
+              key={run.id}
+              className="workspace-panel workspace-queue-row"
+            >
+              <div>
+                <h2>
+                  <a href={runUrl(run.id)}>{run.sourceTitle ?? run.title}</a>
+                </h2>
+                <p className="workspace-muted">
+                  {run.presetSnapshot?.preset.workspace?.title ?? run.presetId}{' '}
+                  · v{run.presetVersion}
+                </p>
+              </div>
+              <RunStatus status={run.status} />
+              <time dateTime={run.createdAt}>
+                {workspaceDate(run.createdAt)}
+              </time>
+              {Boolean(run.totalScenes) && (
+                <span className="workspace-time">
+                  {run.completedScenes ?? 0} / {run.totalScenes}
+                </span>
+              )}
+              <a className="workspace-button" href={runUrl(run.id)}>
+                {run.status === 'ready'
+                  ? 'Открыть сцены'
+                  : run.status === 'failed'
+                    ? 'Открыть ошибку'
+                    : 'Открыть запуск'}
+              </a>
+            </article>
+          ))}
+        </div>
+      )}
+    </>
+  );
+}
+
+type StyleGroup = 'Композиция' | 'Субтитры' | 'Реклама';
+
+function NewRun({ api, csrfToken }: { api: ClipFlowApi; csrfToken: string }) {
+  const query = new URLSearchParams(window.location.search);
+  const sourceCatalog = useWorkspaceData((signal) =>
+    listMediaCatalog({ kind: 'source' }, signal),
+  );
+  const presetCatalog = useWorkspaceData((signal) =>
+    listWorkspacePresets(api, signal),
+  );
+  const [sourceId, setSourceId] = useState(query.get('sourceArtifactId') ?? '');
+  const [presetIndex, setPresetIndex] = useState('');
+  const [draft, setDraft] = useState<WorkspacePresetDraft>();
+  const [style, setStyle] = useState<StyleGroup>('Композиция');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const source = sourceCatalog.data?.find(
+    (entry) => entry.artifact.id === sourceId,
+  );
+  const presets = presetCatalog.data?.presets ?? [];
+  const preset = presetIndex === '' ? undefined : presets[Number(presetIndex)];
+  const settings = draft?.workspace ?? DEFAULT_WORKSPACE_SETTINGS;
+  const mode =
+    draft?.processingPresetId === 'funny-direct-v1' ? 'whole' : 'episode';
+
+  function selectPreset(index: string) {
+    setPresetIndex(index);
+    const item = index !== '' ? presets[Number(index)] : undefined;
+    setDraft(
+      item
+        ? {
+            ...item.snapshot.preset,
+            workspace: item.snapshot.preset.workspace ?? {
+              ...DEFAULT_WORKSPACE_SETTINGS,
+              title: workspacePresetName(item),
+            },
+          }
+        : undefined,
+    );
+  }
+
+  async function launch(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!source || !preset || !draft || busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      const response = await createWorkspaceRun(api, csrfToken, {
+        sourceWorkId: source.link.workId,
+        sourceAssetId: source.artifact.id,
+        presetWorkId: preset.workId,
+        presetId: preset.snapshot.id,
+        presetVersion: preset.snapshot.version,
+        mode,
+        sceneSelectionPolicy: settings.autoRender ? 'auto' : 'manual',
+        title: source.link.filename,
+        settings,
+        layers: draft.layers,
+        captions: draft.captions,
+      });
+      window.location.assign(runUrl(response.run.id));
+    } catch (reason) {
+      setError(workspaceError(reason));
+      setBusy(false);
+    }
+  }
+
+  return (
+    <>
+      <WorkspaceHeading title="Новый запуск" />
+      <form
+        onSubmit={(event) => void launch(event)}
+        className="workspace-panel workspace-run-form"
+      >
+        <fieldset disabled={busy}>
+          <label>
+            Исходник
+            <select
+              required
+              value={sourceId}
+              onChange={(event) => setSourceId(event.target.value)}
+            >
+              <option value="">Выберите исходник</option>
+              {sourceCatalog.data?.map((entry) => (
+                <option key={entry.artifact.id} value={entry.artifact.id}>
+                  {entry.link.filename}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Версия пресета
+            <select
+              required
+              value={presetIndex}
+              onChange={(event) => selectPreset(event.target.value)}
+            >
+              <option value="">Выберите пресет</option>
+              {presets.map((item, index) => (
+                <option
+                  key={`${item.workId}:${item.snapshot.id}:${item.snapshot.version}`}
+                  value={index}
+                >
+                  {workspacePresetName(item)} · v{item.snapshot.version}
+                </option>
+              ))}
+            </select>
+          </label>
+          {presetCatalog.data && !presets.length && (
+            <p>
+              <a href="/presets/new">Создать пресет</a>
+            </p>
+          )}
+          {draft && (
+            <>
+              <p className="workspace-muted">
+                {recipeLabels[draft.processingPresetId]}
+              </p>
+              {mode === 'episode' && (
+                <>
+                  <div className="workspace-field-grid">
+                    <label>
+                      Число сцен
+                      <input
+                        type="number"
+                        min={1}
+                        max={10}
+                        value={settings.sceneCount}
+                        onChange={(event) =>
+                          setDraft({
+                            ...draft,
+                            workspace: {
+                              ...settings,
+                              sceneCount: event.target.valueAsNumber,
+                            },
+                          })
+                        }
+                      />
+                    </label>
+                    <label>
+                      Минимум, с
+                      <input
+                        type="number"
+                        min={5}
+                        max={175}
+                        value={settings.minDurationMs / 1000}
+                        onChange={(event) =>
+                          setDraft({
+                            ...draft,
+                            workspace: {
+                              ...settings,
+                              minDurationMs: event.target.valueAsNumber * 1000,
+                            },
+                          })
+                        }
+                      />
+                    </label>
+                    <label>
+                      Максимум, с
+                      <input
+                        type="number"
+                        min={10}
+                        max={180}
+                        value={settings.maxDurationMs / 1000}
+                        onChange={(event) =>
+                          setDraft({
+                            ...draft,
+                            workspace: {
+                              ...settings,
+                              maxDurationMs: event.target.valueAsNumber * 1000,
+                            },
+                          })
+                        }
+                      />
+                    </label>
+                  </div>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={settings.autoRender}
+                      onChange={(event) =>
+                        setDraft({
+                          ...draft,
+                          workspace: {
+                            ...settings,
+                            autoRender: event.target.checked,
+                          },
+                        })
+                      }
+                    />
+                    Сразу отправить на рендер
+                  </label>
+                </>
+              )}
+              <details>
+                <summary>Настройки этого запуска</summary>
+                <StyleTabs value={style} change={setStyle} />
+                <WorkspaceStyleFields
+                  api={api}
+                  csrfToken={csrfToken}
+                  draft={draft}
+                  change={setDraft}
+                  group={style}
+                />
+              </details>
+            </>
+          )}
+          {(error || sourceCatalog.error || presetCatalog.error) && (
+            <p role="alert" className="workspace-error">
+              {error || sourceCatalog.error || presetCatalog.error}
+            </p>
+          )}
+          <button
+            type="submit"
+            className="workspace-primary"
+            disabled={!source || !preset || busy}
+          >
+            {busy
+              ? 'Запускаем…'
+              : mode === 'whole'
+                ? 'Применить пресет'
+                : 'Запустить разметку'}
+          </button>
+        </fieldset>
+      </form>
+    </>
+  );
+}
+
+function StyleTabs({
+  value,
+  change,
+}: {
+  value: StyleGroup;
+  change: (value: StyleGroup) => void;
+}) {
+  return (
+    <div className="workspace-controls">
+      {(['Композиция', 'Субтитры', 'Реклама'] as const).map((group) => (
+        <button
+          type="button"
+          key={group}
+          aria-pressed={value === group}
+          onClick={() => change(group)}
+        >
+          {group}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+type ScenePatch = Partial<
+  Pick<WorkspaceRunScene, 'selected' | 'startMs' | 'endMs' | 'overrides'>
+>;
+
+function ScenePlayer({
+  api,
+  csrfToken,
+  source,
+  scene,
+  preview,
+  previewBusy,
+  onPreview,
+  onChange,
+}: {
+  api: ClipFlowApi;
+  csrfToken: string;
+  source?: MediaCatalogEntry;
+  scene: WorkspaceRunScene;
+  preview?: string;
+  previewBusy: boolean;
+  onPreview: () => void;
+  onChange: (change: ScenePatch) => void;
+}) {
+  const [raw, setRaw] = useState<{
+    url: string;
+    startMs: number;
+    endMs: number;
+  }>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const selectedRaw =
+    raw?.startMs === scene.startMs && raw.endMs === scene.endMs
+      ? raw.url
+      : undefined;
+  async function showSource() {
+    if (!source) return;
+    setBusy(true);
+    setError('');
+    try {
+      const response = await api.createSourceWindow(
+        source.link.workId,
+        {
+          sourceArtifactId: source.artifact.id,
+          startMs: scene.startMs,
+          endMs: Math.min(scene.endMs, scene.startMs + 10_000),
+        },
+        csrfToken,
+      );
+      setRaw({
+        url: response.contentUrl,
+        startMs: scene.startMs,
+        endMs: scene.endMs,
+      });
+    } catch (reason) {
+      setError(workspaceError(reason));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="workspace-panel workspace-scene-player">
+      <h2>{scene.title ?? `Сцена ${scene.ordinal}`}</h2>
+      {preview || selectedRaw ? (
+        <video
+          className="workspace-source-window"
+          controls
+          playsInline
+          preload="metadata"
+          src={preview ?? selectedRaw}
+        >
+          <track kind="captions" />
+        </video>
+      ) : (
+        <div className="workspace-poster">
+          {source?.thumbnailUrl && (
+            <img alt="" loading="lazy" src={source.thumbnailUrl} />
+          )}
+        </div>
+      )}
+      <div className="workspace-field-grid">
+        <label>
+          Начало, с
+          <input
+            type="number"
+            min={0}
+            step={0.001}
+            value={scene.startMs / 1000}
+            onChange={(event) =>
+              onChange({
+                startMs: Math.round(event.target.valueAsNumber * 1000),
+              })
+            }
+          />
+        </label>
+        <label>
+          Конец, с
+          <input
+            type="number"
+            min={0.001}
+            step={0.001}
+            value={scene.endMs / 1000}
+            onChange={(event) =>
+              onChange({ endMs: Math.round(event.target.valueAsNumber * 1000) })
+            }
+          />
+        </label>
+      </div>
+      <p className="workspace-muted">
+        Длительность {workspaceTime(scene.endMs - scene.startMs)}
+      </p>
+      {scene.selectionReason && <p>{scene.selectionReason}</p>}
+      <div className="workspace-actions">
+        <button
+          type="button"
+          disabled={!source || busy || scene.endMs <= scene.startMs}
+          onClick={() => void showSource()}
+        >
+          {busy ? 'Загрузка…' : 'Посмотреть отрывок'}
+        </button>
+        <button type="button" disabled={previewBusy} onClick={onPreview}>
+          {previewBusy ? 'Готовим…' : 'Предпросмотр оформления'}
+        </button>
+      </div>
+      {error && (
+        <p className="workspace-error" role="alert">
+          {error}
+        </p>
+      )}
+    </section>
+  );
+}
+
+function RunDetail({
+  api,
+  csrfToken,
+  data,
+  refresh,
+}: {
+  api: ClipFlowApi;
+  csrfToken: string;
+  data: WorkspaceRunDetail;
+  refresh: () => void;
+}) {
+  const { run } = data;
+  const sourceCatalog = useWorkspaceData((signal) =>
+    listMediaCatalog({ kind: 'source' }, signal),
+  );
+  const source = sourceCatalog.data?.find(
+    (entry) => entry.artifact.id === run.sourceAssetId,
+  );
+  const initialSceneId =
+    new URLSearchParams(window.location.search).get('scene') ?? '';
+  const [activeId, setActiveId] = useState(initialSceneId);
+  const [patches, setPatches] = useState<Record<string, ScenePatch>>({});
+  const [batch, setBatch] = useState<WorkspaceRunOverrides>();
+  const [scope, setScope] = useState<'batch' | 'scene'>('batch');
+  const [group, setGroup] = useState<StyleGroup>('Композиция');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [previewBusy, setPreviewBusy] = useState(false);
+  const [preview, setPreview] = useState<{ id: string; url: string }>();
+  const scenes = data.scenes.map((scene) => ({
+    ...scene,
+    ...patches[scene.id],
+  }));
+  const active = scenes.find(({ id }) => id === activeId) ?? scenes[0];
+  const selected = scenes.filter(({ selected }) => selected);
+  const baseDraft = run.presetSnapshot?.preset;
+  const baseSettings = baseDraft?.workspace ?? {
+    ...DEFAULT_WORKSPACE_SETTINGS,
+    title: run.title || run.presetId,
+  };
+  const batchDraft = baseDraft && {
+    ...baseDraft,
+    workspace: {
+      ...baseSettings,
+      ...run.settings,
+      ...run.overrides?.settings,
+      ...batch?.settings,
+    },
+    layers: batch?.layers ?? run.overrides?.layers ?? baseDraft.layers,
+    captions: batch?.captions ?? run.overrides?.captions ?? baseDraft.captions,
+  };
+  const sceneDraft = batchDraft && {
+    ...batchDraft,
+    workspace: { ...batchDraft.workspace, ...active?.overrides?.settings },
+    layers: active?.overrides?.layers ?? batchDraft.layers,
+    captions: active?.overrides?.captions ?? batchDraft.captions,
+  };
+  const dirty = Boolean(Object.keys(patches).length || batch);
+
+  useEffect(() => {
+    if (!dirty || busy || previewBusy) return;
+    function beforeUnload(event: BeforeUnloadEvent) {
+      event.preventDefault();
+      event.returnValue = '';
+    }
+    window.addEventListener('beforeunload', beforeUnload);
+    return () => window.removeEventListener('beforeunload', beforeUnload);
+  }, [dirty, busy, previewBusy]);
+
+  function patch(id: string, changes: ScenePatch) {
+    setPreview(undefined);
+    setPatches((current) => ({
+      ...current,
+      [id]: { ...current[id], ...changes },
+    }));
+  }
+
+  function setDraft(draft: WorkspacePresetDraft) {
+    const changes = {
+      settings: draft.workspace,
+      layers: draft.layers,
+      captions: draft.captions,
+    };
+    setPreview(undefined);
+    if (scope === 'batch') setBatch(changes);
+    else if (active) patch(active.id, { overrides: changes });
+  }
+
+  async function persist() {
+    if (!dirty) return;
+    for (const scene of scenes) {
+      if (
+        !Number.isSafeInteger(scene.startMs) ||
+        !Number.isSafeInteger(scene.endMs) ||
+        scene.startMs < 0 ||
+        scene.endMs <= scene.startMs ||
+        (source?.durationMs != null && scene.endMs > source.durationMs)
+      )
+        throw new Error(
+          `Проверьте таймкоды сцены «${scene.title ?? scene.ordinal}».`,
+        );
+    }
+    await saveWorkspaceScenes(
+      api,
+      csrfToken,
+      run.id,
+      Object.entries(patches).map(([id, changes]) => ({ id, ...changes })),
+      batch,
+    );
+    setPatches({});
+    setBatch(undefined);
+    refresh();
+  }
+
+  async function action(runAction: () => Promise<void>) {
+    setBusy(true);
+    setError('');
+    try {
+      await runAction();
+      refresh();
+    } catch (reason) {
+      setError(workspaceError(reason));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function showPreview() {
+    if (!active) return;
+    setPreviewBusy(true);
+    setError('');
+    try {
+      await persist();
+      const url = await previewWorkspaceScene(
+        api,
+        csrfToken,
+        run.id,
+        active.id,
+      );
+      setPreview({ id: active.id, url });
+    } catch (reason) {
+      setError(workspaceError(reason));
+    } finally {
+      setPreviewBusy(false);
+    }
+  }
+
+  const canRender = selected.some(({ status }) =>
+    ['selected', 'failed', 'stopped', 'completed'].includes(status),
+  );
+
+  return (
+    <>
+      <WorkspaceHeading
+        title={run.sourceTitle ?? source?.link.filename ?? run.title}
+      >
+        <RunStatus status={run.status} />
+      </WorkspaceHeading>
+      <p className="workspace-muted">
+        {baseDraft && recipeLabels[baseDraft.processingPresetId]} ·{' '}
+        {baseSettings.title} · v{run.presetVersion}
+        {' · '}
+        {workspaceDate(run.createdAt)} · {scenes.length} сцен
+      </p>
+      {run.errorCode && (
+        <p className="workspace-error" role="alert">
+          {run.errorCode}
+        </p>
+      )}
+      {active && sceneDraft && batchDraft ? (
+        <>
+          <div className="workspace-scene-layout">
+            <section className="workspace-stack" aria-label="Сцены">
+              {scenes.map((scene) => (
+                <article className="workspace-card" key={scene.id}>
+                  <button
+                    type="button"
+                    aria-pressed={active.id === scene.id}
+                    onClick={() => setActiveId(scene.id)}
+                  >
+                    {scene.title ?? `Сцена ${scene.ordinal}`}
+                  </button>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={scene.selected}
+                      onChange={(event) =>
+                        patch(scene.id, { selected: event.target.checked })
+                      }
+                    />
+                    Включить в рендер
+                  </label>
+                  <span className="workspace-time">
+                    {workspaceTime(scene.startMs)} —{' '}
+                    {workspaceTime(scene.endMs)}
+                  </span>
+                  <span className="workspace-status">
+                    {sceneLabels[scene.status] ?? scene.status}
+                  </span>
+                  {scene.errorCode && (
+                    <p className="workspace-error">{scene.errorCode}</p>
+                  )}
+                  {scene.clipVersionId && (
+                    <a
+                      href={`/review/${encodeURIComponent(scene.clipVersionId)}`}
+                    >
+                      Открыть проверку
+                    </a>
+                  )}
+                  {scene.status === 'failed' &&
+                    data.operations.find(
+                      ({ sceneId }) => sceneId === scene.id,
+                    ) && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => {
+                          const operation = data.operations.find(
+                            ({ sceneId }) => sceneId === scene.id,
+                          );
+                          if (operation)
+                            void action(async () => {
+                              await retryWorkspaceOperation(
+                                api,
+                                csrfToken,
+                                run.id,
+                                operation.id,
+                              );
+                            });
+                        }}
+                      >
+                        Повторить
+                      </button>
+                    )}
+                </article>
+              ))}
+            </section>
+            <ScenePlayer
+              key={active.id}
+              api={api}
+              csrfToken={csrfToken}
+              source={source}
+              scene={active}
+              onChange={(value) => patch(active.id, value)}
+              preview={preview?.id === active.id ? preview.url : undefined}
+              previewBusy={previewBusy}
+              onPreview={() => void showPreview()}
+            />
+            <section className="workspace-panel">
+              <h2>Оформление</h2>
+              <div className="workspace-tabs">
+                <button
+                  type="button"
+                  aria-pressed={scope === 'batch'}
+                  onClick={() => setScope('batch')}
+                >
+                  Для выбранных сцен
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={scope === 'scene'}
+                  onClick={() => setScope('scene')}
+                >
+                  Эта сцена
+                </button>
+              </div>
+              <StyleTabs value={group} change={setGroup} />
+              <WorkspaceStyleFields
+                api={api}
+                csrfToken={csrfToken}
+                draft={scope === 'batch' ? batchDraft : sceneDraft}
+                change={setDraft}
+                group={group}
+              />
+              {scope === 'scene' && active.overrides && (
+                <button
+                  type="button"
+                  onClick={() => patch(active.id, { overrides: {} })}
+                >
+                  Вернуть настройки партии
+                </button>
+              )}
+            </section>
+          </div>
+          <div className="workspace-actions workspace-sticky-actions">
+            <span role="status">
+              Выбрано {selected.length} из {scenes.length}
+            </span>
+            {dirty && (
+              <button
+                type="button"
+                disabled={busy || previewBusy}
+                onClick={() => void action(persist)}
+              >
+                Сохранить разметку
+              </button>
+            )}
+            <button
+              type="button"
+              className="workspace-primary"
+              disabled={busy || previewBusy || !canRender}
+              onClick={() =>
+                void action(async () => {
+                  await persist();
+                  await renderWorkspaceScenes(
+                    api,
+                    csrfToken,
+                    run.id,
+                    selected.map(({ id }) => id),
+                  );
+                })
+              }
+            >
+              Отправить на рендер
+            </button>
+          </div>
+        </>
+      ) : (
+        <WorkspaceFeedback
+          empty={
+            run.status === 'selecting'
+              ? 'Сохраняем результаты отбора…'
+              : run.status === 'recognizing'
+                ? 'Распознаём речь…'
+                : 'Сцен пока нет. Проверьте состояние запуска или откройте ручную разметку.'
+          }
+        >
+          <a href={`/workbench?workId=${encodeURIComponent(run.sourceWorkId)}`}>
+            Ручная разметка
+          </a>
+        </WorkspaceFeedback>
+      )}
+      {data.operations
+        .filter(({ sceneId }) => !sceneId)
+        .map((operation) => (
+          <p key={operation.id} className="workspace-actions">
+            {operation.kind === 'recognition'
+              ? 'Распознавание'
+              : operation.kind === 'selection'
+                ? 'Отбор сцен'
+                : operation.kind}
+            {' · '}
+            {operation.errorCode ?? operation.status}
+            {operation.status === 'failed' && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() =>
+                  void action(async () => {
+                    await retryWorkspaceOperation(
+                      api,
+                      csrfToken,
+                      run.id,
+                      operation.id,
+                    );
+                  })
+                }
+              >
+                Повторить
+              </button>
+            )}
+          </p>
+        ))}
+      {error && (
+        <p role="alert" className="workspace-error">
+          {error}
+        </p>
+      )}
+    </>
+  );
+}
+
+function RunPage({
+  api,
+  csrfToken,
+  id,
+}: {
+  api: ClipFlowApi;
+  csrfToken: string;
+  id: string;
+}) {
+  const resource = useWorkspaceData(
+    (signal) => getWorkspaceRun(api, id, signal),
+    3500,
+  );
+  return resource.loading || resource.error || !resource.data ? (
+    <WorkspaceFeedback {...resource} retry={resource.refresh} />
+  ) : (
+    <RunDetail
+      api={api}
+      csrfToken={csrfToken}
+      data={resource.data}
+      refresh={resource.refresh}
+    />
+  );
+}
+
+export function QueuePage({
+  api,
+  csrfToken,
+  id,
+}: {
+  api: ClipFlowApi;
+  csrfToken: string;
+  id?: string;
+}) {
+  return id === 'new' ? (
+    <NewRun api={api} csrfToken={csrfToken} />
+  ) : id ? (
+    <RunPage api={api} csrfToken={csrfToken} id={id} />
+  ) : (
+    <QueueList api={api} />
+  );
+}

@@ -1,15 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import type { Sql, TransactionSql } from 'postgres';
 import {
+  CatalogError,
+  UnknownProcessingPresetError,
+} from '../../modules/catalog/errors.js';
+import {
   createRenderPresetSnapshot,
   parseRenderPreset,
   type RenderPreset,
   type RenderPresetSnapshot,
 } from '../../modules/catalog/render-preset.js';
-import {
-  CatalogError,
-  UnknownProcessingPresetError,
-} from '../../modules/catalog/errors.js';
 
 type PresetRow = {
   id: string;
@@ -142,6 +142,29 @@ export class SqlRenderPresetRepository {
         and w.owner_id = ${actorId} and preset_id = ${presetId}
       order by version desc limit 1`;
     return rows[0] ? parseSnapshot(rows[0]) : undefined;
+  }
+
+  async listForOperator(actorId: string): Promise<
+    readonly {
+      workId: string;
+      snapshot: RenderPresetSnapshot;
+      createdAt: string;
+    }[]
+  > {
+    const rows = await this.sql<
+      (PresetRow & { workId: string; createdAt: Date })[]
+    >`
+      select p.preset_id as id, p.version, p.fingerprint, p.snapshot,
+             p.work_id as "workId", p.created_at as "createdAt"
+      from render_presets p
+      join works w on w.id = p.work_id
+      where w.owner_id = ${actorId}
+      order by p.created_at desc, p.work_id, p.preset_id, p.version desc`;
+    return rows.map(({ workId, createdAt, ...row }) => ({
+      workId,
+      createdAt: createdAt.toISOString(),
+      snapshot: parseSnapshot(row),
+    }));
   }
 
   async list(

@@ -1,6 +1,6 @@
 import {
-  audioMixRequiresRender,
   type AudioMixSpec,
+  audioMixRequiresRender,
   validateAudioMixSpec,
 } from './audio-mix.js';
 import {
@@ -11,14 +11,14 @@ import {
 } from './canonical.js';
 import { CatalogValidationError } from './errors.js';
 import {
-  parseWorkspacePresetSettings,
-  type WorkspacePresetSettings,
-} from './workspace-preset-settings.js';
-import {
   type ArtifactRole,
   getProcessingPreset,
   type ProcessingPresetId,
 } from './processing-presets.js';
+import {
+  parseWorkspacePresetSettings,
+  type WorkspacePresetSettings,
+} from './workspace-preset-settings.js';
 
 // RenderPreset answers "how do we style a chosen result". It references reusable
 // materials by immutable Artifact ID and SHA-256; concrete per-run sources live

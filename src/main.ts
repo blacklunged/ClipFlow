@@ -49,10 +49,9 @@ import {
   SourceRequestError,
 } from './contracts/source.js';
 import { ClipLibraryController } from './infrastructure/http/clip-library-controller.js';
-import { ReviewMedia } from './modules/clips/library/review-media.js';
-import { ClipLibrary } from './modules/clips/library/library.js';
 import { sendPreviewBytes } from './infrastructure/http/range-stream.js';
 import { HttpsSourceUrlNormalizer } from './infrastructure/http/source-url.js';
+import { WorkspacePresetController } from './infrastructure/http/workspace-preset-controller.js';
 import { ClipyyyAdapter } from './infrastructure/media/clipyyy-adapter.js';
 import { ClipyyyAsrAdapter } from './infrastructure/media/clipyyy-asr-adapter.js';
 import { FfmpegBannerFrameExtractor } from './infrastructure/media/ffmpeg-banner-frame.js';
@@ -73,9 +72,9 @@ import {
   cleanupOrphanedTemporaryDirectories,
   markTemporaryPathActive,
 } from './infrastructure/process/temporary-artifacts.js';
-import { S3ObjectClient } from './infrastructure/storage/s3-object-client.js';
 import type { ArtifactContentReader } from './infrastructure/storage/artifact-content-reader.js';
 import { createArtifactStorageRuntime } from './infrastructure/storage/artifact-storage-runtime.js';
+import { S3ObjectClient } from './infrastructure/storage/s3-object-client.js';
 import { SqlArtifactRegistry } from './infrastructure/storage/sql-artifact-registry.js';
 import { SqlArtifactTagRepository } from './infrastructure/storage/sql-artifact-tag-repository.js';
 import { SqlCaptionWords } from './infrastructure/storage/sql-caption-words.js';
@@ -97,11 +96,6 @@ import { SqlUploadSessionRepository } from './infrastructure/storage/sql-upload-
 import { SqlWorkArtifactRepository } from './infrastructure/storage/sql-work-artifact-repository.js';
 import { OperatorSession } from './modules/access/session.js';
 import { verifyManualResult } from './modules/access/verify-result.js';
-import {
-  BannerFrameNotFound,
-  BannerFrameService,
-} from './modules/clips/composition/banner-frame.js';
-import { BannerSettingsError } from './modules/clips/composition/banner-settings.js';
 import { CatalogError } from './modules/catalog/errors.js';
 import type { RenderBatchInput } from './modules/catalog/render-batch.js';
 import type { RenderPreset } from './modules/catalog/render-preset.js';
@@ -110,7 +104,18 @@ import {
   CAPTION_FONT_OPTIONS,
   CaptionFontError,
 } from './modules/clips/captions/caption-fonts.js';
+import {
+  BannerFrameNotFound,
+  BannerFrameService,
+} from './modules/clips/composition/banner-frame.js';
+import { BannerSettingsError } from './modules/clips/composition/banner-settings.js';
 import { InsertSettingsError } from './modules/clips/composition/insert-settings.js';
+import {
+  DirectClipError,
+  DirectClipService,
+} from './modules/clips/direct/direct-clip.js';
+import { ClipLibrary } from './modules/clips/library/library.js';
+import { ReviewMedia } from './modules/clips/library/review-media.js';
 import { Mp4QualityChecker } from './modules/clips/quality/mp4-quality.js';
 import {
   BannerCaptionOverlapError,
@@ -118,10 +123,6 @@ import {
   WorkRenderError,
   WorkRenderService,
 } from './modules/clips/render/work-render.js';
-import {
-  DirectClipError,
-  DirectClipService,
-} from './modules/clips/direct/direct-clip.js';
 import {
   type HighlightFrameContext,
   type HighlightFrameDirection,
@@ -137,12 +138,12 @@ import {
   HighlightServiceError,
   type UpdateHighlightInput,
 } from './modules/highlights/service.js';
+import { BackgroundCopyService } from './modules/pipeline/background-copy.js';
 import {
   BackgroundEpisodeSelectionService,
   EpisodeSelectionError,
   EpisodeSelectionInputs,
 } from './modules/pipeline/background-episode-selection.js';
-import { BackgroundCopyService } from './modules/pipeline/background-copy.js';
 import { BackgroundRenderService } from './modules/pipeline/background-render.js';
 import { WorkExchange } from './modules/pipeline/exchange.js';
 import {
@@ -175,12 +176,12 @@ import {
   ClipProductionError,
   ClipProductionService,
 } from './modules/sources/clip-production.js';
+import { MaterializedWorkArtifactRepository } from './modules/sources/materialized-work-artifacts.js';
 import {
   type AcceptedMedia,
   MediaIntake,
   MediaIntakeError,
 } from './modules/sources/media-intake.js';
-import { MaterializedWorkArtifactRepository } from './modules/sources/materialized-work-artifacts.js';
 import {
   MediaValidationError,
   RoleMediaValidator,
@@ -2537,6 +2538,7 @@ async function bootstrap(): Promise<void> {
       CaptionFontsController,
       WorksController,
       CatalogController,
+      WorkspacePresetController,
       ClipLibraryController,
       PreviewController,
       ArtifactsController,

@@ -1,10 +1,10 @@
 import type { CaptionStyleSettings } from '../clips/captions/caption-fonts.js';
-import { resolveBannerInterval } from '../clips/composition/banner-timing.js';
 import {
   BANNER_CANVAS,
   type BannerSettings,
   parseBannerSettings,
 } from '../clips/composition/banner-settings.js';
+import { resolveBannerInterval } from '../clips/composition/banner-timing.js';
 import type { InsertSettings } from '../clips/composition/insert-settings.js';
 import {
   type CompositionLayout,

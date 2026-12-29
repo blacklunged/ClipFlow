@@ -1,24 +1,24 @@
 /// <reference types="node" />
 
+import type { CaptionStyleSettings } from '../../src/modules/clips/captions/caption-fonts.js';
 import type { BannerFrameInput } from '../../src/modules/clips/composition/banner-frame.js';
 import type {
   BannerRect,
   BannerSettings,
 } from '../../src/modules/clips/composition/banner-settings.js';
+import type { FramingMap } from '../../src/modules/clips/composition/framing.js';
 import type { InsertSettings } from '../../src/modules/clips/composition/insert-settings.js';
 import type { CompositionLayout } from '../../src/modules/clips/composition/layout.js';
-import type { FramingMap } from '../../src/modules/clips/composition/framing.js';
-import type { CaptionStyleSettings } from '../../src/modules/clips/captions/caption-fonts.js';
 import type { RenderProfileName } from '../../src/modules/clips/render/clip-renderer.js';
 
 export type {
   BannerFrameInput,
   BannerRect,
   BannerSettings,
-  InsertSettings,
+  CaptionStyleSettings,
   CompositionLayout,
   FramingMap,
-  CaptionStyleSettings,
+  InsertSettings,
   RenderProfileName,
 };
 
@@ -1016,7 +1016,7 @@ export class ClipFlowApi {
     }
     return response;
   }
-  private async json<T>(
+  async json<T>(
     path: string,
     method: 'GET' | 'POST' | 'PATCH',
     body?: unknown,
@@ -1035,6 +1035,9 @@ export class ClipFlowApi {
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     return (await response.json()) as T;
+  }
+  currentSession(signal?: AbortSignal): Promise<SessionView> {
+    return this.json('/session', 'GET', undefined, undefined, signal);
   }
   session(token: string): Promise<SessionView> {
     return this.json('/session', 'POST', { token });
