@@ -33,11 +33,13 @@ export class SqlArtifactRegistry implements ArtifactRegistry {
         etag: string | null;
         sizeBytes: string;
         sha256: string;
+        kind: string;
+        mediaType: string;
       }[]
     >`
       select id, storage_key as "storageKey", storage_backend as "backend",
              storage_version as "versionId", storage_etag as "etag",
-             size_bytes as "sizeBytes", sha256
+             size_bytes as "sizeBytes", sha256, kind, media_type as "mediaType"
       from artifacts a where id = ${id} and validation_status = 'accepted'
         and (
           (${pendingRemoval} and exists (

@@ -22,6 +22,7 @@ import {
 import { PreviewError } from './preview-error.js';
 import {
   buildPreviewCacheKey,
+  isPreviewCacheExpired,
   type PreviewBlobStorage,
   type PreviewCacheRecord,
   type PreviewCacheRepository,
@@ -29,7 +30,6 @@ import {
   type PreviewSource,
   type PreviewSourceCatalog,
   type PreviewWorkAccess,
-  isPreviewCacheExpired,
   quotedEtag,
   resolvePreviewCacheTtlMs,
   type SourceFrameMedia,
@@ -280,7 +280,7 @@ export class SourcePreviewService {
         }
         const id = this.newId();
         const storageKey = `${kind}/${cacheKey}/${id}.jpg`;
-        let stored: { sizeBytes: number; sha256: string };
+        let stored: { sizeBytes: number; sha256: string; storageKey?: string };
         try {
           stored = await this.dependencies.storage.writeFile(
             storageKey,
@@ -301,7 +301,7 @@ export class SourcePreviewService {
           sourceSha256: source.sha256,
           kind,
           cacheKey,
-          storageKey,
+          storageKey: stored.storageKey ?? storageKey,
           mediaType: generated.mediaType,
           sizeBytes: stored.sizeBytes,
           offsetMs: selected.timestampMs,
@@ -325,13 +325,13 @@ export class SourcePreviewService {
           const saved = await this.dependencies.cache.insertReady(record);
           if (!saved.inserted) {
             await this.dependencies.storage
-              .remove(storageKey)
+              .remove(record.storageKey)
               .catch(() => undefined);
             return { record: saved.record, cached: true as const };
           }
           if (
             saved.replacedStorageKey &&
-            saved.replacedStorageKey !== storageKey
+            saved.replacedStorageKey !== record.storageKey
           )
             await this.dependencies.storage
               .remove(saved.replacedStorageKey)
@@ -339,7 +339,7 @@ export class SourcePreviewService {
           return { record: saved.record, cached: false as const };
         } catch (error) {
           await this.dependencies.storage
-            .remove(storageKey)
+            .remove(record.storageKey)
             .catch(() => undefined);
           throw error;
         }
@@ -395,7 +395,7 @@ export class SourcePreviewService {
         }
         const id = this.newId();
         const storageKey = `frame-index/${cacheKey}/${id}.cfvfr`;
-        let stored: { sizeBytes: number; sha256: string };
+        let stored: { sizeBytes: number; sha256: string; storageKey?: string };
         try {
           stored = await this.dependencies.storage.write(storageKey, bytes);
         } catch (error) {
@@ -411,7 +411,7 @@ export class SourcePreviewService {
           sourceSha256: source.sha256,
           kind: 'frame_index',
           cacheKey,
-          storageKey,
+          storageKey: stored.storageKey ?? storageKey,
           mediaType: 'application/vnd.clipflow.vfr-index',
           sizeBytes: stored.sizeBytes,
           offsetMs: null,
@@ -435,13 +435,13 @@ export class SourcePreviewService {
           const saved = await this.dependencies.cache.insertReady(record);
           if (!saved.inserted) {
             await this.dependencies.storage
-              .remove(storageKey)
+              .remove(record.storageKey)
               .catch(() => undefined);
             return this.readFrameIndexRecord(saved.record);
           }
           if (
             saved.replacedStorageKey &&
-            saved.replacedStorageKey !== storageKey
+            saved.replacedStorageKey !== record.storageKey
           )
             await this.dependencies.storage
               .remove(saved.replacedStorageKey)
@@ -449,7 +449,7 @@ export class SourcePreviewService {
           return index;
         } catch (error) {
           await this.dependencies.storage
-            .remove(storageKey)
+            .remove(record.storageKey)
             .catch(() => undefined);
           throw error;
         }

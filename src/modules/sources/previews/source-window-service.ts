@@ -11,6 +11,7 @@ import {
 import { PreviewError } from './preview-error.js';
 import {
   buildPreviewCacheKey,
+  isPreviewCacheExpired,
   type PreviewBlobStorage,
   type PreviewCacheRecord,
   type PreviewCacheRepository,
@@ -18,7 +19,6 @@ import {
   type PreviewSource,
   type PreviewSourceCatalog,
   type PreviewWorkAccess,
-  isPreviewCacheExpired,
   quotedEtag,
   resolvePreviewCacheTtlMs,
   type SourceWindowMedia,
@@ -143,7 +143,7 @@ export class SourceWindowService {
         }
         const id = this.newId();
         const storageKey = `source-window/${cacheKey}/${id}.mp4`;
-        let stored: { sizeBytes: number; sha256: string };
+        let stored: { sizeBytes: number; sha256: string; storageKey?: string };
         try {
           stored = await this.dependencies.storage.writeFile(
             storageKey,
@@ -164,7 +164,7 @@ export class SourceWindowService {
           sourceSha256: source.sha256,
           kind: 'source_window',
           cacheKey,
-          storageKey,
+          storageKey: stored.storageKey ?? storageKey,
           mediaType: generated.mediaType,
           sizeBytes: stored.sizeBytes,
           offsetMs: actualStartMs,
@@ -188,13 +188,13 @@ export class SourceWindowService {
           const saved = await this.dependencies.cache.insertReady(record);
           if (!saved.inserted) {
             await this.dependencies.storage
-              .remove(storageKey)
+              .remove(record.storageKey)
               .catch(() => undefined);
             return { record: saved.record, cached: true as const };
           }
           if (
             saved.replacedStorageKey &&
-            saved.replacedStorageKey !== storageKey
+            saved.replacedStorageKey !== record.storageKey
           )
             await this.dependencies.storage
               .remove(saved.replacedStorageKey)
@@ -202,7 +202,7 @@ export class SourceWindowService {
           return { record: saved.record, cached: false as const };
         } catch (error) {
           await this.dependencies.storage
-            .remove(storageKey)
+            .remove(record.storageKey)
             .catch(() => undefined);
           throw error;
         }

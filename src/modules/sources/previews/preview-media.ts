@@ -34,6 +34,7 @@ export interface PreviewSourceCatalog {
 }
 
 export interface StoredPreviewBlob {
+  readonly storageKey?: string;
   readonly sizeBytes: number;
   readonly sha256: string;
 }

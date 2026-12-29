@@ -83,7 +83,11 @@ import {
   markTemporaryPathActive,
 } from './infrastructure/process/temporary-artifacts.js';
 import type { ArtifactContentReader } from './infrastructure/storage/artifact-content-reader.js';
-import { createArtifactStorageRuntime } from './infrastructure/storage/artifact-storage-runtime.js';
+import {
+  createArtifactStorageRuntime,
+  s3ObjectStoreFromConfig,
+} from './infrastructure/storage/artifact-storage-runtime.js';
+import { ObjectPreviewBlobStore } from './infrastructure/storage/object-preview-blob-store.js';
 import { S3ObjectClient } from './infrastructure/storage/s3-object-client.js';
 import { SqlArtifactRegistry } from './infrastructure/storage/sql-artifact-registry.js';
 import { SqlArtifactTagRepository } from './infrastructure/storage/sql-artifact-tag-repository.js';
@@ -2365,7 +2369,15 @@ async function bootstrap(): Promise<void> {
     db,
     artifactStorage.materializer,
   );
-  const previewStorage = new FilePreviewBlobStore(previewDir);
+  const localPreviews = new FilePreviewBlobStore(previewDir);
+  const previewStorage =
+    storageConfig.backend === 's3'
+      ? new ObjectPreviewBlobStore(
+          s3ObjectStoreFromConfig(storageConfig),
+          storageConfig.prefix,
+          localPreviews,
+        )
+      : localPreviews;
   const frameMedia = new FfmpegSourcePreview({
     ffmpegBinary: ffmpegBin,
     ffprobeBinary: env.CLIPFLOW_FFPROBE_BIN ?? 'ffprobe',
