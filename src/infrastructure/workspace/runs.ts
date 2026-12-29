@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { Sql, TransactionSql } from 'postgres';
 import { CatalogValidationError } from '../../modules/catalog/errors.js';
 import { getProcessingPreset } from '../../modules/catalog/processing-presets.js';
@@ -255,28 +255,64 @@ export class WorkspaceRunsService {
   async get(runId: string, actorId: string) {
     const detail = await this.repository.detail(runId, actorId);
     if (!detail) throw new WorkspaceRunError('NOT_FOUND');
-    const run = detail.run;
-    const scenes = detail.scenes;
     await this.repository.refreshStatus(runId);
-    const fresh = await this.repository.get(runId, actorId);
+    const refreshed = await this.repository.detail(runId, actorId);
+    const run = refreshed?.run ?? detail.run;
+    const scenes = refreshed?.scenes ?? detail.scenes;
     return {
-      run: this.summary(fresh ?? run),
+      run: this.summary(run),
       presetSnapshot: run.presetSnapshot,
       settings: run.settings,
       errorCode:
         scenes.find((scene) => scene.status === 'failed')?.errorCode ?? null,
       scenes: scenes.map((scene) => this.sceneView(scene)),
-      operations: scenes
-        .filter((scene) => scene.renderRunId)
-        .map((scene) => ({
-          operationId: scene.id,
-          sceneId: scene.id,
-          runId: scene.renderRunId,
-          status: scene.status,
-          artifactId: scene.artifactId,
-          versionId: scene.versionId,
-          errorCode: scene.errorCode,
-        })),
+      operations: [
+        ...(run.recognitionRunId ||
+        run.recognitionErrorCode ||
+        run.status === 'recognizing'
+          ? [
+              {
+                operationId: 'recognition',
+                kind: 'recognition',
+                runId: run.recognitionRunId,
+                status: run.recognitionErrorCode
+                  ? 'failed'
+                  : run.status === 'recognizing'
+                    ? 'running'
+                    : 'completed',
+                errorCode: run.recognitionErrorCode,
+              },
+            ]
+          : []),
+        ...(run.selectionRunId || run.status === 'selecting'
+          ? [
+              {
+                operationId: 'selection',
+                kind: 'selection',
+                runId: run.selectionRunId,
+                status:
+                  run.status === 'failed'
+                    ? 'failed'
+                    : run.status === 'selecting'
+                      ? 'running'
+                      : 'completed',
+                errorCode: null,
+              },
+            ]
+          : []),
+        ...scenes
+          .filter((scene) => scene.renderRunId)
+          .map((scene) => ({
+            operationId: scene.id,
+            kind: 'render',
+            sceneId: scene.id,
+            runId: scene.renderRunId,
+            status: scene.status,
+            artifactId: scene.artifactId,
+            versionId: scene.versionId,
+            errorCode: scene.errorCode,
+          })),
+      ],
     };
   }
 
@@ -337,15 +373,16 @@ export class WorkspaceRunsService {
     const transcript = body.transcript;
     if (!direct) {
       if (
-        !transcript ||
-        typeof transcript !== 'object' ||
-        Array.isArray(transcript) ||
-        typeof (transcript as Record<string, unknown>).transcriptId !==
-          'string' ||
-        !Number.isSafeInteger(
-          (transcript as Record<string, unknown>).revision,
-        ) ||
-        ((transcript as Record<string, unknown>).revision as number) < 1
+        transcript !== undefined &&
+        (!transcript ||
+          typeof transcript !== 'object' ||
+          Array.isArray(transcript) ||
+          typeof (transcript as Record<string, unknown>).transcriptId !==
+            'string' ||
+          !Number.isSafeInteger(
+            (transcript as Record<string, unknown>).revision,
+          ) ||
+          ((transcript as Record<string, unknown>).revision as number) < 1)
       )
         throw new WorkspaceRunError('TRANSCRIPT_REQUIRED', 'transcript');
       if (
@@ -374,11 +411,13 @@ export class WorkspaceRunsService {
         ...processingSnapshot(preset),
         transcript: direct
           ? null
-          : {
-              transcriptId: (transcript as Record<string, unknown>)
-                .transcriptId,
-              revision: (transcript as Record<string, unknown>).revision,
-            },
+          : transcript
+            ? {
+                transcriptId: (transcript as Record<string, unknown>)
+                  .transcriptId,
+                revision: (transcript as Record<string, unknown>).revision,
+              }
+            : null,
       },
       settings: resolved as unknown as Record<string, unknown>,
       selectionRequestKey,
@@ -697,6 +736,51 @@ export class WorkspaceRunsService {
     if (scene.status !== 'failed')
       throw new WorkspaceRunError('SCENE_NOT_FAILED');
     return this.enqueueScene(actorId, detail.run, scene, true);
+  }
+
+  async retryOperation(actorId: string, runId: string, operationId: string) {
+    const run = await this.repository.get(runId, actorId);
+    if (!run) throw new WorkspaceRunError('NOT_FOUND');
+    if (operationId === 'recognition') {
+      if (!(await this.repository.retryRecognition(runId, actorId)))
+        throw new WorkspaceRunError('OPERATION_NOT_RETRYABLE');
+      return this.get(runId, actorId);
+    }
+    if (operationId === 'selection') {
+      if (!run.selectionRunId)
+        throw new WorkspaceRunError('OPERATION_NOT_RETRYABLE');
+      const selectionStatus = await this.repository.pipelineStatus(
+        run.selectionRunId,
+        actorId,
+      );
+      if (
+        !selectionStatus ||
+        !['failed', 'cancelled'].includes(selectionStatus.status)
+      )
+        throw new WorkspaceRunError('OPERATION_NOT_RETRYABLE');
+      const transcript = run.processingSnapshot.transcript as
+        | { transcriptId: string; revision: number }
+        | null
+        | undefined;
+      if (
+        !transcript?.transcriptId ||
+        !Number.isSafeInteger(transcript.revision)
+      )
+        throw new WorkspaceRunError('TRANSCRIPT_REQUIRED');
+      const requestKey = `workspace-selection-${run.id}-${randomUUID()}`;
+      if (!(await this.repository.retrySelection(runId, actorId, requestKey)))
+        throw new WorkspaceRunError('OPERATION_NOT_RETRYABLE');
+      const retryRun = await this.repository.get(runId, actorId);
+      if (!retryRun) throw new WorkspaceRunError('NOT_FOUND');
+      await this.startEpisodeSelection(
+        retryRun,
+        actorId,
+        transcript.transcriptId,
+        transcript.revision,
+      );
+      return this.get(runId, actorId);
+    }
+    return this.retryScene(actorId, runId, operationId);
   }
 
   async previewInput(actorId: string, runId: string, sceneId: string) {

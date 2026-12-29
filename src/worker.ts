@@ -11,7 +11,11 @@ import {
   BackgroundEpisodeSelectionHandler,
   EpisodeSelectionInputs,
 } from './modules/pipeline/background-episode-selection.js';
-import { BackgroundRecognitionHandler } from './modules/transcription/background-recognition.js';
+import {
+  BackgroundRecognitionHandler,
+  BackgroundRecognitionService,
+} from './modules/transcription/background-recognition.js';
+import { RecognitionScopeService } from './modules/transcription/recognition-scope.js';
 import 'reflect-metadata';
 import { randomUUID } from 'node:crypto';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
@@ -64,7 +68,10 @@ import {
   BackgroundRenderService,
 } from './modules/pipeline/background-render.js';
 import { PipelineRunService } from './modules/pipeline/run.js';
-import { EPISODE_SELECTION_STAGE } from './modules/pipeline/step-state.js';
+import {
+  EPISODE_SELECTION_STAGE,
+  PipelineStepStateService,
+} from './modules/pipeline/step-state.js';
 import { WorkRepository } from './modules/pipeline/work.js';
 import { PipelineWorkerRunner } from './modules/pipeline/worker-runner.js';
 import { ChunkedUploadService } from './modules/sources/chunked-upload.js';
@@ -75,6 +82,7 @@ import { RoleMediaValidator } from './modules/sources/media-validator.js';
 import { RemoteFileImporter } from './modules/sources/remote-file-import.js';
 import { ResumableObjectStager } from './modules/sources/resumable-object-stager.js';
 import { TranscriptionService } from './modules/transcription/service.js';
+import { WorkspaceRecognitionDispatcher } from './modules/workspace/recognition.js';
 
 const databaseUrl = process.env.DATABASE_URL?.trim();
 if (!databaseUrl)
@@ -250,6 +258,22 @@ const remoteImport = new BackgroundRemoteImportHandler(
   remoteImporter,
   remoteMaxAttempts,
 );
+const transcriptCache = new SqlTranscriptCache(db);
+const asrAdapter = new ClipyyyAsrAdapter(
+  process.env,
+  process.env.CLIPFLOW_JOB_DIR ?? '.clipflow/jobs',
+);
+const recognitionOperations = new BackgroundRecognitionService(
+  pipelineRuns,
+  new PipelineStepStateService(db),
+  transcriptCache,
+  asrAdapter,
+);
+const recognitionScope = new RecognitionScopeService({
+  works,
+  links,
+  recognition: recognitionOperations,
+});
 const recognition = new BackgroundRecognitionHandler(
   db,
   links,
@@ -260,11 +284,8 @@ const recognition = new BackgroundRecognitionHandler(
     resources: mediaResources,
     ffmpegTimeoutMs,
   }),
-  new ClipyyyAsrAdapter(
-    process.env,
-    process.env.CLIPFLOW_JOB_DIR ?? '.clipflow/jobs',
-  ),
-  new SqlTranscriptCache(db),
+  asrAdapter,
+  transcriptCache,
 );
 const highlightService = new HighlightService(
   new SqlHighlightRepository(db),
@@ -285,6 +306,11 @@ const workspaceRuns = new WorkspaceRunsService(
   episodeSelections,
   backgroundRenders,
   directClips,
+);
+const workspaceRecognition = new WorkspaceRecognitionDispatcher(
+  db,
+  recognitionScope,
+  workspaceRuns,
 );
 const render = new BackgroundRenderHandler(db, renders, library, workspaceRuns);
 const episodeSelection = new BackgroundEpisodeSelectionHandler(
@@ -356,7 +382,10 @@ async function runWorker(): Promise<void> {
     await db`SELECT 1 FROM pipeline_steps LIMIT 1`;
     await setReadiness(true);
     process.stdout.write(`ClipFlow worker ${workerId} started\n`);
-    await runner.run(shutdown.signal);
+    await Promise.all([
+      runner.run(shutdown.signal),
+      workspaceRecognition.run(shutdown.signal),
+    ]);
   } finally {
     process.off('SIGINT', stop);
     process.off('SIGTERM', stop);

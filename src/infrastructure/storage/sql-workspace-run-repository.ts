@@ -35,6 +35,9 @@ export interface WorkspaceRunRow {
   settings: Record<string, unknown>;
   selectionRunId: string | null;
   selectionRequestKey: string | null;
+  recognitionRunId: string | null;
+  recognitionGeneration: number;
+  recognitionErrorCode: string | null;
   autoRender: boolean;
   status: WorkspaceRunStatus;
   sceneCount: number;
@@ -77,6 +80,9 @@ interface RunDbRow {
   settings: unknown;
   selection_run_id: string | null;
   selection_request_key: string | null;
+  recognition_run_id: string | null;
+  recognition_generation: number;
+  recognition_error_code: string | null;
   auto_render: boolean;
   status: WorkspaceRunStatus;
   scene_count: number;
@@ -130,6 +136,9 @@ function toRun(row: RunDbRow): WorkspaceRunRow {
     settings: jsonObject(row.settings),
     selectionRunId: row.selection_run_id,
     selectionRequestKey: row.selection_request_key,
+    recognitionRunId: row.recognition_run_id,
+    recognitionGeneration: row.recognition_generation,
+    recognitionErrorCode: row.recognition_error_code,
     autoRender: row.auto_render,
     status: row.status,
     sceneCount: row.scene_count ?? 0,
@@ -183,7 +192,9 @@ const runSelect = (sql: Sql | TransactionSql) => sql`
   SELECT r.id, r.actor_id, r.source_work_id, w.title AS source_title,
          r.source_artifact_id, r.preset_work_id, r.preset_id, r.preset_version,
          r.preset_snapshot, r.processing_snapshot, r.settings,
-         r.selection_run_id, r.selection_request_key, r.auto_render,
+         r.selection_run_id, r.selection_request_key,
+         r.recognition_run_id, r.recognition_generation,
+         r.recognition_error_code, r.auto_render,
          r.status, r.created_at, r.updated_at,
          (SELECT count(*)::int FROM workspace_run_scenes s
           WHERE s.run_id = r.id AND s.selected) AS scene_count,
@@ -351,6 +362,62 @@ export class SqlWorkspaceRunRepository {
           autoRender: rows[0].auto_render,
         }
       : undefined;
+  }
+
+  async pipelineStatus(
+    pipelineRunId: string,
+    actorId: string,
+  ): Promise<{ status: string; errorCode: string | null } | undefined> {
+    const rows = await this.sql<
+      { status: string; error_code: string | null }[]
+    >`
+      SELECT CASE
+        WHEN bool_or(ps.status = 'failed') THEN 'failed'
+        WHEN bool_or(ps.status = 'cancelled') THEN 'cancelled'
+        WHEN bool_or(ps.status = 'running') THEN 'running'
+        WHEN bool_or(ps.status IN ('pending', 'queued')) THEN 'queued'
+        WHEN bool_and(ps.status = 'succeeded') THEN 'succeeded'
+        ELSE 'unknown' END AS status,
+        (SELECT pa.failure_code
+         FROM pipeline_steps ps2
+         LEFT JOIN LATERAL (
+           SELECT failure_code FROM pipeline_attempts
+           WHERE step_id = ps2.id ORDER BY attempt_no DESC LIMIT 1
+         ) pa ON true
+         WHERE ps2.run_id = r.id ORDER BY ps2.created_at DESC LIMIT 1) AS error_code
+      FROM pipeline_runs r JOIN works w ON w.id = r.work_id
+      JOIN pipeline_steps ps ON ps.run_id = r.id
+      WHERE r.id = ${pipelineRunId} AND w.owner_id = ${actorId}
+      GROUP BY r.id`;
+    return rows[0]
+      ? { status: rows[0].status, errorCode: rows[0].error_code }
+      : undefined;
+  }
+
+  async retryRecognition(runId: string, actorId: string): Promise<boolean> {
+    const rows = await this.sql`
+      UPDATE workspace_runs
+      SET status = 'recognizing', recognition_run_id = NULL,
+          recognition_generation = recognition_generation + 1,
+          recognition_error_code = NULL, updated_at = now()
+      WHERE id = ${runId} AND actor_id = ${actorId} AND status = 'failed'
+        AND recognition_error_code IS NOT NULL
+      RETURNING id`;
+    return rows.length > 0;
+  }
+
+  async retrySelection(
+    runId: string,
+    actorId: string,
+    requestKey: string,
+  ): Promise<boolean> {
+    const rows = await this.sql`
+      UPDATE workspace_runs
+      SET status = 'selecting', selection_run_id = NULL,
+          selection_request_key = ${requestKey}, updated_at = now()
+      WHERE id = ${runId} AND actor_id = ${actorId} AND status = 'failed'
+      RETURNING id`;
+    return rows.length > 0;
   }
 
   async addSelectionScenes(

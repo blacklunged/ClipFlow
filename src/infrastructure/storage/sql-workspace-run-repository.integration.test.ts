@@ -30,6 +30,7 @@ describe('SQL workspace run repository', { skip: !databaseUrl }, () => {
       await applyMigration(db, 'migrations/0006_pipeline_runs.sql');
       await applyMigration(db, 'migrations/0017_clip_versions.sql');
       await applyMigration(db, 'migrations/0031_workspace_runs.sql');
+      await applyMigration(db, 'migrations/0034_workspace_recognition.sql');
 
       const actorId = 'operator-workspace';
       const sourceWorkId = 'source-work';
