@@ -88,3 +88,13 @@ export class PublicationUploadError extends Error {
     this.name = 'PublicationUploadError';
   }
 }
+
+// Persistence port for reconciliation and channel control (B05.06). It is the
+// upload repository plus the one read the stop-channel command needs: the set
+// of scheduled publications that belong to a channel being stopped.
+export interface PublicationReconciliationRepository
+  extends PublicationUploadRepository {
+  listScheduledPublicationIdsByAccount(
+    accountId: string,
+  ): Promise<readonly string[]>;
+}

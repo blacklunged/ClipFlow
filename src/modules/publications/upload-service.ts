@@ -278,7 +278,31 @@ export class PublicationUploadService {
         publication.accountId,
       );
     } catch {
-      return skipped(publication);
+      // An expired or revoked credential stops the channel queue (B05.06): the
+      // account is marked so the scheduler stops claiming new rows, and the
+      // attempt itself is left untouched for a later re-authorization.
+      const now = this.now();
+      await this.repository.setAccountStatus(
+        publication.accountId,
+        'authorization_required',
+        now.toISOString(),
+      );
+      await this.appendEvent(
+        publication.id,
+        null,
+        'platform_authorization_expired',
+        publication.state,
+        publication.state,
+        'worker',
+        { videoId },
+      );
+      return {
+        status: 'skipped',
+        publication,
+        attempt: null,
+        videoId,
+        failureCode: 'YOUTUBE_AUTH_REQUIRED',
+      };
     }
     const snapshot = await this.provider.getVideoStatus({
       accessToken,
@@ -311,6 +335,14 @@ export class PublicationUploadService {
       externalVideoId: videoId,
     });
     await this.repository.savePublication(publication, now.toISOString());
+    // A confirmed platform restriction stops the whole channel queue. The row
+    // is terminal, so a deletion or rejection never triggers re-publication.
+    if (classification === 'restricted')
+      await this.repository.setAccountStatus(
+        publication.accountId,
+        'restricted',
+        now.toISOString(),
+      );
     await this.appendEvent(
       publication.id,
       null,

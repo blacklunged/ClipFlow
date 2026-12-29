@@ -46,6 +46,27 @@
 
 `upload-service.test.ts` и `video-upload-provider.test.ts` покрывают успех, отказ до старта, неизвестный ответ после старта и отсутствие второй вставки. `google-youtube-upload-provider.test.ts` проверяет resumable-сессию, разбор `videos.list` и маппинг квоты. `src/integration/publication-upload-repository.integration.test.ts` проверяет шифрование сессии и запись состояния в реальный PostgreSQL через `test/e2e/integration.sh` (`0026`/`verify_0026`). Живой `videos.insert` требует канала и разрешения (B05.08).
 
+## Reconciliation и остановка канала
+
+`reconciliation-service.ts` закрывает неизвестный исход уже начатой загрузки и управляет остановкой канала. Он не пишет новых секретов и опирается на те же таблицы (`publications`, `publication_attempts`, `publication_events`, `publication_upload_sessions`).
+
+- `resolveUnknownOutcome` возобновляет сохранённую resumable-сессию через `InsertVideoResume` и связывает `videoId` при ответе платформы. Новая вставка не открывается: без сохранённой сессии строка остаётся `reconcile_required`.
+- `linkKnownVideo` повторно связывает внешний ID, который оператор уже нашёл в канале. Это ручной путь из `reconcile_required`; повтор с тем же ID идемпотентен.
+- `stopChannel` переводит канал в `restricted`/`authorization_required` и останавливает ещё не начатые `scheduled`-публикации. Уже опубликованные строки не трогаются.
+
+### Инварианты reconciliation
+
+- Таймаут или потеря ответа после старта оставляет публикацию `reconcile_required`; автоматический повтор запрещён до явного подтверждения (`reconciliationConfirmed`).
+- `resolveUnknownOutcome` использует только сохранённую сессию; отсутствие сессии, истёкшая сессия (`YOUTUBE_NOT_FOUND`) или неизвестный ответ сохраняют состояние и пишут событие `reconciliation_unresolved`.
+- Истёкшая авторизация переводит затронутую строку в `restricted` и канал в `authorization_required`, останавливая очередь.
+- Ограничение или удаление платформы (`classifyVideoStatus` → `restricted`) терминально. Ни reconciliation, ни планировщик не запускают автоматическую перепубликацию.
+- Планировщик арендует `scheduled`-публикации только для каналов в статусе `active`; остановленный или отозванный канал не получает новых загрузок.
+- Все переходы и отказы пишутся в `publication_events`.
+
+### Проверка reconciliation
+
+`reconciliation-service.test.ts` покрывает возобновление сессии, отсутствие сессии, истечение авторизации, повторное связывание ID и остановку очереди канала. `src/integration/publication-reconciliation.integration.test.ts` проверяет на реальном PostgreSQL связывание известного ID и пропуск остановленного канала в `claimDue`.
+
 ## OAuth
 
 `oauth-service.ts` реализует официальный серверный OAuth 2.0 без пароля Google: `startAuthorization`, `completeAuthorization`, `credentialMetadata`, `ensureAccessToken` и `revokeAuthorization`. Дополнительно модуль поддерживает повторную авторизацию после отзыва.

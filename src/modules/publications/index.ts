@@ -10,3 +10,4 @@ export * from './publication-upload-repository.js';
 export * from './upload-service.js';
 export * from './scheduler-repository.js';
 export * from './scheduler.js';
+export * from './reconciliation-service.js';

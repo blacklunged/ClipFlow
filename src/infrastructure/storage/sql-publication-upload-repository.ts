@@ -266,4 +266,14 @@ export class SqlPublicationUploadRepository
     if (rows.length === 0)
       throw new OAuthError('OAUTH_ACCOUNT_NOT_FOUND', accountId);
   }
+
+  async listScheduledPublicationIdsByAccount(
+    accountId: string,
+  ): Promise<readonly string[]> {
+    const rows = await this.sql<{ id: string }[]>`
+      select id from publications
+      where account_id = ${accountId} and state = 'scheduled'
+      order by scheduled_at, id`;
+    return rows.map((row) => row.id);
+  }
 }

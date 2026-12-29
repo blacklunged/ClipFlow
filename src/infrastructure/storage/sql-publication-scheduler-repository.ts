@@ -86,9 +86,12 @@ export class SqlPublicationSchedulerRepository
       const rows = await tx<DueRow[]>`
         select p.id, p.account_id, p.scheduled_at
         from publications p
+        join social_accounts a
+          on a.id = p.account_id
         left join publication_schedule_claims c
           on c.publication_id = p.id
         where p.state = 'scheduled'
+          and a.status = 'active'
           and p.scheduled_at <= ${input.nowUtc}
           and (c.publication_id is null or c.lease_until <= ${input.nowUtc})
         order by p.scheduled_at, p.id
