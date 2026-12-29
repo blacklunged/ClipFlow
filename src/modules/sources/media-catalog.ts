@@ -16,7 +16,11 @@ export interface MediaCatalogEntry {
     kind: string | null;
     mediaType: string | null;
   };
-  link: ArtifactWithLink['link'];
+  link: Pick<
+    ArtifactWithLink['link'],
+    'id' | 'workId' | 'artifactId' | 'role' | 'filename' | 'createdAt'
+  >;
+  removalPending: boolean;
   catalogKind: MediaCatalogKind;
   materialRole: MaterialRole | null;
   tags: string[];
@@ -66,6 +70,7 @@ interface CatalogRow {
   catalogKind: MediaCatalogKind;
   materialRole: MaterialRole | null;
   tags: string[];
+  removalPending: boolean;
   durationMs: number | null;
   width: number | null;
   height: number | null;
@@ -82,6 +87,7 @@ function fromRow(row: CatalogRow): MediaCatalogEntry {
   return {
     thumbnailUrl: `/api/v1/media/${encodeURIComponent(row.artifactId)}/thumbnail`,
     catalogKind: row.catalogKind,
+    removalPending: row.removalPending,
     materialRole: row.materialRole,
     tags: row.tags ?? [],
     durationMs: row.durationMs,
@@ -99,11 +105,7 @@ function fromRow(row: CatalogRow): MediaCatalogEntry {
       workId: row.workId,
       artifactId: row.artifactId,
       role: row.role,
-      origin: row.origin,
-      originRef: row.originRef,
       filename: row.filename,
-      actorId: row.actorId,
-      metadata: row.metadata,
       createdAt,
     },
   };
@@ -120,6 +122,7 @@ const selectCatalog = (sql: Sql) => sql`
     a.media_type as "mediaType",
     coalesce(wa.metadata->>'catalogKind', 'source') as "catalogKind",
     wa.metadata->>'materialRole' as "materialRole",
+    exists(select 1 from catalog_media_removals m where m.artifact_id = a.id and m.status = 'pending') as "removalPending",
     case when coalesce(wa.metadata->>'durationMs', wa.metadata #>> '{probe,durationMs}') ~ '^[0-9]+$'
       then coalesce(wa.metadata->>'durationMs', wa.metadata #>> '{probe,durationMs}')::integer end as "durationMs",
     case when coalesce(wa.metadata->>'width', wa.metadata #>> '{probe,streams,0,width}') ~ '^[0-9]+$'
@@ -142,6 +145,8 @@ export class MediaCatalogService {
     const rows = await this.sql<CatalogRow[]>`
       ${selectCatalog(this.sql)}
       where w.owner_id = ${input.actorId}
+        and wa.role in ('video', 'image', 'audio') and a.validation_status = 'accepted'
+        and not exists (select 1 from final_artifact_removals m where m.artifact_id = a.id and m.status = 'deleted')
         and (${input.kind ?? null}::text is null or coalesce(wa.metadata->>'catalogKind', 'source') = ${input.kind ?? null})
         and (${input.role ?? null}::text is null or wa.metadata->>'materialRole' = ${input.role ?? null})
         and (${query}::text is null or wa.filename ilike ${query ? `%${query}%` : null})
@@ -168,6 +173,8 @@ export class MediaCatalogService {
     const rows = await this.sql<CatalogRow[]>`
       ${selectCatalog(this.sql)}
       where w.owner_id = ${actorId} and a.id = ${artifactId}
+        and wa.role in ('video', 'image', 'audio') and a.validation_status = 'accepted'
+        and not exists (select 1 from final_artifact_removals m where m.artifact_id = a.id and m.status = 'deleted')
       group by a.id, wa.id
       order by wa.created_at desc, wa.id desc
       limit 1
@@ -275,6 +282,7 @@ export class MediaCatalogService {
       from work_artifacts wa join works w on w.id = wa.work_id
       join artifacts a on a.id = wa.artifact_id
       where wa.artifact_id = ${input.artifactId} and w.owner_id = ${input.actorId}
+        and not exists (select 1 from final_artifact_removals m where m.artifact_id = a.id)
       order by wa.created_at desc, wa.id desc limit 1
     `;
     if (!source[0]) throw new MediaCatalogError('MEDIA_NOT_FOUND');

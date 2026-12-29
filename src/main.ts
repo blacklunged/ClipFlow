@@ -92,6 +92,7 @@ import { S3ObjectClient } from './infrastructure/storage/s3-object-client.js';
 import { SqlArtifactRegistry } from './infrastructure/storage/sql-artifact-registry.js';
 import { SqlArtifactTagRepository } from './infrastructure/storage/sql-artifact-tag-repository.js';
 import { SqlCaptionWords } from './infrastructure/storage/sql-caption-words.js';
+import { SqlCatalogMediaRemoval } from './infrastructure/storage/sql-catalog-media-removal.js';
 import { SqlHighlightRepository } from './infrastructure/storage/sql-highlight-repository.js';
 import { SqlHighlightSourceCatalog } from './infrastructure/storage/sql-highlight-source-catalog.js';
 import {
@@ -2543,6 +2544,10 @@ async function bootstrap(): Promise<void> {
   );
   const exchange = new WorkExchange(works, artifacts);
   const mediaCatalog = new MediaCatalogService(db);
+  async function removeAcceptedArtifact(id: string) {
+    const artifact = await artifacts.getPendingRemoval(id);
+    if (artifact) await artifactStorage.remove(artifact);
+  }
   @Module({
     controllers: [
       HealthController,
@@ -2579,12 +2584,11 @@ async function bootstrap(): Promise<void> {
       },
       {
         provide: 'ARTIFACT_BYTES_REMOVER',
-        useValue: {
-          async removeAcceptedArtifact(id: string) {
-            const artifact = await artifacts.getPendingRemoval(id);
-            if (artifact) await artifactStorage.remove(artifact);
-          },
-        },
+        useValue: { removeAcceptedArtifact },
+      },
+      {
+        provide: 'CATALOG_MEDIA_REMOVAL',
+        useValue: new SqlCatalogMediaRemoval(db, removeAcceptedArtifact),
       },
       { provide: 'WORKS', useValue: works },
       { provide: 'ARTIFACTS', useValue: artifacts },

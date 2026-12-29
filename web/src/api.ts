@@ -1018,7 +1018,7 @@ export class ClipFlowApi {
   }
   async json<T>(
     path: string,
-    method: 'GET' | 'POST' | 'PATCH',
+    method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
     body?: unknown,
     csrfToken?: string,
     signal?: AbortSignal,

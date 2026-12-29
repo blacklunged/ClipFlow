@@ -2,7 +2,9 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
   BadRequestException,
   Body,
+  ConflictException,
   Controller,
+  Delete,
   Get,
   HttpCode,
   Inject,
@@ -25,6 +27,10 @@ import {
   MediaThumbnailError,
   type MediaThumbnailService,
 } from '../media/media-thumbnail.js';
+import {
+  CatalogMediaRemovalError,
+  type SqlCatalogMediaRemoval,
+} from '../storage/sql-catalog-media-removal.js';
 
 const kinds = new Set<MediaCatalogKind>(['source', 'material']);
 const materialRoles = new Set<MaterialRole>([
@@ -55,6 +61,8 @@ export class MediaCatalogController {
   constructor(
     @Inject('SESSION') private readonly session: OperatorSession,
     @Inject('MEDIA_CATALOG') private readonly catalog: MediaCatalogService,
+    @Inject('CATALOG_MEDIA_REMOVAL')
+    private readonly removal: SqlCatalogMediaRemoval,
   ) {}
 
   @Get()
@@ -74,6 +82,26 @@ export class MediaCatalogController {
       tag: typeof query.tag === 'string' ? query.tag : undefined,
       sort,
     });
+  }
+
+  @Delete(':artifactId')
+  async remove(
+    @Req() request: IncomingMessage,
+    @Param('artifactId') artifactId: string,
+  ) {
+    const { actorId } = this.session.require(request, true);
+    try {
+      return await this.removal.remove(actorId, artifactId);
+    } catch (error) {
+      if (error instanceof CatalogMediaRemovalError) {
+        if (error.code === 'MEDIA_IN_USE')
+          throw new ConflictException(
+            'Файл используется в работе, разметке или пресете.',
+          );
+        throw new NotFoundException('Файл не найден.');
+      }
+      throw error;
+    }
   }
 
   @Get(':artifactId')

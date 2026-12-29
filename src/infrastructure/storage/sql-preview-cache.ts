@@ -5,6 +5,8 @@ import { basename, dirname, join, resolve, sep } from 'node:path';
 import type { Readable } from 'node:stream';
 import type { Sql } from 'postgres';
 import type { PreviewKind } from '../../contracts/preview.js';
+import type { AcceptedObject } from '../../modules/sources/accepted-object.js';
+import type { ObjectMaterializer } from '../../modules/sources/object-materializer.js';
 import type {
   PreviewBlobStorage,
   PreviewCacheInsertResult,
@@ -14,8 +16,6 @@ import type {
   PreviewSourceCatalog,
   StoredPreviewBlob,
 } from '../../modules/sources/previews/preview-media.js';
-import type { AcceptedObject } from '../../modules/sources/accepted-object.js';
-import type { ObjectMaterializer } from '../../modules/sources/object-materializer.js';
 
 type PreviewRow = {
   id: string;
@@ -106,6 +106,7 @@ export class SqlPreviewCache implements PreviewCacheRepository {
     const rows = await this.sql<PreviewRow[]>`
       ${selectPreview(this.sql)}
       where cache_key = ${cacheKey} and state = 'ready'
+        and not exists (select 1 from final_artifact_removals m where m.artifact_id = media_previews.source_artifact_id)
         and (expires_at is null or expires_at > now())
       limit 1
     `;
@@ -116,6 +117,7 @@ export class SqlPreviewCache implements PreviewCacheRepository {
     const rows = await this.sql<PreviewRow[]>`
       ${selectPreview(this.sql)}
       where id = ${id} and state = 'ready'
+        and not exists (select 1 from final_artifact_removals m where m.artifact_id = media_previews.source_artifact_id)
         and (expires_at is null or expires_at > now())
       limit 1
     `;
@@ -401,6 +403,7 @@ export class SqlPreviewSourceCatalog implements PreviewSourceCatalog {
       where wa.work_id = ${workId} and wa.artifact_id = ${artifactId}
         and wa.role = 'video' and a.validation_status = 'accepted'
         and w.owner_id = ${actorId}
+        and not exists (select 1 from final_artifact_removals m where m.artifact_id = a.id)
       order by wa.created_at, wa.id
       limit 1
     `;

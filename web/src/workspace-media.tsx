@@ -15,6 +15,12 @@ import {
   uploadCatalogMedia,
   type WorkspaceRunSummary,
 } from './workspace-media-api.js';
+import {
+  WorkspaceFeedback,
+  WorkspaceHeading,
+  WorkspaceIcon,
+  workspaceDate,
+} from './workspace-ui.js';
 
 export interface MediaPageProps {
   api: ClipFlowApi;
@@ -32,6 +38,14 @@ export interface MaterialPickerProps {
   materialRole?: MaterialRole;
   onUpload?: (file: File, role: UploadRole) => Promise<void>;
 }
+
+const materialLabels: Record<MaterialRole, string> = {
+  background: 'Фон',
+  banner: 'Баннер',
+  midroll: 'Мидролл',
+  audio: 'Звук',
+  other: 'Материал',
+};
 
 function errorText(error: unknown): string {
   return error instanceof Error
@@ -371,26 +385,24 @@ function UploadDialog({
 }
 
 export function MediaPage({ api, csrfToken, id, tab }: MediaPageProps) {
-  const [kind, setKind] = useState<CatalogKind>(
-    tab === 'materials' ? 'material' : 'source',
-  );
+  const kind: CatalogKind = tab === 'materials' ? 'material' : 'source';
   const [items, setItems] = useState<MediaCatalogEntry[]>([]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [query, setQuery] = useState('');
   const [tag, setTag] = useState('');
+  const [stage, setStage] = useState('');
   const [role, setRole] = useState<MaterialRole | ''>('');
   const [sort, setSort] = useState<'recent' | 'oldest'>('recent');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [detail, setDetail] = useState<MediaCatalogEntry | null>(null);
+  const [windowUrl, setWindowUrl] = useState<string>();
+  const [detailBusy, setDetailBusy] = useState(false);
   const [workspaceRuns, setWorkspaceRuns] = useState<WorkspaceRunSummary[]>([]);
   const [runsLoading, setRunsLoading] = useState(false);
   const [runsError, setRunsError] = useState<string | null>(null);
   const [refresh, setRefresh] = useState(0);
-  useEffect(() => {
-    setKind(tab === 'materials' ? 'material' : 'source');
-  }, [tab]);
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true);
@@ -446,21 +458,104 @@ export function MediaPage({ api, csrfToken, id, tab }: MediaPageProps) {
       return next;
     });
   };
+  if (id && !detail) {
+    return (
+      <>
+        <WorkspaceHeading title="Карточка медиа" />
+        <WorkspaceFeedback
+          loading={!error}
+          error={error ?? undefined}
+          retry={() => setRefresh((value) => value + 1)}
+        />
+      </>
+    );
+  }
   if (id && detail) {
+    async function remove() {
+      if (
+        !detail ||
+        detailBusy ||
+        !window.confirm(`Удалить файл «${detail.link.filename}» из медиатеки?`)
+      )
+        return;
+      setDetailBusy(true);
+      setError(null);
+      try {
+        await api.json(
+          `/media/${encodeURIComponent(detail.artifact.id)}`,
+          'DELETE',
+          undefined,
+          csrfToken,
+        );
+        window.location.assign(
+          kind === 'material' ? '/media/materials' : '/media',
+        );
+      } catch (reason) {
+        setError(errorText(reason));
+        setDetailBusy(false);
+      }
+    }
+
+    async function viewWindow() {
+      if (!detail || detailBusy) return;
+      setDetailBusy(true);
+      setError(null);
+      try {
+        const window = await api.createSourceWindow(
+          detail.link.workId,
+          {
+            sourceArtifactId: detail.artifact.id,
+            startMs: 0,
+            endMs: Math.min(10_000, detail.durationMs ?? 10_000),
+          },
+          csrfToken,
+        );
+        setWindowUrl(window.contentUrl);
+      } catch (reason) {
+        setError(errorText(reason));
+      } finally {
+        setDetailBusy(false);
+      }
+    }
+
     return (
       <div className="workspace-panel">
-        <nav aria-label="Хлебные крошки">
-          <a href="/media">Медиатека</a> / {detail.link.filename}
-        </nav>
-        <div className="workspace-actions">
-          <h1>{detail.link.filename}</h1>
-          <a
-            href={`/queue/new?workId=${encodeURIComponent(detail.link.workId)}&sourceArtifactId=${encodeURIComponent(detail.artifact.id)}`}
+        <WorkspaceHeading title={detail.link.filename}>
+          {!detail.removalPending && detail.catalogKind === 'source' && (
+            <a
+              className="workspace-button workspace-primary"
+              href={`/queue/new?sourceArtifactId=${encodeURIComponent(detail.artifact.id)}`}
+            >
+              Применить пресет
+            </a>
+          )}
+          <button
+            type="button"
+            disabled={detailBusy}
+            onClick={() => void remove()}
           >
-            Применить пресет
-          </a>
-        </div>
-        <div className="workspace-card workspace-media-detail">
+            {detail.removalPending ? 'Повторить удаление' : 'Удалить файл'}
+          </button>
+        </WorkspaceHeading>
+        {error && (
+          <p className="workspace-error" role="alert">
+            {error}
+          </p>
+        )}
+        <div className="workspace-split workspace-media-detail">
+          {windowUrl ? (
+            <video
+              className="workspace-source-window"
+              src={windowUrl}
+              preload="metadata"
+              controls
+              playsInline
+            >
+              <track kind="captions" />
+            </video>
+          ) : (
+            <Thumbnail entry={detail} />
+          )}
           <div>
             <p>{formatDuration(detail.durationMs)}</p>
             <p>
@@ -468,9 +563,7 @@ export function MediaPage({ api, csrfToken, id, tab }: MediaPageProps) {
                 ? `${detail.width} × ${detail.height}`
                 : 'Размеры не указаны'}
             </p>
-            <p>
-              {detail.link.role} · {detail.link.createdAt}
-            </p>
+            <p>{workspaceDate(detail.link.createdAt)}</p>
             <p>
               {detail.tags.map((value) => (
                 <span className="workspace-tag" key={value}>
@@ -478,75 +571,85 @@ export function MediaPage({ api, csrfToken, id, tab }: MediaPageProps) {
                 </span>
               ))}
             </p>
-            {detail.artifact.mediaType?.startsWith('video/') && (
-              <a
-                href={api.artifactContentUrl(detail.artifact.id)}
-                target="_blank"
-                rel="noreferrer"
-              >
-                Открыть видео
-              </a>
-            )}
+            {detail.artifact.mediaType?.startsWith('video/') &&
+              !detail.removalPending && (
+                <div className="workspace-actions">
+                  <button
+                    type="button"
+                    disabled={detailBusy}
+                    onClick={() => void viewWindow()}
+                  >
+                    Посмотреть отрывок
+                  </button>
+                  <a
+                    href={api.artifactContentUrl(detail.artifact.id)}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    Открыть оригинал
+                  </a>
+                </div>
+              )}
           </div>
         </div>
-        <section className="workspace-panel">
-          <h2>История разметок</h2>
-          {runsLoading ? (
-            <p role="status">Загрузка истории…</p>
-          ) : runsError ? (
-            <p role="alert">{runsError}</p>
-          ) : detailRuns.length === 0 ? (
-            <p>Для этого исходника запусков пока нет.</p>
-          ) : (
-            <ul className="workspace-grid">
-              {detailRuns.map((run) => (
-                <li className="workspace-card" key={run.id}>
-                  <a href={`/queue/${encodeURIComponent(run.id)}`}>
-                    {run.presetName}
-                  </a>
-                  <p>{runStatusLabel(run.status)}</p>
-                  <p>{new Date(run.createdAt).toLocaleString('ru-RU')}</p>
-                  {run.sceneCount !== null && <p>Сцен: {run.sceneCount}</p>}
-                </li>
-              ))}
-            </ul>
-          )}
-        </section>
+        {detail.catalogKind === 'source' && (
+          <section className="workspace-panel workspace-source-history">
+            <h2>История разметок</h2>
+            {runsLoading ? (
+              <p role="status">Загрузка истории…</p>
+            ) : runsError ? (
+              <p role="alert">{runsError}</p>
+            ) : detailRuns.length === 0 ? (
+              <p>Для этого исходника запусков пока нет.</p>
+            ) : (
+              <ul className="workspace-grid">
+                {detailRuns.map((run) => (
+                  <li className="workspace-card" key={run.id}>
+                    <a href={`/queue/${encodeURIComponent(run.id)}`}>
+                      {run.presetName}
+                    </a>
+                    <p>{runStatusLabel(run.status)}</p>
+                    <p>{new Date(run.createdAt).toLocaleString('ru-RU')}</p>
+                    {run.sceneCount !== null && <p>Сцен: {run.sceneCount}</p>}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        )}
       </div>
     );
   }
+  const visible = stage
+    ? items.filter((entry) => mediaStatus(entry, workspaceRuns) === stage)
+    : items;
   return (
     <div className="workspace-panel">
-      <div className="workspace-actions">
-        <h1>Медиатека</h1>
-        <button type="button" onClick={() => setUploadOpen(true)}>
+      <WorkspaceHeading title="Медиатека">
+        <button
+          type="button"
+          className="workspace-primary"
+          onClick={() => setUploadOpen(true)}
+        >
           Загрузить
         </button>
-      </div>
-      <div role="tablist" aria-label="Тип медиа" className="workspace-actions">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={kind === 'source'}
-          onClick={() => {
-            setKind('source');
-            setSelected(new Set());
-          }}
+      </WorkspaceHeading>
+      <nav className="workspace-tabs" aria-label="Тип медиа">
+        <a
+          className="workspace-button"
+          aria-current={kind === 'source' ? 'page' : undefined}
+          href="/media"
         >
           Исходники
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={kind === 'material'}
-          onClick={() => {
-            setKind('material');
-            setSelected(new Set());
-          }}
+        </a>
+        <a
+          className="workspace-button"
+          aria-current={kind === 'material' ? 'page' : undefined}
+          href="/media/materials"
         >
           Материалы
-        </button>
-      </div>
+        </a>
+      </nav>
       <div className="workspace-actions">
         <label>
           Поиск{' '}
@@ -579,6 +682,28 @@ export function MediaPage({ api, csrfToken, id, tab }: MediaPageProps) {
               <option value="midroll">Мидроллы</option>
               <option value="audio">Звук</option>
               <option value="other">Другое</option>
+            </select>
+          </label>
+        )}
+        {kind === 'source' && (
+          <label>
+            Этап
+            <select
+              value={stage}
+              onChange={(event) => setStage(event.target.value)}
+            >
+              <option value="">Все</option>
+              {[
+                'Загружен',
+                'Распознавание',
+                'Отбор сцен',
+                'Размечен',
+                'Рендер',
+                'Готов',
+                'Ошибка разметки',
+              ].map((label) => (
+                <option key={label}>{label}</option>
+              ))}
             </select>
           </label>
         )}
@@ -618,7 +743,7 @@ export function MediaPage({ api, csrfToken, id, tab }: MediaPageProps) {
             </div>
           ))}
         </div>
-      ) : items.length === 0 ? (
+      ) : visible.length === 0 ? (
         <section className="workspace-card">
           <p>Пока нет файлов, подходящих под фильтр.</p>
           <button type="button" onClick={() => setUploadOpen(true)}>
@@ -627,16 +752,18 @@ export function MediaPage({ api, csrfToken, id, tab }: MediaPageProps) {
         </section>
       ) : (
         <div className="workspace-grid">
-          {items.map((entry) => (
+          {visible.map((entry) => (
             <article className="workspace-card" key={entry.artifact.id}>
-              <label className="workspace-media-select">
-                <input
-                  type="checkbox"
-                  checked={selected.has(entry.artifact.id)}
-                  onChange={() => toggleSelected(entry.artifact.id)}
-                />{' '}
-                Выбрать
-              </label>
+              {kind === 'source' && !entry.removalPending && (
+                <label className="workspace-media-select">
+                  <input
+                    type="checkbox"
+                    checked={selected.has(entry.artifact.id)}
+                    onChange={() => toggleSelected(entry.artifact.id)}
+                  />{' '}
+                  Выбрать
+                </label>
+              )}
               <a
                 href={`/media${entry.catalogKind === 'material' ? '/materials' : ''}/${encodeURIComponent(entry.artifact.id)}`}
                 className="workspace-media-card-link"
@@ -644,13 +771,27 @@ export function MediaPage({ api, csrfToken, id, tab }: MediaPageProps) {
                 <Thumbnail entry={entry} />
                 <h2>{entry.link.filename}</h2>
               </a>
-              <p>
-                {entry.catalogKind === 'material'
-                  ? (entry.materialRole ?? 'Материал')
-                  : mediaStatus(entry, workspaceRuns)}
-              </p>
+              <span className="workspace-status">
+                <WorkspaceIcon
+                  name={entry.removalPending ? 'warning' : 'media'}
+                />
+                {entry.removalPending
+                  ? 'Удаление не завершилось'
+                  : entry.catalogKind === 'material'
+                    ? materialLabels[entry.materialRole ?? 'other']
+                    : mediaStatus(entry, workspaceRuns)}
+              </span>
+              {entry.tags.length > 0 && (
+                <div>
+                  {entry.tags.slice(0, 3).map((tag) => (
+                    <span className="workspace-tag" key={tag}>
+                      {tag}
+                    </span>
+                  ))}
+                </div>
+              )}
               <div className="workspace-actions">
-                {entry.catalogKind === 'source' ? (
+                {entry.catalogKind === 'source' && !entry.removalPending ? (
                   <>
                     <a
                       href={`/queue/new?workId=${encodeURIComponent(entry.link.workId)}&sourceArtifactId=${encodeURIComponent(entry.artifact.id)}`}
@@ -831,23 +972,25 @@ export function MaterialPicker({
         <p>Загрузка материалов…</p>
       ) : (
         <div className="workspace-grid">
-          {items.map((entry) => (
-            <button
-              type="button"
-              className="workspace-card"
-              key={entry.artifact.id}
-              aria-pressed={value === entry.artifact.id}
-              onClick={() =>
-                onChange(value === entry.artifact.id ? null : entry)
-              }
-            >
-              <Thumbnail entry={entry} />
-              <span>
-                {entry.materialRole ?? 'Материал'} · {entry.link.filename}
-              </span>
-              {value === entry.artifact.id && <strong>Выбрано</strong>}
-            </button>
-          ))}
+          {items
+            .filter(({ removalPending }) => !removalPending)
+            .map((entry) => (
+              <button
+                type="button"
+                className="workspace-card"
+                key={entry.artifact.id}
+                aria-pressed={value === entry.artifact.id}
+                onClick={() =>
+                  onChange(value === entry.artifact.id ? null : entry)
+                }
+              >
+                <Thumbnail entry={entry} />
+                <span>
+                  {entry.materialRole ?? 'Материал'} · {entry.link.filename}
+                </span>
+                {value === entry.artifact.id && <strong>Выбрано</strong>}
+              </button>
+            ))}
         </div>
       )}
       {value && !items.some((entry) => entry.artifact.id === value) && (

@@ -43,11 +43,11 @@ export class SqlArtifactRegistry implements ArtifactRegistry {
       from artifacts a where id = ${id} and validation_status = 'accepted'
         and (
           (${pendingRemoval} and exists (
-            select 1 from clip_version_media_removals m
+            select 1 from final_artifact_removals m
             where m.artifact_id = a.id and m.sha256 = a.sha256 and m.status = 'pending'
           ))
           or (not ${pendingRemoval} and not exists (
-            select 1 from clip_version_media_removals m
+            select 1 from final_artifact_removals m
             where m.artifact_id = a.id and m.status in ('pending', 'deleted')
           ))
         )
@@ -84,7 +84,7 @@ export class SqlArtifactRegistry implements ArtifactRegistry {
       where sha256 = ${sha256} and size_bytes = ${sizeBytes}
         and validation_status = 'accepted'
         and not exists (
-          select 1 from clip_version_media_removals m
+          select 1 from final_artifact_removals m
           where m.artifact_id = a.id and m.status in ('pending', 'deleted')
         )
       order by created_at, id

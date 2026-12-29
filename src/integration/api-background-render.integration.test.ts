@@ -2056,11 +2056,16 @@ test('workspace keeps a preset, renders two scenes, and retains publication hist
     'workspace-insert.mp4',
   );
 
-  await api(`/works/${materialsWork.id}/media/${imageId}/link`, 'POST', {
-    role: 'image',
-    catalogKind: 'material',
-    materialRole: 'background',
-  });
+  await api(
+    `/works/${materialsWork.id}/media/${imageId}/link`,
+    'POST',
+    {
+      role: 'image',
+      catalogKind: 'material',
+      materialRole: 'background',
+    },
+    200,
+  );
   const sources =
     await api<Array<{ artifact: { id: string }; thumbnailUrl: string }>>(
       '/media?kind=source',
@@ -2296,6 +2301,33 @@ test('workspace keeps a preset, renders two scenes, and retains publication hist
   );
   assert.equal(savedPublication?.campaign, 'Кампания стендовой проверки');
   assert.equal(savedPublication?.mediaRemoved, true);
+
+  await expectStatus(
+    await fetch(`${base}/api/v1/media/${sourceId}`, {
+      method: 'DELETE',
+      headers: session.jsonHeaders,
+    }),
+    409,
+    'shared source cannot be removed',
+  );
+  const free = Buffer.alloc(20);
+  free.writeUInt32BE(free.length, 0);
+  free.write('free', 4);
+  free.write('workspace-qc', 8);
+  const unused = await upload(
+    session,
+    materialsWork.id,
+    Buffer.concat([await readFile(fixture as string), free]),
+    'unused-workspace-source.mp4',
+  );
+  await api(`/media/${unused}`, 'DELETE');
+  await expectStatus(
+    await fetch(`${base}/api/v1/artifacts/${unused}/content`, {
+      headers: session.cookieHeaders,
+    }),
+    404,
+    'removed unused source is inaccessible',
+  );
 
   const automatic = await api<WorkspaceRun>('/workspace/runs', 'POST', {
     ...input,

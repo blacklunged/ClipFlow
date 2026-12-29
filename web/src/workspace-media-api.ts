@@ -18,12 +18,11 @@ export interface MediaCatalogEntry {
     artifactId: string;
     role: 'video' | 'audio' | 'image' | 'clip';
     filename: string;
-    actorId: string;
-    metadata: Record<string, unknown>;
     createdAt: string;
   };
   catalogKind: CatalogKind;
   thumbnailUrl: string;
+  removalPending: boolean;
   materialRole: MaterialRole | null;
   tags: string[];
   durationMs: number | null;

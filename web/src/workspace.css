@@ -922,3 +922,7 @@
     max-height: 62vh;
   }
 }
+
+.workspace-source-history {
+  margin-top: 16px;
+}

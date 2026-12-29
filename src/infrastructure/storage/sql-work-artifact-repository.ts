@@ -77,7 +77,7 @@ const selectLink = (sql: Sql) => sql`
   from work_artifacts wa
   join artifacts a on a.id = wa.artifact_id
     and not exists (
-      select 1 from clip_version_media_removals m
+      select 1 from final_artifact_removals m
       where m.artifact_id = a.id and m.status in ('pending', 'deleted')
     )
 `;
