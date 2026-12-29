@@ -594,6 +594,11 @@ TEST_API_URL="http://127.0.0.1:${api_port}" \
   TEST_WORKSPACE=1 \
   node --test dist/integration/api-background-render.integration.test.js
 
+for route in /media /media/materials /queue/example /review/example /publications /presets/new /channels/example; do
+  curl --silent --fail "http://127.0.0.1:${api_port}${route}" | grep -q '<div id="root"></div>'
+done
+test "$(curl --silent --output /dev/null --write-out '%{http_code}' "http://127.0.0.1:${api_port}/api/v1/nonexistent")" = 404
+
 web_port="$((41000 + $$ % 10000))"
 VITE_API_TARGET="http://127.0.0.1:${api_port}" \
   pnpm exec vite --host 127.0.0.1 --port "$web_port" > "$fixture_dir/web.log" 2>&1 &
