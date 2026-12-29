@@ -4,3 +4,7 @@ export * from './fake-oauth-provider.js';
 export * from './oauth-provider.js';
 export * from './oauth-repository.js';
 export * from './oauth-service.js';
+export * from './video-upload-provider.js';
+export * from './fake-video-upload-provider.js';
+export * from './publication-upload-repository.js';
+export * from './upload-service.js';

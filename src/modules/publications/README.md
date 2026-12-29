@@ -6,6 +6,27 @@
 
 `model.ts` описывает состояния `scheduled`, `uploading`, `processing`, `published`, `failed`, `reconcile_required`, `restricted`, независимую ревизию расписания, нумерованные попытки и ручной override. Пара `(clipVersionId, accountId)` имеет не более одной активной или успешной публикации; обычный конфликт не создаёт строку override. Источник истины — PostgreSQL (`migrations/0023_publications.sql`).
 
+## Загрузка и наблюдение
+
+`upload-service.ts` доводит одну одобренную `ClipVersion` до внешнего `videoId`. За один запуск он создаёт ровно одну попытку, берёт действующий access token, стримит принятые байты во внешний адаптер и сохраняет результат. Повторная доставка для `published`, `processing` или `reconcile_required` не открывает вторую сессию.
+
+- `video-upload-provider.ts` — порт `VideoUploadProvider` (`insertVideo`, `getVideoStatus`), метаданные, статусы, коды ошибок и `classifyVideoStatus`.
+- `fake-video-upload-provider.ts` — детерминированный двойник: отказ до старта, `reconcile_required` после старта, наблюдение за processing и счётчик вставок для проверки отсутствия дубля.
+- `publication-upload-repository.ts` — порты `PublicationUploadRepository` и `ClipUploadSourceResolver`.
+- `upload-service.ts` — сценарии `runUpload` и `observe`; Google-детали изолированы.
+- Google-адаптер `src/infrastructure/http/google-youtube-upload-provider.ts` выполняет resumable upload без публичного URL.
+
+### Инварианты загрузки
+
+- Метаданные (`title`, `description`, `tags`, `privacyStatus`, `selfDeclaredMadeForKids`, `containsSyntheticMedia`, `notifySubscribers`, `publishAt`) валидируются до сети; превышение `maxUploadBytes` (256 ГиБ) отклоняется заранее.
+- Потеря ответа после старта переводит публикацию в `reconcile_required` и сохраняет resumable-сессию только как AES-256-GCM шифртекст (`purpose = upload_session`); автоповтор запрещён.
+- Токен и resumable session URI не логируются и не возвращаются оператору. `classifyVideoStatus` отличает `restricted` (`rejected`/`terminated`) от технического `failed`.
+- Источник — только поток байтов; модуль не знает bucket, object key и не раскрывает публичную ссылку.
+
+### Проверка загрузки
+
+`upload-service.test.ts` и `video-upload-provider.test.ts` покрывают успех, отказ до старта, неизвестный ответ после старта и отсутствие второй вставки. `google-youtube-upload-provider.test.ts` проверяет resumable-сессию, разбор `videos.list` и маппинг квоты. `src/integration/publication-upload-repository.integration.test.ts` проверяет шифрование сессии и запись состояния в реальный PostgreSQL через `test/e2e/integration.sh` (`0026`/`verify_0026`). Живой `videos.insert` требует канала и разрешения (B05.08).
+
 ## OAuth
 
 `oauth-service.ts` реализует официальный серверный OAuth 2.0 без пароля Google: `startAuthorization`, `completeAuthorization`, `credentialMetadata`, `ensureAccessToken` и `revokeAuthorization`. Дополнительно модуль поддерживает повторную авторизацию после отзыва.

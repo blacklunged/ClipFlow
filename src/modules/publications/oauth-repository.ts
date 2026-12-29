@@ -72,14 +72,17 @@ export interface OAuthRepository {
 
 // Boundary between the repository and the AES-GCM codec. The repository owns
 // the mapping of plaintext secrets to per-row key id, nonce and ciphertext.
+export type CipherPurpose =
+  'authorization_state' | 'credential' | 'upload_session';
+
 export interface OAuthCredentialCipher {
   encrypt(input: {
-    readonly purpose: 'authorization_state' | 'credential';
+    readonly purpose: CipherPurpose;
     readonly recordId: string;
     readonly plaintext: string;
   }): OAuthCiphertext;
   decrypt(input: {
-    readonly purpose: 'authorization_state' | 'credential';
+    readonly purpose: CipherPurpose;
     readonly recordId: string;
     readonly keyId: string;
     readonly nonce: Uint8Array;

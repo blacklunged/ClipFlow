@@ -1,6 +1,7 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { OAuthError } from '../../modules/publications/oauth.js';
 import type {
+  CipherPurpose,
   OAuthCiphertext,
   OAuthCredentialCipher,
 } from '../../modules/publications/oauth-repository.js';
@@ -56,7 +57,7 @@ export class AesGcmOAuthCredentialCipher implements OAuthCredentialCipher {
   }
 
   encrypt(input: {
-    readonly purpose: 'authorization_state' | 'credential';
+    readonly purpose: CipherPurpose;
     readonly recordId: string;
     readonly plaintext: string;
   }): OAuthCiphertext {
@@ -89,7 +90,7 @@ export class AesGcmOAuthCredentialCipher implements OAuthCredentialCipher {
   }
 
   decrypt(input: {
-    readonly purpose: 'authorization_state' | 'credential';
+    readonly purpose: CipherPurpose;
     readonly recordId: string;
     readonly keyId: string;
     readonly nonce: Uint8Array;
@@ -129,11 +130,12 @@ export class AesGcmOAuthCredentialCipher implements OAuthCredentialCipher {
     }
   }
 
-  private requireInput(
-    purpose: 'authorization_state' | 'credential',
-    recordId: string,
-  ): void {
-    if (purpose !== 'authorization_state' && purpose !== 'credential')
+  private requireInput(purpose: CipherPurpose, recordId: string): void {
+    if (
+      purpose !== 'authorization_state' &&
+      purpose !== 'credential' &&
+      purpose !== 'upload_session'
+    )
       throw new OAuthError('OAUTH_CREDENTIAL_INVALID', 'purpose');
     if (recordId.length === 0 || recordId.length > 128)
       throw new OAuthError('OAUTH_CREDENTIAL_INVALID', 'recordId');

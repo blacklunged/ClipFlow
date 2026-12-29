@@ -1138,6 +1138,52 @@ export const publicationEvents = pgTable(
   ],
 );
 
+// B05.04 resumable upload sessions. The source of truth is
+// migrations/0026_publication_upload_sessions.sql. The session URI is a
+// temporary secret stored only as AES-GCM ciphertext.
+export const publicationUploadSessions = pgTable(
+  'publication_upload_sessions',
+  {
+    attemptId: text('attempt_id')
+      .primaryKey()
+      .references(() => publicationAttempts.id, { onDelete: 'cascade' }),
+    publicationId: text('publication_id')
+      .notNull()
+      .references(() => publications.id, { onDelete: 'cascade' }),
+    keyId: text('key_id').notNull(),
+    nonce: bytea('nonce').notNull(),
+    ciphertext: bytea('ciphertext').notNull(),
+    bytesUploaded: bigint('bytes_uploaded', { mode: 'number' }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index('publication_upload_sessions_publication_idx').on(
+      table.publicationId,
+    ),
+    check(
+      'publication_upload_sessions_key_valid',
+      sql`char_length(${table.keyId}) BETWEEN 1 AND 64 AND ${table.keyId} !~ '[[:cntrl:]]'`,
+    ),
+    check(
+      'publication_upload_sessions_nonce_valid',
+      sql`octet_length(${table.nonce}) = 12`,
+    ),
+    check(
+      'publication_upload_sessions_ciphertext_valid',
+      sql`octet_length(${table.ciphertext}) > 16`,
+    ),
+    check(
+      'publication_upload_sessions_bytes_valid',
+      sql`${table.bytesUploaded} >= 0 AND ${table.bytesUploaded} <= 281474976710656`,
+    ),
+  ],
+);
+
 // B05.03 OAuth credentials. The source of truth is
 // migrations/0025_oauth_credentials.sql. Raw state, PKCE verifier, access token
 // and refresh token are stored only as AES-GCM ciphertext.
