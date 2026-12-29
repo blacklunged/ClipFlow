@@ -83,6 +83,7 @@ docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d cl
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0027_direct_clip_provenance.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0028_publication_scheduling.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0029_catalog_presets_batches.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0030_publication_published_at.sql
 docker exec "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow -Atqc \
   "SELECT (snapshot->'version'->>'id') || ':' || snapshot_version || ':' || char_length(input_fingerprint::text) FROM clip_versions WHERE id='legacy-a13-version'" \
   | grep -qx 'legacy-a13-version:1:64'
@@ -105,6 +106,7 @@ docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d cl
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0027.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0028.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0029.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0030.sql
 db_host="$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${project}-postgres-1")"
 minio_host="$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${project}-minio-1")"
 database_url="postgres://clipflow:local-example-only-change-me@${db_host}:5432/clipflow"

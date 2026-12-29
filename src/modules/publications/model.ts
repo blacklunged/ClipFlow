@@ -27,6 +27,7 @@ export interface Publication {
   readonly scheduledAtUtc: string;
   readonly timezone: string;
   readonly externalVideoId: string | null;
+  readonly publishedAtUtc?: string | null;
   readonly createRevision: number;
   readonly scheduleRevision: number;
 }
@@ -194,6 +195,7 @@ export function transitionPublication(
   next: PublicationState,
   options: {
     externalVideoId?: string | null;
+    publishedAtUtc?: string;
     reconciliationConfirmed?: boolean;
   } = {},
 ): Publication {
@@ -215,7 +217,15 @@ export function transitionPublication(
       'INVALID_PUBLICATION',
       'published requires externalVideoId',
     );
-  return { ...publication, state: next, externalVideoId };
+  return {
+    ...publication,
+    state: next,
+    externalVideoId,
+    publishedAtUtc:
+      next === 'published'
+        ? (options.publishedAtUtc ?? publication.publishedAtUtc ?? null)
+        : publication.publishedAtUtc,
+  };
 }
 
 export function reviseSchedule(input: {

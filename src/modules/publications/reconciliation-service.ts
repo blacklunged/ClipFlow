@@ -320,16 +320,15 @@ export class PublicationReconciliationService {
     }
 
     const from = publication.state;
+    const nowUtc = this.now().toISOString();
     const nextState =
       outcome.uploadStatus === 'processed' ? 'published' : 'processing';
     publication = transitionPublication(publication, nextState, {
       externalVideoId: outcome.videoId,
       reconciliationConfirmed: true,
+      ...(nextState === 'published' ? { publishedAtUtc: nowUtc } : {}),
     });
-    await this.repository.savePublication(
-      publication,
-      this.now().toISOString(),
-    );
+    await this.repository.savePublication(publication, nowUtc);
     await this.repository.clearUploadSession(reconcileAttempt.id);
     await this.appendEvent(
       publication.id,

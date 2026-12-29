@@ -229,6 +229,9 @@ export class PublicationUploadService {
     const from = publication.state;
     publication = transitionPublication(publication, nextState, {
       externalVideoId: outcome.videoId,
+      ...(nextState === 'published'
+        ? { publishedAtUtc: now.toISOString() }
+        : {}),
     });
     await this.repository.savePublication(publication, now.toISOString());
     await this.appendEvent(
@@ -333,6 +336,9 @@ export class PublicationUploadService {
     const from = publication.state;
     publication = transitionPublication(publication, classification, {
       externalVideoId: videoId,
+      ...(classification === 'published'
+        ? { publishedAtUtc: now.toISOString() }
+        : {}),
     });
     await this.repository.savePublication(publication, now.toISOString());
     // A confirmed platform restriction stops the whole channel queue. The row

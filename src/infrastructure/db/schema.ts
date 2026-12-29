@@ -913,6 +913,7 @@ export const publications = pgTable(
     defaultLanguage: text('default_language'),
     defaultAudioLanguage: text('default_audio_language'),
     externalVideoId: text('external_video_id'),
+    publishedAt: timestamp('published_at', { withTimezone: true }),
     failureCode: text('failure_code'),
     createdBy: text('created_by').notNull(),
     createdAt: timestamp('created_at', { withTimezone: true })

@@ -31,6 +31,7 @@ type PublicationRow = {
   scheduled_at: Date | string;
   timezone: string;
   external_video_id: string | null;
+  published_at: Date | string | null;
   title: string;
   description: string | null;
   tags: unknown;
@@ -104,6 +105,7 @@ function toPublication(row: PublicationRow): Publication {
     scheduledAtUtc: iso(row.scheduled_at),
     timezone: row.timezone,
     externalVideoId: row.external_video_id,
+    publishedAtUtc: row.published_at === null ? null : iso(row.published_at),
     createRevision: 1,
     scheduleRevision: 1,
   };
@@ -120,7 +122,7 @@ export class SqlPublicationUploadRepository
   async load(publicationId: string): Promise<LoadedPublication | undefined> {
     const rows = await this.sql<PublicationRow[]>`
       select id, account_id, clip_version_id, override_id, state, scheduled_at,
-             timezone, external_video_id, title, description, tags, category_id,
+             timezone, external_video_id, published_at, title, description, tags, category_id,
              default_language, default_audio_language, privacy_status,
              publish_at, self_declared_made_for_kids, contains_synthetic_media,
              notify_subscribers
@@ -157,6 +159,7 @@ export class SqlPublicationUploadRepository
       update publications
       set state = ${publication.state},
           external_video_id = ${publication.externalVideoId},
+          published_at = coalesce(${publication.publishedAtUtc ?? null}, published_at),
           updated_at = ${nowUtc}
       where id = ${publication.id}
       returning id`;

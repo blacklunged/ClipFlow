@@ -27,6 +27,7 @@ type PublicationRow = {
   scheduled_at: Date | string;
   timezone: string;
   external_video_id: string | null;
+  published_at: Date | string | null;
   schedule_revision: number;
 };
 
@@ -215,6 +216,7 @@ export class SqlPublicationSchedulerRepository
     const rows = await this.sql<PublicationRow[]>`
       select p.id, p.account_id, p.clip_version_id, p.override_id, p.state,
              p.scheduled_at, p.timezone, p.external_video_id,
+             p.published_at,
              coalesce(
                (select max(r.revision)
                 from publication_schedule_revisions r
@@ -234,6 +236,7 @@ export class SqlPublicationSchedulerRepository
       scheduledAtUtc: iso(row.scheduled_at),
       timezone: row.timezone,
       externalVideoId: row.external_video_id,
+      publishedAtUtc: row.published_at === null ? null : iso(row.published_at),
       createRevision: 1,
       scheduleRevision: row.schedule_revision,
     };
