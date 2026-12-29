@@ -788,16 +788,30 @@ function sendFrame(
 
 @Controller('health')
 class HealthController {
-  constructor(@Inject('DATABASE') private readonly database: Sql) {}
+  constructor(
+    @Inject('DATABASE') private readonly database: Sql,
+    @Optional()
+    @Inject('MATERIALIZATION_METRICS')
+    private readonly materializationMetrics?: () => unknown,
+  ) {}
 
   @Get('live') live(): { status: string; role: string } {
     return { status: 'ok', role: 'api' };
   }
 
-  @Get() async health(): Promise<{ status: string; role: string }> {
+  @Get() async health(): Promise<{
+    status: string;
+    role: string;
+    materializedCopies?: unknown;
+  }> {
     try {
       await this.database`SELECT 1 FROM works LIMIT 1`;
-      return { status: 'ok', role: 'api' };
+      const materializedCopies = this.materializationMetrics?.();
+      return {
+        status: 'ok',
+        role: 'api',
+        ...(materializedCopies ? { materializedCopies } : {}),
+      };
     } catch {
       throw new ServiceUnavailableException({
         status: 'unavailable',
@@ -2125,7 +2139,13 @@ async function bootstrap(): Promise<void> {
     registry: artifacts,
     artifactDirectory: artifactDir,
     materializedDirectory: materializedDir,
+    minFreeDiskBytes: remoteConfig.minFreeDiskBytes,
   });
+  const staleCopyCleanup = await artifactStorage.cleanupStale();
+  if (staleCopyCleanup.failures.length > 0)
+    process.stderr.write(
+      `ClipFlow materialized cleanup had ${staleCopyCleanup.failures.length} failure(s)\n`,
+    );
   const objects = artifactStorage.committer;
   const rawLinks = new SqlWorkArtifactRepository(db);
   const links = new MaterializedWorkArtifactRepository(
@@ -2338,6 +2358,10 @@ async function bootstrap(): Promise<void> {
       { provide: 'WORKS', useValue: works },
       { provide: 'ARTIFACTS', useValue: artifacts },
       { provide: 'ARTIFACT_CONTENT', useValue: artifactStorage.contentReader },
+      {
+        provide: 'MATERIALIZATION_METRICS',
+        useValue: () => artifactStorage.materializationMetrics(),
+      },
       { provide: 'EXCHANGE', useValue: exchange },
       { provide: 'LINKS', useValue: rawLinks },
       { provide: 'UPLOADS', useValue: uploads },

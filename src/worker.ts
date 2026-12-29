@@ -133,6 +133,7 @@ const artifactStorage = createArtifactStorageRuntime({
   registry: artifacts,
   artifactDirectory: artifactDir,
   materializedDirectory: materializedDir,
+  minFreeDiskBytes: remoteConfig.minFreeDiskBytes,
 });
 const objects = artifactStorage.committer;
 const links = new MaterializedWorkArtifactRepository(
@@ -315,6 +316,11 @@ async function setReadiness(ready: boolean): Promise<void> {
 
 async function runWorker(): Promise<void> {
   try {
+    const staleCopyCleanup = await artifactStorage.cleanupStale();
+    if (staleCopyCleanup.failures.length > 0)
+      process.stderr.write(
+        `ClipFlow worker materialized cleanup had ${staleCopyCleanup.failures.length} failure(s)\n`,
+      );
     await setReadiness(false);
     await db`SELECT 1 FROM pipeline_steps LIMIT 1`;
     await setReadiness(true);
@@ -328,6 +334,11 @@ async function runWorker(): Promise<void> {
         `ClipFlow worker readiness cleanup failed: ${String(error)}\n`,
       );
     });
+    const materializationMetrics = artifactStorage.materializationMetrics();
+    if (materializationMetrics)
+      process.stdout.write(
+        `ClipFlow worker materialization metrics: ${JSON.stringify(materializationMetrics)}\n`,
+      );
     await artifactStorage.close().catch((error: unknown) => {
       process.stderr.write(
         `ClipFlow worker object cleanup failed: ${String(error)}\n`,

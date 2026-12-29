@@ -11,6 +11,7 @@ import type {
   ObjectStorage,
   PutObjectRequest,
 } from '../../contracts/object-storage.js';
+import { ObjectStorageError } from '../../contracts/object-storage.js';
 import type { AcceptedObject } from './accepted-object.js';
 import { MaterializedWorkArtifactRepository } from './materialized-work-artifacts.js';
 import { CachedObjectMaterializer } from './object-materializer.js';
@@ -64,7 +65,10 @@ describe('cached object materializer', () => {
     const root = await mkdtemp(join(tmpdir(), 'clipflow-materializer-'));
     try {
       const storage = new MemoryObjectStorage(root);
-      const cache = new CachedObjectMaterializer(storage, root);
+      const cache = new CachedObjectMaterializer(storage, root, {
+        now: () => 1000,
+        availableBytes: async () => Number.MAX_SAFE_INTEGER,
+      });
       const local = { ...remoteArtifact, backend: 'local' as const };
       assert.equal(await cache.materialize(local), local.storageKey);
       const [first, second] = await Promise.all([
@@ -77,8 +81,43 @@ describe('cached object materializer', () => {
         await readFile(first, 'utf8'),
         `bytes:${remoteArtifact.sha256}`,
       );
+      assert.deepEqual(cache.metrics(), {
+        attempts: 1,
+        failures: 0,
+        bytes: remoteArtifact.sizeBytes,
+        totalMaterializeMs: 0,
+        activeCopies: 1,
+        cleanupFailures: 0,
+      });
       await cache.release(remoteArtifact);
       await assert.rejects(() => readFile(first));
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects materialization before downloading when the disk reserve is insufficient', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'clipflow-materializer-space-'));
+    try {
+      const storage = new MemoryObjectStorage(root);
+      const cache = new CachedObjectMaterializer(storage, root, {
+        minFreeDiskBytes: 1024,
+        availableBytes: async () => 100,
+      });
+      await assert.rejects(
+        () => cache.materialize(remoteArtifact),
+        (error: unknown) =>
+          error instanceof ObjectStorageError && error.code === 'UNAVAILABLE',
+      );
+      assert.equal(storage.materializations.length, 0);
+      assert.deepEqual(cache.metrics(), {
+        attempts: 1,
+        failures: 1,
+        bytes: 0,
+        totalMaterializeMs: 0,
+        activeCopies: 0,
+        cleanupFailures: 0,
+      });
     } finally {
       await rm(root, { recursive: true, force: true });
     }

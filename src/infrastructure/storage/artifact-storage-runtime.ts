@@ -1,4 +1,5 @@
 import { join } from 'node:path';
+import { rm } from 'node:fs/promises';
 import type { ArtifactStorageConfig } from '../../config.js';
 import type { ObjectStorage } from '../../contracts/object-storage.js';
 import {
@@ -7,9 +8,13 @@ import {
   LocalAcceptedObjects,
 } from '../../modules/sources/accepted-object.js';
 import type { AcceptedObjectCommitter } from '../../modules/sources/media-intake.js';
-import type { ObjectMaterializer } from '../../modules/sources/object-materializer.js';
+import type {
+  MaterializedCopyMetrics,
+  ObjectMaterializer,
+} from '../../modules/sources/object-materializer.js';
 import { CachedObjectMaterializer } from '../../modules/sources/object-materializer.js';
 import { ObjectStoreCommitter } from '../../modules/sources/object-store-committer.js';
+import { cleanupStaleMaterializedCopies } from '../../modules/sources/materialized-copy-maintenance.js';
 import {
   type ArtifactContentReader,
   LocalArtifactContentReader,
@@ -23,6 +28,16 @@ export interface ArtifactStorageRuntime {
   committer: AcceptedObjectCommitter;
   materializer: ObjectMaterializer;
   contentReader: ArtifactContentReader;
+  cleanupStale(): Promise<{
+    readonly removedDirectories: number;
+    readonly skippedActive: number;
+    readonly skippedUnsafe: number;
+    readonly failures: readonly {
+      readonly path: string;
+      readonly code: string;
+    }[];
+  }>;
+  materializationMetrics(): MaterializedCopyMetrics | null;
   close(): Promise<void>;
 }
 
@@ -55,6 +70,8 @@ export function createArtifactStorageRuntime(input: {
   registry: ArtifactRegistry;
   artifactDirectory: string;
   materializedDirectory: string;
+  minFreeDiskBytes?: number;
+  staleAfterMs?: number;
 }): ArtifactStorageRuntime {
   if (input.config.backend === 'local') {
     const local = (registry: ArtifactRegistry) =>
@@ -65,20 +82,33 @@ export function createArtifactStorageRuntime(input: {
       committer: objects,
       materializer: new LocalObjectMaterializer(),
       contentReader: new LocalArtifactContentReader(objects),
+      cleanupStale: async () => ({
+        removedDirectories: 0,
+        skippedActive: 0,
+        skippedUnsafe: 0,
+        failures: [],
+      }),
+      materializationMetrics: () => null,
       close: async () => {},
     };
   }
   const storage: ObjectStorage = s3ObjectStoreFromConfig(input.config);
-  const materializer = new CachedObjectMaterializer(
-    storage,
-    join(input.materializedDirectory, `process-${process.pid}`),
+  const processDirectory = join(
+    input.materializedDirectory,
+    `process-${process.pid}`,
   );
+  const materializer = new CachedObjectMaterializer(storage, processDirectory, {
+    ...(input.minFreeDiskBytes !== undefined
+      ? { minFreeDiskBytes: input.minFreeDiskBytes }
+      : {}),
+  });
   const committerFor = (registry: ArtifactRegistry) =>
     new ObjectStoreCommitter(storage, registry);
   const localObjects = new LocalAcceptedObjects(
     input.artifactDirectory,
     input.registry,
   );
+  let prepared = false;
   return {
     committerFor,
     committer: committerFor(input.registry),
@@ -87,6 +117,26 @@ export function createArtifactStorageRuntime(input: {
       new LocalArtifactContentReader(localObjects),
       new S3ArtifactContentReader(storage),
     ),
-    close: () => materializer.clear(),
+    cleanupStale: async () => {
+      const report = await cleanupStaleMaterializedCopies(
+        input.materializedDirectory,
+        {
+          currentDirectory: processDirectory,
+          ...(input.staleAfterMs !== undefined
+            ? { staleAfterMs: input.staleAfterMs }
+            : {}),
+        },
+      );
+      if (!prepared) {
+        await rm(processDirectory, { recursive: true, force: true });
+        prepared = true;
+      }
+      return report;
+    },
+    materializationMetrics: () => materializer.metrics(),
+    close: async () => {
+      await materializer.clear();
+      await rm(processDirectory, { recursive: true, force: true });
+    },
   };
 }
