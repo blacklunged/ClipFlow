@@ -4,6 +4,11 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
+  type AudioMixSpec,
+  audioMixRequiresRender,
+  validateAudioMixSpec,
+} from '../../catalog/audio-mix.js';
+import {
   type AcceptedMedia,
   type MediaIntake,
   MediaIntakeError,
@@ -85,6 +90,7 @@ import {
   RENDER_PROFILES,
   type RenderProfileName,
 } from './clip-renderer.js';
+import type { WorkRenderAudioMixer } from './work-render-audio.js';
 
 export interface RenderParameters {
   sourceArtifactId: string;
@@ -97,6 +103,7 @@ export interface RenderParameters {
   framing?: FramingMap;
   banner?: BannerSettings;
   insertion?: InsertSettings;
+  audioMix?: AudioMixSpec;
 }
 
 export interface RenderCaptionReference {
@@ -120,6 +127,7 @@ interface ResolvedRenderRequest extends PreparedRenderRequest {
     repeatsScene: boolean;
     captions: InsertSettings['captions'];
   };
+  audioMixAsset?: ArtifactWithLink;
   checkedCaptions?: string;
 }
 
@@ -144,6 +152,7 @@ type ErrorCode =
   | 'INVALID_FRAMING'
   | 'INVALID_CAPTION_STYLE'
   | 'INVALID_IDEMPOTENCY_KEY'
+  | 'INVALID_AUDIO_MIX'
   | 'IDEMPOTENCY_CONFLICT'
   | 'RENDER_BUSY'
   | 'RENDER_FAILED'
@@ -228,6 +237,7 @@ function parseRequest(body: unknown) {
           'framing',
           'banner',
           'insertion',
+          'audioMix',
           'idempotencyKey',
         ].includes(key),
     )
@@ -244,6 +254,7 @@ function parseRequest(body: unknown) {
     framing: rawFraming,
     banner: rawBanner,
     insertion: rawInsertion,
+    audioMix: rawAudioMix,
     idempotencyKey,
   } = body as Record<string, unknown>;
   if (typeof sourceArtifactId !== 'string' || !sourceArtifactId.trim())
@@ -332,6 +343,16 @@ function parseRequest(body: unknown) {
       throw error;
     }
   }
+  let audioMix: AudioMixSpec | undefined;
+  if (rawAudioMix !== undefined && rawAudioMix !== null) {
+    try {
+      audioMix = validateAudioMixSpec(rawAudioMix);
+    } catch (error) {
+      throw new WorkRenderError('INVALID_AUDIO_MIX', undefined, {
+        cause: error,
+      });
+    }
+  }
   const parameters: RenderParameters = {
     sourceArtifactId,
     startMs,
@@ -345,6 +366,7 @@ function parseRequest(body: unknown) {
     ...(rawInsertion != null
       ? { insertion: parseInsertSettings(rawInsertion) }
       : {}),
+    ...(audioMix ? { audioMix } : {}),
   };
   return { parameters, idempotencyKey: idempotencyKey?.trim() };
 }
@@ -363,7 +385,8 @@ function assertSameParameters(
     !sameLayout(previous.layout, requested.layout) ||
     !isDeepStrictEqual(previous.framing ?? undefined, requested.framing) ||
     !isDeepStrictEqual(previous.banner ?? undefined, requested.banner) ||
-    !isDeepStrictEqual(previous.insertion ?? undefined, requested.insertion)
+    !isDeepStrictEqual(previous.insertion ?? undefined, requested.insertion) ||
+    !isDeepStrictEqual(previous.audioMix ?? undefined, requested.audioMix)
   )
     throw new WorkRenderError('IDEMPOTENCY_CONFLICT');
 }
@@ -669,7 +692,7 @@ function bannerEditSpec(
   banner: NonNullable<ResolvedRenderRequest['banner']>,
   background: ResolvedRenderRequest['background'],
 ) {
-  const { startMs, endMs, profile, captions } = parameters;
+  const { startMs, endMs, profile } = parameters;
   const outputDurationMs = endMs - startMs;
   const sourceArtifactId = source.artifact.id;
   return validateEditSpecSnapshot({
@@ -706,7 +729,7 @@ function basicEditSpec(
   source: ArtifactWithLink,
   background: ResolvedRenderRequest['background'],
 ) {
-  const { startMs, endMs, profile, captions } = parameters;
+  const { startMs, endMs, profile } = parameters;
   const outputDurationMs = endMs - startMs;
   return validateEditSpecSnapshot({
     schemaVersion: 1,
@@ -790,6 +813,7 @@ export class WorkRenderService {
     private readonly captions?: RenderCaptionSource,
     private readonly registrar?: Pick<ClipLibrary, 'registerAccepted'>,
     private readonly fontVerifier?: CaptionFontVerifier,
+    private readonly audioMixer?: WorkRenderAudioMixer,
   ) {}
 
   async prepare(
@@ -830,6 +854,7 @@ export class WorkRenderService {
       banner,
       insertion,
       background,
+      audioMixAsset,
       checkedCaptions,
     } = await this.resolveRequest(workId, actorId, body);
     const producerStepId = options.producerStepId ?? null;
@@ -842,6 +867,10 @@ export class WorkRenderService {
         producerStepId,
       );
     if (!source) throw new WorkRenderError('NOT_FOUND');
+    if (audioMixRequiresRender(parameters.audioMix ?? null) && !this.audioMixer)
+      throw new WorkRenderError('RENDER_FAILED', undefined, {
+        cause: new Error('audio mix stage is not configured'),
+      });
 
     const originRef = idempotencyKey
       ? `render:key:${idempotencyKey}`
@@ -865,6 +894,7 @@ export class WorkRenderService {
       banner,
       insertion,
       background,
+      audioMixAsset,
       checkedCaptions,
       signal,
       producerStepId,
@@ -979,6 +1009,32 @@ export class WorkRenderService {
       insertion?.layer.map.outputDurationMs ??
         parameters.endMs - parameters.startMs,
     );
+    let audioMixAsset: ArtifactWithLink | undefined;
+    if (parameters.audioMix) {
+      const outputDurationMs =
+        insertion?.layer.map.outputDurationMs ??
+        parameters.endMs - parameters.startMs;
+      try {
+        parameters.audioMix = validateAudioMixSpec(parameters.audioMix, {
+          outputDurationMs,
+        });
+      } catch (error) {
+        throw new WorkRenderError('INVALID_AUDIO_MIX', undefined, {
+          cause: error,
+        });
+      }
+      const music = parameters.audioMix.music;
+      if (music) {
+        audioMixAsset = links.find(
+          ({ artifact, link }) =>
+            artifact.id === music.artifactId &&
+            artifact.sha256 === music.sha256 &&
+            link.role === 'audio' &&
+            artifact.mediaType?.startsWith('audio/'),
+        );
+        if (!audioMixAsset) throw new WorkRenderError('INVALID_AUDIO_MIX');
+      }
+    }
     let checkedCaptions: string | undefined;
     if (banner && parameters.captions) {
       const exported = await this.exportCaptions(
@@ -1017,6 +1073,7 @@ export class WorkRenderService {
       banner,
       insertion,
       background,
+      ...(audioMixAsset ? { audioMixAsset } : {}),
       checkedCaptions,
     };
   }
@@ -1174,6 +1231,7 @@ export class WorkRenderService {
     banner: ResolvedRenderRequest['banner'],
     insertion: ResolvedRenderRequest['insertion'],
     background: ResolvedRenderRequest['background'],
+    audioMixAsset: ArtifactWithLink | undefined,
     checkedCaptions: string | undefined,
     signal?: AbortSignal,
     producerStepId: string | null = null,
@@ -1187,6 +1245,10 @@ export class WorkRenderService {
         const filename = 'render.mp4';
         const outputPath = join(directory, filename);
         const { startMs, endMs, profile, captions } = parameters;
+        const mixAudio = audioMixRequiresRender(parameters.audioMix ?? null);
+        const renderVideoPath = mixAudio
+          ? join(directory, 'render-video.mp4')
+          : outputPath;
         try {
           let subtitlePath: string | undefined;
           let assSha256: string | undefined;
@@ -1207,16 +1269,32 @@ export class WorkRenderService {
               mode: 0o600,
             });
           }
-          const editSpec = banner
+          let editSpec = banner
             ? bannerEditSpec(parameters, source, banner, background)
             : insertion
               ? insertionEditSpec(parameters, source, insertion, background)
               : basicEditSpec(parameters, source, background);
+          if (audioMixAsset) {
+            const priorInputs = editSpec.inputFiles;
+            if (!Array.isArray(priorInputs))
+              throw new WorkRenderError('INVALID_REQUEST');
+            editSpec = validateEditSpecSnapshot({
+              ...editSpec,
+              inputFiles: [
+                ...priorInputs,
+                {
+                  id: audioMixAsset.artifact.id,
+                  sha256: audioMixAsset.artifact.sha256,
+                  sizeBytes: audioMixAsset.artifact.sizeBytes,
+                },
+              ],
+            });
+          }
           let timing: InsertRenderTiming | undefined;
           try {
             const observed = await this.renderer.render({
               inputPath: source.artifact.storageKey,
-              outputPath,
+              outputPath: renderVideoPath,
               startMs,
               endMs,
               profile,
@@ -1236,6 +1314,26 @@ export class WorkRenderService {
           }
           const durationMs =
             insertion?.layer.map.outputDurationMs ?? endMs - startMs;
+          if (mixAudio) {
+            if (!parameters.audioMix || !this.audioMixer)
+              throw new WorkRenderError('RENDER_FAILED');
+            try {
+              await this.audioMixer.apply({
+                inputPath: renderVideoPath,
+                outputPath,
+                ...(audioMixAsset
+                  ? { musicPath: audioMixAsset.artifact.storageKey }
+                  : {}),
+                spec: parameters.audioMix,
+                durationMs,
+                ...(signal ? { signal } : {}),
+              });
+            } catch (error) {
+              throw new WorkRenderError('RENDER_FAILED', undefined, {
+                cause: error,
+              });
+            }
+          }
           const quality = await this.qualityChecker.inspect(
             outputPath,
             {

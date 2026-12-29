@@ -10,7 +10,11 @@ import {
   type CompositionLayout,
   validateCompositionLayout,
 } from '../clips/composition/layout.js';
-import { audioMixRequiresRender } from './audio-mix.js';
+import {
+  type AudioMixSpec,
+  audioMixRequiresRender,
+  validateAudioMixSpec,
+} from './audio-mix.js';
 import { CatalogValidationError } from './errors.js';
 import type { RenderLayerRef, RenderPreset } from './render-preset.js';
 import { DEFAULT_WORKSPACE_SETTINGS } from './workspace-preset-settings.js';
@@ -20,6 +24,7 @@ export interface WorkspaceMaterial {
   durationMs: number | null;
   hasAudio?: boolean;
   mediaType?: string | null;
+  sha256?: string;
 }
 
 export interface WorkspaceRenderOptions {
@@ -27,6 +32,7 @@ export interface WorkspaceRenderOptions {
   banner?: BannerSettings;
   insertion?: InsertSettings;
   captionStyle?: CaptionStyleSettings;
+  audioMix?: AudioMixSpec;
 }
 
 function requireMaterial(
@@ -51,8 +57,27 @@ export function workspaceRenderOptions(
   const banner = preset.layers.find((layer) => layer.role === 'banner');
   const insert = preset.layers.find((layer) => layer.role === 'insert');
 
-  if (audioMixRequiresRender(preset.audioMix))
-    throw new CatalogValidationError('audioMix');
+  let audioMix: AudioMixSpec | undefined;
+  if (audioMixRequiresRender(preset.audioMix)) {
+    try {
+      audioMix = validateAudioMixSpec(preset.audioMix);
+    } catch (error) {
+      if (error instanceof CatalogValidationError)
+        throw new CatalogValidationError(
+          `audioMix.${error.field ?? 'invalid'}`,
+        );
+      throw error;
+    }
+    if (audioMix.music) {
+      const music = materials.get(audioMix.music.artifactId);
+      if (
+        music?.kind !== 'audio' ||
+        !music.mediaType?.startsWith('audio/') ||
+        music.sha256 !== audioMix.music.sha256
+      )
+        throw new CatalogValidationError('audioMix.music');
+    }
+  }
   if (banner && insert) throw new CatalogValidationError('layers.advertising');
   let layout: CompositionLayout = { kind: 'cover', focusX, focusY, zoom };
   if (kind === 'circle') {
@@ -80,6 +105,7 @@ export function workspaceRenderOptions(
     });
   }
   const options: WorkspaceRenderOptions = { layout };
+  if (audioMix) options.audioMix = audioMix;
   if (preset.captions.enabled && settings.captionStyle)
     options.captionStyle = settings.captionStyle;
 
