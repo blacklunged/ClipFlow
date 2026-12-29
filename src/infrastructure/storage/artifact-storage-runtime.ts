@@ -26,6 +26,24 @@ export interface ArtifactStorageRuntime {
   close(): Promise<void>;
 }
 
+export function s3ObjectStoreFromConfig(
+  config: Extract<ArtifactStorageConfig, { backend: 's3' }>,
+): S3ObjectStore {
+  return new S3ObjectStore({
+    endpoint: config.endpoint,
+    region: config.region,
+    accessKeyId: config.accessKeyId,
+    secretAccessKey: config.secretAccessKey,
+    ...(config.sessionToken ? { sessionToken: config.sessionToken } : {}),
+    bucket: config.bucket,
+    prefix: config.prefix,
+    forcePathStyle: config.forcePathStyle,
+    timeoutMs: config.timeoutMs,
+    partSizeBytes: config.partSizeBytes,
+    maxRetries: config.maxRetries,
+  });
+}
+
 class LocalObjectMaterializer implements ObjectMaterializer {
   async materialize(artifact: AcceptedObject): Promise<string> {
     return artifact.storageKey;
@@ -50,21 +68,7 @@ export function createArtifactStorageRuntime(input: {
       close: async () => {},
     };
   }
-  const storage: ObjectStorage = new S3ObjectStore({
-    endpoint: input.config.endpoint,
-    region: input.config.region,
-    accessKeyId: input.config.accessKeyId,
-    secretAccessKey: input.config.secretAccessKey,
-    ...(input.config.sessionToken
-      ? { sessionToken: input.config.sessionToken }
-      : {}),
-    bucket: input.config.bucket,
-    prefix: input.config.prefix,
-    forcePathStyle: input.config.forcePathStyle,
-    timeoutMs: input.config.timeoutMs,
-    partSizeBytes: input.config.partSizeBytes,
-    maxRetries: input.config.maxRetries,
-  });
+  const storage: ObjectStorage = s3ObjectStoreFromConfig(input.config);
   const materializer = new CachedObjectMaterializer(
     storage,
     join(input.materializedDirectory, `process-${process.pid}`),

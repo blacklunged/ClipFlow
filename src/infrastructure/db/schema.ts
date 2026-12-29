@@ -98,6 +98,37 @@ export const artifacts = pgTable(
   ],
 );
 
+export const artifactStorageMigrations = pgTable(
+  'artifact_storage_migrations',
+  {
+    artifactId: text('artifact_id')
+      .primaryKey()
+      .references(() => artifacts.id, { onDelete: 'restrict' }),
+    fromBackend: text('from_backend').notNull(),
+    fromKey: text('from_key').notNull(),
+    fromVersion: text('from_version'),
+    fromEtag: text('from_etag'),
+    toBackend: text('to_backend').notNull(),
+    toKey: text('to_key').notNull(),
+    toVersion: text('to_version'),
+    toEtag: text('to_etag'),
+    migratedAt: timestamp('migrated_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    revertedAt: timestamp('reverted_at', { withTimezone: true }),
+  },
+  (table) => [
+    check(
+      'artifact_storage_migrations_from_backend',
+      sql`${table.fromBackend} IN ('local', 's3')`,
+    ),
+    check(
+      'artifact_storage_migrations_to_backend',
+      sql`${table.toBackend} IN ('local', 's3')`,
+    ),
+  ],
+);
+
 export const workArtifacts = pgTable(
   'work_artifacts',
   {

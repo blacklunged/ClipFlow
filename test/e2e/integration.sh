@@ -76,6 +76,7 @@ docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d cl
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0021_clip_candidates.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0022_object_ref_columns.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0023_publications.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0024_artifact_storage_migration.sql
 docker exec "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow -Atqc \
   "SELECT (snapshot->'version'->>'id') || ':' || snapshot_version || ':' || char_length(input_fingerprint::text) FROM clip_versions WHERE id='legacy-a13-version'" \
   | grep -qx 'legacy-a13-version:1:64'
@@ -92,6 +93,7 @@ docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d cl
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0021.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0022.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0023.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0024.sql
 db_host="$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${project}-postgres-1")"
 minio_host="$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${project}-minio-1")"
 database_url="postgres://clipflow:local-example-only-change-me@${db_host}:5432/clipflow"
@@ -299,6 +301,15 @@ TEST_DATABASE_URL="$database_url" \
   CLIPFLOW_S3_ACCESS_KEY_ID=local-example-admin \
   CLIPFLOW_S3_SECRET_ACCESS_KEY=local-example-only-change-me \
   node --test dist/integration/object-storage-runtime.integration.test.js
+TEST_DATABASE_URL="$database_url" \
+  CLIPFLOW_ARTIFACT_STORAGE_BACKEND=s3 \
+  CLIPFLOW_ARTIFACT_BUCKET=clipflow-artifacts \
+  CLIPFLOW_ARTIFACT_PREFIX=integration-artifacts \
+  CLIPFLOW_S3_ENDPOINT="http://${minio_host}:9000" \
+  CLIPFLOW_S3_REGION=us-east-1 \
+  CLIPFLOW_S3_ACCESS_KEY_ID=local-example-admin \
+  CLIPFLOW_S3_SECRET_ACCESS_KEY=local-example-only-change-me \
+  node --test dist/integration/artifact-storage-migration.integration.test.js
 TEST_MEDIA_FIXTURE="$fixture_dir/full.mp4" \
   TEST_VERTICAL_FIXTURE="$fixture_dir/vertical.mp4" \
   TEST_AUDIO_FIXTURE="$fixture_dir/audio.wav" \
