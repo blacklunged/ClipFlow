@@ -1,24 +1,24 @@
 import { createHash } from 'node:crypto';
-import type { Sql } from 'postgres';
+import type { Sql, TransactionSql } from 'postgres';
+import {
+  CaptionFontError,
+  parseResolvedCaptionStyle,
+} from '../clips/captions/caption-fonts.js';
 import {
   type BannerSettings,
   BannerSettingsError,
   parseBannerSettings,
 } from '../clips/composition/banner-settings.js';
 import {
+  FramingMapError,
+  parseFramingMap,
+} from '../clips/composition/framing.js';
+import {
   type InsertSettings,
   InsertSettingsError,
   parseInsertSettings,
 } from '../clips/composition/insert-settings.js';
 import { layoutBackgroundArtifactId } from '../clips/composition/layout.js';
-import {
-  FramingMapError,
-  parseFramingMap,
-} from '../clips/composition/framing.js';
-import {
-  CaptionFontError,
-  parseResolvedCaptionStyle,
-} from '../clips/captions/caption-fonts.js';
 import type { ClipLibrary } from '../clips/library/library.js';
 import {
   RENDER_PROFILES,
@@ -66,6 +66,25 @@ interface BackgroundRenderPayload {
   banner?: BannerSettings;
   insertion?: InsertSettings;
   idempotencyKey: string | null;
+  workspaceRunId?: string;
+  workspaceRunSceneId?: string;
+  workspacePreview?: boolean;
+}
+
+export interface WorkspaceRenderAssociation {
+  workspaceRunId?: string;
+  workspaceRunSceneId?: string;
+  workspacePreview?: boolean;
+}
+
+export interface WorkspaceRenderCompletion {
+  renderAcceptedInTransaction(
+    tx: TransactionSql,
+    runId: string,
+    sceneId: string,
+    artifactId: string,
+    versionId: string | null,
+  ): Promise<void>;
 }
 
 interface RenderRunRow {
@@ -81,6 +100,23 @@ function parseRenderPayload(value: unknown): BackgroundRenderPayload {
       code: 'INVALID_RENDER_REQUEST',
     });
   const payload = value as Record<string, unknown>;
+  const workspaceRunId = payload.workspaceRunId;
+  const workspaceRunSceneId = payload.workspaceRunSceneId;
+  const workspacePreview = payload.workspacePreview;
+  if (
+    (workspaceRunId !== undefined &&
+      (typeof workspaceRunId !== 'string' || !workspaceRunId.trim())) ||
+    (workspaceRunSceneId !== undefined &&
+      (typeof workspaceRunSceneId !== 'string' ||
+        !workspaceRunSceneId.trim())) ||
+    (workspacePreview !== undefined && typeof workspacePreview !== 'boolean') ||
+    Boolean(workspaceRunId) !== Boolean(workspaceRunSceneId) ||
+    (workspacePreview === true && (workspaceRunId || workspaceRunSceneId))
+  )
+    throw new PipelineExecutionError({
+      category: 'permanent',
+      code: 'INVALID_RENDER_REQUEST',
+    });
   let captions: { transcriptId: string; revision: number } | undefined;
   if (payload.captions !== undefined && payload.captions !== null) {
     if (typeof payload.captions !== 'object' || Array.isArray(payload.captions))
@@ -175,6 +211,9 @@ function parseRenderPayload(value: unknown): BackgroundRenderPayload {
     ...(banner ? { banner } : {}),
     ...(insertion ? { insertion } : {}),
     idempotencyKey: payload.idempotencyKey as string | null,
+    ...(typeof workspaceRunId === 'string' ? { workspaceRunId } : {}),
+    ...(typeof workspaceRunSceneId === 'string' ? { workspaceRunSceneId } : {}),
+    ...(workspacePreview === true ? { workspacePreview: true } : {}),
   };
 }
 
@@ -300,6 +339,7 @@ export class BackgroundRenderService {
     workId: string,
     actorId: string,
     body: unknown,
+    association: WorkspaceRenderAssociation = {},
   ): Promise<BackgroundRenderAccepted> {
     const { parameters, idempotencyKey } = await this.renders.prepare(
       workId,
@@ -310,9 +350,17 @@ export class BackgroundRenderService {
       kind: 'render',
       ...parameters,
       idempotencyKey,
+      ...association,
     } satisfies BackgroundRenderPayload;
     const requestFingerprint = createHash('sha256')
-      .update(JSON.stringify({ version: 1, operation: 'render', parameters }))
+      .update(
+        JSON.stringify({
+          version: 1,
+          operation: 'render',
+          parameters,
+          association,
+        }),
+      )
       .digest('hex');
     const created = await this.runs.create({
       workId,
@@ -350,6 +398,7 @@ export class BackgroundRenderHandler {
       ClipLibrary,
       'registerAcceptedInTransaction'
     >,
+    private readonly workspaceRuns?: WorkspaceRenderCompletion,
   ) {}
 
   async execute(
@@ -409,11 +458,27 @@ export class BackgroundRenderHandler {
         ...resultRef,
         resultRef,
         persist: async (tx) => {
-          if (!this.registrar) return;
-          await this.registrar.registerAcceptedInTransaction(
-            tx,
-            pending.registration,
-          );
+          let versionId: string | null = null;
+          if (!request.workspacePreview && this.registrar)
+            await this.registrar.registerAcceptedInTransaction(
+              tx,
+              pending.registration,
+            );
+          if (!request.workspacePreview && this.registrar) {
+            const versions = await tx<{ id: string }[]>`
+              SELECT id FROM clip_versions
+              WHERE producer_step_id = ${context.stepId}
+              ORDER BY created_at DESC LIMIT 1`;
+            versionId = versions[0]?.id ?? null;
+          }
+          if (request.workspaceRunId && request.workspaceRunSceneId)
+            await this.workspaceRuns?.renderAcceptedInTransaction(
+              tx,
+              request.workspaceRunId,
+              request.workspaceRunSceneId,
+              pending.result.artifact.id,
+              versionId,
+            );
         },
       };
     } catch (error) {

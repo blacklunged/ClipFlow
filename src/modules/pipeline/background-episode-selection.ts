@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { Sql } from 'postgres';
+import type { HighlightScene } from '../highlights/repository.js';
 import type { HighlightService } from '../highlights/service.js';
 import type { ClipCandidate } from '../sources/clip-production.js';
 import {
@@ -8,15 +9,14 @@ import {
   primaryVideo,
 } from '../sources/media-probe.js';
 import type { WorkArtifactRepository } from '../sources/work-artifacts.js';
-import type { TranscriptionService } from '../transcription/service.js';
 import type { TranscriptSegment } from '../transcription/importers.js';
+import type { TranscriptionService } from '../transcription/service.js';
 import type { PipelineRunService } from './run.js';
+import { EPISODE_SELECTION_STAGE } from './step-state.js';
 import {
   PipelineExecutionError,
   type PipelineStepExecutionContext,
 } from './worker-runner.js';
-
-import { EPISODE_SELECTION_STAGE } from './step-state.js';
 
 interface EpisodeSelection {
   kind: 'episode-selection-v1';
@@ -48,6 +48,15 @@ export interface EpisodeSceneEngine {
       >,
     signal: AbortSignal,
   ): Promise<ClipCandidate[]>;
+}
+
+export interface EpisodeSelectionCompletion {
+  selectionCompleted(
+    pipelineRunId: string,
+    workId: string,
+    actorId: string,
+    selected: readonly HighlightScene[],
+  ): Promise<void>;
 }
 
 export class EpisodeSelectionError extends Error {
@@ -200,6 +209,7 @@ export class BackgroundEpisodeSelectionHandler {
       HighlightService,
       'acceptCandidates' | 'list'
     >,
+    private readonly completion?: EpisodeSelectionCompletion,
   ) {}
 
   async execute({ stepId, signal }: PipelineStepExecutionContext) {
@@ -230,8 +240,18 @@ export class BackgroundEpisodeSelectionHandler {
       const alreadySaved = (
         await this.highlights.list(run.work_id, run.initiator_id)
       ).find(({ selectionRunId }) => selectionRunId === run.id);
-      if (alreadySaved)
+      if (alreadySaved) {
+        const selected = (
+          await this.highlights.list(run.work_id, run.initiator_id)
+        ).filter(({ selectionRunId }) => selectionRunId === run.id);
+        await this.completion?.selectionCompleted(
+          run.id,
+          run.work_id,
+          run.initiator_id,
+          selected,
+        );
         return { id: alreadySaved.id, revision: alreadySaved.revision };
+      }
       const candidates = await this.engine.select(
         { ...media, ...request },
         signal,
@@ -243,6 +263,12 @@ export class BackgroundEpisodeSelectionHandler {
         request.sourceArtifactId,
         candidates,
         run.id,
+      );
+      await this.completion?.selectionCompleted(
+        run.id,
+        run.work_id,
+        run.initiator_id,
+        selected.accepted,
       );
       const first = selected.accepted[0];
       if (!first)

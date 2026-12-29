@@ -1,15 +1,16 @@
+import { ClipyyyAsrAdapter } from './infrastructure/media/clipyyy-asr-adapter.js';
 import { ClipyyyEpisodeSelector } from './infrastructure/media/clipyyy-episode-selector.js';
+import { FfmpegAudioExtractor } from './infrastructure/media/ffmpeg-audio-extractor.js';
+import { SqlCaptionWords } from './infrastructure/storage/sql-caption-words.js';
 import { SqlHighlightRepository } from './infrastructure/storage/sql-highlight-repository.js';
 import { SqlHighlightSourceCatalog } from './infrastructure/storage/sql-highlight-source-catalog.js';
+import { SqlRenderPresetRepository } from './infrastructure/storage/sql-render-preset-repository.js';
+import { SqlTranscriptCache } from './infrastructure/storage/sql-transcript-cache.js';
 import { HighlightService } from './modules/highlights/service.js';
 import {
   BackgroundEpisodeSelectionHandler,
   EpisodeSelectionInputs,
 } from './modules/pipeline/background-episode-selection.js';
-import { ClipyyyAsrAdapter } from './infrastructure/media/clipyyy-asr-adapter.js';
-import { FfmpegAudioExtractor } from './infrastructure/media/ffmpeg-audio-extractor.js';
-import { SqlCaptionWords } from './infrastructure/storage/sql-caption-words.js';
-import { SqlTranscriptCache } from './infrastructure/storage/sql-transcript-cache.js';
 import { BackgroundRecognitionHandler } from './modules/transcription/background-recognition.js';
 import 'reflect-metadata';
 import { randomUUID } from 'node:crypto';
@@ -38,8 +39,8 @@ import {
   cleanupOrphanedTemporaryDirectories,
   markTemporaryPathActive,
 } from './infrastructure/process/temporary-artifacts.js';
-import { SqlArtifactRegistry } from './infrastructure/storage/sql-artifact-registry.js';
 import { createArtifactStorageRuntime } from './infrastructure/storage/artifact-storage-runtime.js';
+import { SqlArtifactRegistry } from './infrastructure/storage/sql-artifact-registry.js';
 import { SqlRemoteImportRepository } from './infrastructure/storage/sql-remote-import-repository.js';
 import {
   AesGcmSourceCredentialCodec,
@@ -47,21 +48,29 @@ import {
 } from './infrastructure/storage/sql-source-repository.js';
 import { SqlUploadSessionRepository } from './infrastructure/storage/sql-upload-session-repository.js';
 import { SqlWorkArtifactRepository } from './infrastructure/storage/sql-work-artifact-repository.js';
-import { Mp4QualityChecker } from './modules/clips/quality/mp4-quality.js';
+import { WorkspaceRunsService } from './infrastructure/workspace/runs.js';
+import { DirectClipService } from './modules/clips/direct/direct-clip.js';
 import { ClipLibrary } from './modules/clips/library/library.js';
+import { Mp4QualityChecker } from './modules/clips/quality/mp4-quality.js';
 import {
   type WorkRenderResources,
   WorkRenderService,
 } from './modules/clips/render/work-render.js';
 import { BackgroundCopyHandler } from './modules/pipeline/background-copy.js';
+import { BackgroundEpisodeSelectionService } from './modules/pipeline/background-episode-selection.js';
 import { BackgroundRemoteImportHandler } from './modules/pipeline/background-remote-import.js';
-import { BackgroundRenderHandler } from './modules/pipeline/background-render.js';
+import {
+  BackgroundRenderHandler,
+  BackgroundRenderService,
+} from './modules/pipeline/background-render.js';
+import { PipelineRunService } from './modules/pipeline/run.js';
 import { EPISODE_SELECTION_STAGE } from './modules/pipeline/step-state.js';
 import { WorkRepository } from './modules/pipeline/work.js';
 import { PipelineWorkerRunner } from './modules/pipeline/worker-runner.js';
 import { ChunkedUploadService } from './modules/sources/chunked-upload.js';
-import { MediaIntake } from './modules/sources/media-intake.js';
 import { MaterializedWorkArtifactRepository } from './modules/sources/materialized-work-artifacts.js';
+import { MediaCatalogService } from './modules/sources/media-catalog.js';
+import { MediaIntake } from './modules/sources/media-intake.js';
 import { RoleMediaValidator } from './modules/sources/media-validator.js';
 import { RemoteFileImporter } from './modules/sources/remote-file-import.js';
 import { ResumableObjectStager } from './modules/sources/resumable-object-stager.js';
@@ -218,6 +227,7 @@ const checker = new Mp4QualityChecker(
   new FfmpegSilenceDetector(executor, { timeoutMs: ffmpegTimeoutMs }),
 );
 const library = new ClipLibrary(db, links, checker, renderResources.run);
+const directClips = new DirectClipService(links, library, probe);
 const renders = new WorkRenderService(
   new FfmpegClipRenderer(executor, probe, mediaResources),
   checker,
@@ -231,7 +241,10 @@ const renders = new WorkRenderService(
   new PinnedCaptionFontVerifier(),
 );
 const copy = new BackgroundCopyHandler(db, uploads);
-const render = new BackgroundRenderHandler(db, renders, library);
+const pipelineRuns = new PipelineRunService(db);
+const backgroundRenders = new BackgroundRenderService(renders, pipelineRuns);
+const mediaCatalog = new MediaCatalogService(db);
+const renderPresets = new SqlRenderPresetRepository(db);
 const remoteImport = new BackgroundRemoteImportHandler(
   remoteImports,
   remoteImporter,
@@ -253,9 +266,30 @@ const recognition = new BackgroundRecognitionHandler(
   ),
   new SqlTranscriptCache(db),
 );
+const highlightService = new HighlightService(
+  new SqlHighlightRepository(db),
+  works,
+  new SqlHighlightSourceCatalog(db, artifactStorage.materializer),
+);
+const episodeInputs = new EpisodeSelectionInputs(links, transcripts);
+const episodeSelections = new BackgroundEpisodeSelectionService(
+  pipelineRuns,
+  episodeInputs,
+);
+const workspaceRuns = new WorkspaceRunsService(
+  db,
+  works,
+  links,
+  renderPresets,
+  mediaCatalog,
+  episodeSelections,
+  backgroundRenders,
+  directClips,
+);
+const render = new BackgroundRenderHandler(db, renders, library, workspaceRuns);
 const episodeSelection = new BackgroundEpisodeSelectionHandler(
   db,
-  new EpisodeSelectionInputs(links, transcripts),
+  episodeInputs,
   new ClipyyyEpisodeSelector(
     process.env,
     process.env.CLIPFLOW_JOB_DIR ?? '.clipflow/jobs',
@@ -266,11 +300,8 @@ const episodeSelection = new BackgroundEpisodeSelectionHandler(
       24 * 60 * 60_000,
     ),
   ),
-  new HighlightService(
-    new SqlHighlightRepository(db),
-    works,
-    new SqlHighlightSourceCatalog(db, artifactStorage.materializer),
-  ),
+  highlightService,
+  workspaceRuns,
 );
 const runner = new PipelineWorkerRunner(db, {
   workerId,
