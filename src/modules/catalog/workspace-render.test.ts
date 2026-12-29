@@ -7,7 +7,10 @@ import {
   type RenderPreset,
 } from './render-preset.js';
 import { DEFAULT_WORKSPACE_SETTINGS } from './workspace-preset-settings.js';
-import { workspaceRenderOptions } from './workspace-render.js';
+import {
+  type WorkspaceMaterial,
+  workspaceRenderOptions,
+} from './workspace-render.js';
 
 const digest = 'a'.repeat(64);
 const preset: RenderPreset = {
@@ -66,7 +69,7 @@ test('one composition produces the same circular layout and exact insertion poin
     },
   });
   const scene = { startMs: 12_000, endMs: 30_000 };
-  const materials = new Map([
+  const materials = new Map<string, WorkspaceMaterial>([
     ['background', { kind: 'image' as const, durationMs: null }],
     ['insert', { kind: 'video' as const, durationMs: 1000, hasAudio: true }],
   ]);
@@ -92,5 +95,59 @@ test('one composition produces the same circular layout and exact insertion poin
     (error) =>
       error instanceof CatalogValidationError &&
       error.field === 'materials.background',
+  );
+});
+
+test('workspace render options pass a digest-pinned audio material mix', () => {
+  const musicMix = {
+    source: {
+      gainDb: -3,
+      normalize: false,
+      levelChanges: [],
+      muteIntervals: [],
+      fades: [],
+    },
+    music: {
+      artifactId: 'music-1',
+      sha256: digest,
+      offsetMs: 200,
+      loop: true,
+      gainDb: -9,
+      ducking: null,
+    },
+  };
+  const draft = parseRenderPreset({ ...preset, audioMix: musicMix });
+  const materials = new Map<string, WorkspaceMaterial>([
+    [
+      'music-1',
+      {
+        kind: 'audio' as const,
+        durationMs: 8_000,
+        mediaType: 'audio/mpeg',
+        sha256: digest,
+      },
+    ],
+  ]);
+  const options = workspaceRenderOptions(draft, materials, {
+    startMs: 0,
+    endMs: 5_000,
+  });
+  assert.deepEqual(options.audioMix, musicMix);
+
+  materials.set('music-1', {
+    kind: 'video',
+    durationMs: 8_000,
+    mediaType: 'video/mp4',
+    sha256: digest,
+  });
+  assert.throws(
+    () =>
+      workspaceRenderOptions(draft, materials, {
+        startMs: 0,
+        endMs: 5_000,
+      }),
+    (error) =>
+      error instanceof CatalogValidationError &&
+      error.field === 'audioMix.music',
   );
 });
