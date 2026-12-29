@@ -7,6 +7,10 @@ import type {
 export const DIRECT_PASS_THROUGH_PROFILE_ID = 'youtube-shorts-pass-through-v1';
 export const DIRECT_PASS_THROUGH_PROFILE_VERSION = 1;
 export const DIRECT_PASS_THROUGH_CHECKED_AT = '2026-12-29';
+export const DIRECT_RENDER_FALLBACKS = [
+  'vertical-pad-no-crop',
+  'vertical-crop',
+] as const;
 
 const MAX_SHORT_DURATION_MS = 3 * 60_000;
 const MAX_UPLOAD_BYTES = 256 * 1024 * 1024 * 1024 - 1;

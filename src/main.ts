@@ -488,7 +488,13 @@ function mapDomainError(error: unknown): never {
   if (error instanceof DirectClipError) {
     const payload =
       error.findings.length > 0
-        ? { code: error.code, findings: error.findings }
+        ? {
+            code: error.code,
+            findings: error.findings,
+            ...(error.alternatives.length > 0
+              ? { alternatives: error.alternatives }
+              : {}),
+          }
         : { code: error.code };
     if (error.code === 'NOT_FOUND') throw new NotFoundException(payload);
     if (error.code === 'REGISTRATION_CONFLICT')

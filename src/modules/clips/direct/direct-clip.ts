@@ -14,6 +14,7 @@ import type {
 } from '../library/library.js';
 import {
   DIRECT_PASS_THROUGH_PROFILE_ID,
+  DIRECT_RENDER_FALLBACKS,
   inspectPassThrough,
   type PassThroughFinding,
   type PassThroughResult,
@@ -29,6 +30,9 @@ export class DirectClipError extends Error {
   constructor(
     readonly code: DirectClipErrorCode,
     readonly findings: readonly PassThroughFinding[] = [],
+    readonly alternatives: readonly string[] = code === 'INCOMPATIBLE_SOURCE'
+      ? DIRECT_RENDER_FALLBACKS
+      : [],
   ) {
     super(code);
   }
@@ -114,7 +118,11 @@ export class DirectClipService {
       (await this.probe.probe(source.artifact.storageKey, input.signal));
     const compatibility = inspectPassThrough(mediaProbe);
     if (!compatibility.compatible)
-      throw new DirectClipError('INCOMPATIBLE_SOURCE', compatibility.findings);
+      throw new DirectClipError(
+        'INCOMPATIBLE_SOURCE',
+        compatibility.findings,
+        DIRECT_RENDER_FALLBACKS,
+      );
     let registered: RegisterAcceptedClipVersionResult;
     try {
       registered = await this.library.registerAccepted({

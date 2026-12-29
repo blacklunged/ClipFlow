@@ -203,6 +203,7 @@ describe('direct clip service', () => {
       (error: unknown) =>
         error instanceof DirectClipError &&
         error.code === 'INCOMPATIBLE_SOURCE' &&
+        error.alternatives.includes('vertical-pad-no-crop') &&
         error.findings.some((item) => item.code === 'DURATION_OUT_OF_RANGE'),
     );
     assert.equal(called, false);
