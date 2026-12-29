@@ -4,10 +4,63 @@ import {
   apiHost,
   apiPort,
   artifactStorageConfig,
+  googleOAuthConfig,
+  oauthEncryptionConfig,
   positiveInteger,
   remoteSourceConfig,
   sourceUrlKey,
 } from './config.js';
+
+describe('googleOAuthConfig', () => {
+  it('stays unset until the client is configured', () => {
+    assert.equal(googleOAuthConfig({}), undefined);
+  });
+
+  it('requires client id, secret and redirect uri together', () => {
+    assert.throws(() =>
+      googleOAuthConfig({ CLIPFLOW_YOUTUBE_CLIENT_ID: 'client' }),
+    );
+    const config = googleOAuthConfig({
+      CLIPFLOW_YOUTUBE_CLIENT_ID: 'client',
+      CLIPFLOW_YOUTUBE_CLIENT_SECRET: 'secret',
+      CLIPFLOW_YOUTUBE_REDIRECT_URI:
+        'https://clipflow.example/youtube/oauth/callback',
+    });
+    assert.equal(
+      config?.redirectUri,
+      'https://clipflow.example/youtube/oauth/callback',
+    );
+    assert.equal(config?.stateTtlMs, 10 * 60_000);
+  });
+});
+
+describe('oauthEncryptionConfig', () => {
+  const key = 'ab'.repeat(32);
+  it('stays unset without a primary key', () => {
+    assert.equal(oauthEncryptionConfig({}), undefined);
+  });
+  it('builds a keyring from the current key and retired keys', () => {
+    const config = oauthEncryptionConfig({
+      CLIPFLOW_OAUTH_ENCRYPTION_KEY_ID: 'v2',
+      CLIPFLOW_OAUTH_ENCRYPTION_KEY: key,
+      CLIPFLOW_OAUTH_ENCRYPTION_KEYS: JSON.stringify({ v1: 'cd'.repeat(32) }),
+    });
+    assert.ok(config);
+    assert.equal(config?.currentKeyId, 'v2');
+    assert.deepEqual([...config.keys.keys()].sort(), ['v1', 'v2']);
+  });
+  it('rejects malformed keys and duplicate key ids', () => {
+    assert.throws(() =>
+      oauthEncryptionConfig({ CLIPFLOW_OAUTH_ENCRYPTION_KEY: 'short' }),
+    );
+    assert.throws(() =>
+      oauthEncryptionConfig({
+        CLIPFLOW_OAUTH_ENCRYPTION_KEY: key,
+        CLIPFLOW_OAUTH_ENCRYPTION_KEYS: JSON.stringify({ v1: key }),
+      }),
+    );
+  });
+});
 
 describe('apiPort', () => {
   it('uses the default and accepts a configured port', () => {

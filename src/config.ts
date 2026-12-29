@@ -216,3 +216,116 @@ export function sourceUrlKeyId(
   const value = env.CLIPFLOW_SOURCE_URL_KEY_ID?.trim();
   return value || 'v1';
 }
+
+export interface GoogleOAuthConfig {
+  readonly clientId: string;
+  readonly clientSecret: string;
+  readonly redirectUri: string;
+  readonly timeoutMs: number;
+  readonly stateTtlMs: number;
+  readonly accessTokenRefreshSkewMs: number;
+}
+
+// Returns undefined until the Google Cloud OAuth client is configured. Live
+// authorization requires a project, a registered redirect origin and a managed
+// channel; the fake provider is used for local and CI checks.
+export function googleOAuthConfig(
+  env: NodeJS.ProcessEnv = process.env,
+): GoogleOAuthConfig | undefined {
+  const clientId = env.CLIPFLOW_YOUTUBE_CLIENT_ID?.trim();
+  const clientSecret = env.CLIPFLOW_YOUTUBE_CLIENT_SECRET?.trim();
+  const redirectUri = env.CLIPFLOW_YOUTUBE_REDIRECT_URI?.trim();
+  if (!clientId && !clientSecret && !redirectUri) return undefined;
+  if (!clientId || !clientSecret || !redirectUri)
+    throw new Error(
+      'CLIPFLOW_YOUTUBE_CLIENT_ID, CLIPFLOW_YOUTUBE_CLIENT_SECRET and CLIPFLOW_YOUTUBE_REDIRECT_URI must be set together',
+    );
+  return {
+    clientId,
+    clientSecret,
+    redirectUri,
+    timeoutMs: positiveInteger(
+      env.CLIPFLOW_YOUTUBE_OAUTH_TIMEOUT_MS,
+      30_000,
+      'CLIPFLOW_YOUTUBE_OAUTH_TIMEOUT_MS',
+    ),
+    stateTtlMs: positiveInteger(
+      env.CLIPFLOW_YOUTUBE_OAUTH_STATE_TTL_MS,
+      10 * 60_000,
+      'CLIPFLOW_YOUTUBE_OAUTH_STATE_TTL_MS',
+      24 * 60 * 60_000,
+    ),
+    accessTokenRefreshSkewMs: nonnegativeInteger(
+      env.CLIPFLOW_YOUTUBE_TOKEN_REFRESH_SKEW_MS,
+      60_000,
+      'CLIPFLOW_YOUTUBE_TOKEN_REFRESH_SKEW_MS',
+      60 * 60_000,
+    ),
+  };
+}
+
+export interface OAuthEncryptionConfig {
+  readonly currentKeyId: string;
+  readonly keys: ReadonlyMap<string, Buffer>;
+}
+
+function decodeOAuthKey(raw: string, label: string): Buffer {
+  let key: Buffer;
+  if (/^[a-f0-9]{64}$/i.test(raw)) key = Buffer.from(raw, 'hex');
+  else if (/^[A-Za-z0-9+/_-]+={0,2}$/.test(raw))
+    key = Buffer.from(raw.replaceAll('-', '+').replaceAll('_', '/'), 'base64');
+  else throw new Error(`${label} must be hex or base64 data`);
+  if (key.byteLength !== 32)
+    throw new Error(`${label} must decode to 32 bytes`);
+  return key;
+}
+
+const keyIdPattern = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+
+// A keyring keeps old keys available for decryption while all new secrets use
+// the current key. Rotate by naming the new key as primary and moving the old
+// one into CLIPFLOW_OAUTH_ENCRYPTION_KEYS.
+export function oauthEncryptionConfig(
+  env: NodeJS.ProcessEnv = process.env,
+): OAuthEncryptionConfig | undefined {
+  const currentRaw = env.CLIPFLOW_OAUTH_ENCRYPTION_KEY?.trim();
+  if (!currentRaw) return undefined;
+  const currentKeyId = env.CLIPFLOW_OAUTH_ENCRYPTION_KEY_ID?.trim() || 'v1';
+  if (!keyIdPattern.test(currentKeyId))
+    throw new Error('CLIPFLOW_OAUTH_ENCRYPTION_KEY_ID is invalid');
+  const keys = new Map<string, Buffer>();
+  keys.set(
+    currentKeyId,
+    decodeOAuthKey(currentRaw, 'CLIPFLOW_OAUTH_ENCRYPTION_KEY'),
+  );
+  const retiredRaw = env.CLIPFLOW_OAUTH_ENCRYPTION_KEYS?.trim();
+  if (retiredRaw) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(retiredRaw);
+    } catch {
+      throw new Error('CLIPFLOW_OAUTH_ENCRYPTION_KEYS must be a JSON object');
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed))
+      throw new Error('CLIPFLOW_OAUTH_ENCRYPTION_KEYS must be a JSON object');
+    for (const [keyId, value] of Object.entries(
+      parsed as Record<string, unknown>,
+    )) {
+      if (!keyIdPattern.test(keyId))
+        throw new Error(
+          `CLIPFLOW_OAUTH_ENCRYPTION_KEYS key ${keyId} is invalid`,
+        );
+      if (typeof value !== 'string' || value.trim().length === 0)
+        throw new Error(
+          `CLIPFLOW_OAUTH_ENCRYPTION_KEYS value ${keyId} is invalid`,
+        );
+      if (keys.has(keyId))
+        throw new Error(`CLIPFLOW_OAUTH_ENCRYPTION_KEYS duplicates ${keyId}`);
+      keys.set(
+        keyId,
+        decodeOAuthKey(value, `CLIPFLOW_OAUTH_ENCRYPTION_KEYS.${keyId}`),
+      );
+    }
+  }
+  return { currentKeyId, keys };
+}

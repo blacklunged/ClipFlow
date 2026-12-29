@@ -5,6 +5,7 @@ import {
   boolean,
   char,
   check,
+  customType,
   foreignKey,
   index,
   integer,
@@ -16,6 +17,12 @@ import {
   unique,
   uniqueIndex,
 } from 'drizzle-orm/pg-core';
+
+const bytea = customType<{ data: Buffer; driverData: Buffer }>({
+  dataType() {
+    return 'bytea';
+  },
+});
 
 export const works = pgTable(
   'works',
@@ -1127,6 +1134,117 @@ export const publicationEvents = pgTable(
     check(
       'publication_events_payload_no_secret',
       sql`${table.payload}::text !~* '"(access_token|refresh_token|client_secret|authorization|upload_uri|uploadurl|sessionuri|code_verifier)"'`,
+    ),
+  ],
+);
+
+// B05.03 OAuth credentials. The source of truth is
+// migrations/0025_oauth_credentials.sql. Raw state, PKCE verifier, access token
+// and refresh token are stored only as AES-GCM ciphertext.
+export const oauthAuthorizationStates = pgTable(
+  'oauth_authorization_states',
+  {
+    stateHash: char('state_hash', { length: 64 }).primaryKey(),
+    accountId: text('account_id')
+      .notNull()
+      .references(() => socialAccounts.id, { onDelete: 'cascade' }),
+    keyId: text('key_id').notNull(),
+    nonce: bytea('nonce').notNull(),
+    ciphertext: bytea('ciphertext').notNull(),
+    scopes: jsonb('scopes').notNull(),
+    redirectUri: text('redirect_uri').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    consumedAt: timestamp('consumed_at', { withTimezone: true }),
+  },
+  (table) => [
+    index('oauth_authorization_states_account_idx').on(
+      table.accountId,
+      table.createdAt.desc(),
+    ),
+    index('oauth_authorization_states_expiry_idx')
+      .on(table.expiresAt)
+      .where(sql`${table.consumedAt} IS NULL`),
+    check(
+      'oauth_authorization_states_hash_valid',
+      sql`${table.stateHash} ~ '^[a-f0-9]{64}$'`,
+    ),
+    check(
+      'oauth_authorization_states_key_valid',
+      sql`char_length(${table.keyId}) BETWEEN 1 AND 64 AND ${table.keyId} !~ '[[:cntrl:]]'`,
+    ),
+    check(
+      'oauth_authorization_states_nonce_valid',
+      sql`octet_length(${table.nonce}) = 12`,
+    ),
+    check(
+      'oauth_authorization_states_ciphertext_valid',
+      sql`octet_length(${table.ciphertext}) > 16`,
+    ),
+    check(
+      'oauth_authorization_states_scopes_array',
+      sql`jsonb_typeof(${table.scopes}) = 'array' AND jsonb_array_length(${table.scopes}) > 0`,
+    ),
+    check(
+      'oauth_authorization_states_redirect_valid',
+      sql`char_length(${table.redirectUri}) BETWEEN 1 AND 2048 AND ${table.redirectUri} !~ '[[:cntrl:]]'`,
+    ),
+    check(
+      'oauth_authorization_states_expiry_valid',
+      sql`${table.expiresAt} > ${table.createdAt}`,
+    ),
+  ],
+);
+
+export const oauthCredentials = pgTable(
+  'oauth_credentials',
+  {
+    accountId: text('account_id')
+      .primaryKey()
+      .references(() => socialAccounts.id, { onDelete: 'cascade' }),
+    keyId: text('key_id').notNull(),
+    nonce: bytea('nonce').notNull(),
+    ciphertext: bytea('ciphertext').notNull(),
+    scopes: jsonb('scopes').notNull(),
+    tokenType: text('token_type').notNull(),
+    accessTokenExpiresAt: timestamp('access_token_expires_at', {
+      withTimezone: true,
+    }).notNull(),
+    refreshTokenPresent: boolean('refresh_token_present').notNull(),
+    revokedAt: timestamp('revoked_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    check(
+      'oauth_credentials_key_valid',
+      sql`char_length(${table.keyId}) BETWEEN 1 AND 64 AND ${table.keyId} !~ '[[:cntrl:]]'`,
+    ),
+    check(
+      'oauth_credentials_nonce_valid',
+      sql`octet_length(${table.nonce}) = 12`,
+    ),
+    check(
+      'oauth_credentials_ciphertext_valid',
+      sql`octet_length(${table.ciphertext}) > 16`,
+    ),
+    check(
+      'oauth_credentials_scopes_array',
+      sql`jsonb_typeof(${table.scopes}) = 'array' AND jsonb_array_length(${table.scopes}) > 0`,
+    ),
+    check(
+      'oauth_credentials_token_type_valid',
+      sql`char_length(${table.tokenType}) BETWEEN 1 AND 64 AND ${table.tokenType} !~ '[[:cntrl:]]'`,
+    ),
+    check(
+      'oauth_credentials_refresh_present',
+      sql`${table.refreshTokenPresent} OR ${table.revokedAt} IS NOT NULL`,
     ),
   ],
 );

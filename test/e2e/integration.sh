@@ -77,6 +77,7 @@ docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d cl
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0022_object_ref_columns.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0023_publications.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0024_artifact_storage_migration.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0025_oauth_credentials.sql
 docker exec "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow -Atqc \
   "SELECT (snapshot->'version'->>'id') || ':' || snapshot_version || ':' || char_length(input_fingerprint::text) FROM clip_versions WHERE id='legacy-a13-version'" \
   | grep -qx 'legacy-a13-version:1:64'
@@ -94,6 +95,7 @@ docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d cl
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0022.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0023.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0024.sql
+docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0025.sql
 db_host="$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${project}-postgres-1")"
 minio_host="$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${project}-minio-1")"
 database_url="postgres://clipflow:local-example-only-change-me@${db_host}:5432/clipflow"
@@ -284,6 +286,8 @@ TEST_DATABASE_URL="$database_url" \
   node --test dist/modules/pipeline/work.integration.test.js dist/modules/pipeline/exchange.integration.test.js dist/modules/pipeline/step-state.integration.test.js dist/modules/pipeline/attempt-lease.integration.test.js dist/modules/pipeline/step-delivery.integration.test.js dist/modules/pipeline/step-control.integration.test.js dist/modules/pipeline/step-retry.integration.test.js dist/modules/pipeline/worker-runner.integration.test.js dist/integration/background-copy.integration.test.js dist/infrastructure/storage/sql-artifact-registry.integration.test.js
 TEST_DATABASE_URL="$database_url" \
   node --test dist/integration/background-render.integration.test.js
+TEST_DATABASE_URL="$database_url" \
+  node --test dist/integration/oauth-repository.integration.test.js
 TEST_DATABASE_URL="$database_url" \
   TEST_MEDIA_FIXTURE="$fixture_dir/full.mp4" \
   node --test dist/integration/sql-media-intake.integration.test.js
