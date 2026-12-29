@@ -1,0 +1,317 @@
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { pipeline } from 'node:stream/promises';
+import {
+  BadRequestException,
+  Body,
+  ConflictException,
+  Controller,
+  Delete,
+  Get,
+  Inject,
+  NotFoundException,
+  Param,
+  Patch,
+  Post,
+  Query,
+  Req,
+  Res,
+  ServiceUnavailableException,
+} from '@nestjs/common';
+import type { Sql } from 'postgres';
+import type { OperatorSession } from '../../modules/access/session.js';
+import type { ClipLibrary } from '../../modules/clips/library/library.js';
+import type { ArtifactContentReader } from '../storage/artifact-content-reader.js';
+import type { SqlArtifactRegistry } from '../storage/sql-artifact-registry.js';
+import {
+  type ArtifactBytesRemover,
+  type SqlWorkspacePublishing,
+  WorkspacePublishingError,
+} from '../storage/sql-workspace-publishing.js';
+
+function publishFailure(error: unknown): never {
+  if (error instanceof WorkspacePublishingError) {
+    if (error.code === 'CLIP_NOT_FOUND' || error.code === 'CHANNEL_NOT_FOUND')
+      throw new NotFoundException(error.code);
+    if (
+      error.code === 'CLIP_NOT_APPROVED' ||
+      error.code === 'CLIP_MEDIA_REMOVED'
+    )
+      throw new ConflictException(error.code);
+    if (
+      error.code === 'MEDIA_REMOVAL_CONFLICT' ||
+      error.code === 'MEDIA_REMOVED'
+    )
+      throw new ConflictException(error.code);
+    if (error.code === 'INVALID_PUBLICATION')
+      throw new BadRequestException(error.code);
+    throw new BadRequestException(error.code);
+  }
+  throw error;
+}
+
+@Controller('api/v1/publishing')
+export class WorkspacePublishingController {
+  constructor(
+    @Inject('SESSION') private readonly session: OperatorSession,
+    @Inject('DATABASE') private readonly db: Sql,
+    @Inject('LIBRARY') private readonly library: ClipLibrary,
+    @Inject('WORKSPACE_PUBLISHING')
+    private readonly publishing: SqlWorkspacePublishing,
+    @Inject('ARTIFACT_BYTES_REMOVER')
+    private readonly byteRemover: ArtifactBytesRemover,
+    @Inject('ARTIFACTS') private readonly artifacts: SqlArtifactRegistry,
+    @Inject('ARTIFACT_CONTENT')
+    private readonly contentReader: ArtifactContentReader,
+  ) {}
+
+  @Get('review')
+  async reviewQueue(
+    @Req() req: IncomingMessage,
+    @Query('state') state: string | undefined,
+    @Query('query') query: string | undefined,
+  ) {
+    const { actorId } = this.session.require(req);
+    const normalizedState = state ?? 'pending';
+    if (!['pending', 'rejected', 'approved', 'all'].includes(normalizedState))
+      throw new BadRequestException('INVALID_REVIEW_FILTER');
+    const workRows = await this.db<{ id: string }[]>`
+      select id from works where owner_id = ${actorId} order by created_at desc, id`;
+    const perWork = await Promise.all(
+      workRows.map(async (work) =>
+        (
+          await this.library.list(work.id, actorId, query?.trim() || undefined)
+        ).map((version) => ({ workId: work.id, version })),
+      ),
+    );
+    const items = perWork.flat();
+    const removedRows = await this.db<
+      { versionId: string; status: 'detached' | 'pending' | 'deleted' }[]
+    >`
+      select m.version_id as "versionId", m.status from clip_version_media_removals m
+      join clip_versions v on v.id = m.version_id
+      join works w on w.id = v.work_id and w.owner_id = ${actorId}`;
+    const removalStatus = new Map(
+      removedRows.map((row) => [row.versionId, row.status]),
+    );
+    return items
+      .filter(({ version }) => {
+        if (normalizedState === 'all') return true;
+        if (normalizedState === 'pending') return version.review === null;
+        return version.review?.decision === normalizedState;
+      })
+      .map((item) => ({
+        ...item,
+        mediaRemoved: removalStatus.has(item.version.id),
+        removalStatus: removalStatus.get(item.version.id) ?? null,
+      }));
+  }
+
+  @Get('clip-versions/:id')
+  async getVersion(@Req() req: IncomingMessage, @Param('id') id: string) {
+    const { actorId } = this.session.require(req);
+    const [row] = await this.db<{ workId: string }[]>`
+      select v.work_id as "workId" from clip_versions v
+      join works w on w.id = v.work_id and w.owner_id = ${actorId}
+      where v.id = ${id}`;
+    if (!row) throw new NotFoundException('CLIP_NOT_FOUND');
+    try {
+      const version = await this.library.get(row.workId, actorId, id);
+      const [removed] = await this.db<
+        { status: 'detached' | 'pending' | 'deleted' }[]
+      >`
+        select status from clip_version_media_removals where version_id = ${id}`;
+      return {
+        workId: row.workId,
+        version,
+        mediaRemoved: Boolean(removed),
+        removalStatus: removed?.status ?? null,
+      };
+    } catch (error) {
+      publishFailure(error);
+    }
+  }
+
+  @Get('clip-versions/:id/history')
+  async versionHistory(@Req() req: IncomingMessage, @Param('id') id: string) {
+    const { actorId } = this.session.require(req);
+    const [row] = await this.db<{ workId: string }[]>`
+      select v.work_id as "workId" from clip_versions v
+      join works w on w.id = v.work_id and w.owner_id = ${actorId}
+      where v.id = ${id}`;
+    if (!row) throw new NotFoundException('CLIP_NOT_FOUND');
+    try {
+      const versions = await this.library.history(row.workId, actorId, id);
+      const removed = await this.db<
+        { versionId: string; status: 'detached' | 'pending' | 'deleted' }[]
+      >`
+        select version_id as "versionId", status from clip_version_media_removals
+        where version_id = any(${versions.map((version) => version.id)}::text[])`;
+      const removalStatus = new Map(
+        removed.map((item) => [item.versionId, item.status]),
+      );
+      return versions.map((version) => ({
+        workId: row.workId,
+        version,
+        mediaRemoved: removalStatus.has(version.id),
+        removalStatus: removalStatus.get(version.id) ?? null,
+      }));
+    } catch (error) {
+      publishFailure(error);
+    }
+  }
+
+  @Get('clip-versions/:id/content')
+  async downloadVersion(
+    @Req() req: IncomingMessage,
+    @Param('id') id: string,
+    @Res() res: ServerResponse,
+  ) {
+    const { actorId } = this.session.require(req);
+    const [row] = await this.db<
+      {
+        workId: string;
+        artifactId: string;
+        mediaType: string | null;
+        sizeBytes: string | number;
+        filename: string;
+        removed: boolean;
+      }[]
+    >`
+      select v.work_id as "workId", v.artifact_id as "artifactId",
+        a.media_type as "mediaType", a.size_bytes as "sizeBytes",
+        v.filename, (m.version_id is not null) as removed
+      from clip_versions v
+      join works w on w.id = v.work_id and w.owner_id = ${actorId}
+      join artifacts a on a.id = v.artifact_id
+      left join clip_version_media_removals m on m.version_id = v.id
+      where v.id = ${id}`;
+    if (!row || row.removed) throw new NotFoundException('CLIP_MEDIA_REMOVED');
+    const artifact = await this.artifacts.get(row.artifactId);
+    if (!artifact) throw new NotFoundException('CLIP_UNAVAILABLE');
+    const stream = await this.contentReader.open(artifact);
+    const download =
+      new URL(req.url ?? '/', 'http://clipflow.local').searchParams.get(
+        'download',
+      ) === '1';
+    const safe = row.filename.replace(/[\\/\r\n"\0]/g, '_');
+    const encoded = encodeURIComponent(safe).replace(
+      /[!'()*]/g,
+      (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`,
+    );
+    res.statusCode = 200;
+    res.setHeader('Content-Type', row.mediaType ?? 'application/octet-stream');
+    res.setHeader('Content-Length', Number(row.sizeBytes));
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader(
+      'Content-Disposition',
+      `${download ? 'attachment' : 'inline'}; filename*=UTF-8''${encoded}`,
+    );
+    await pipeline(stream, res);
+  }
+
+  @Post('clip-versions/:id/review')
+  async decideReview(
+    @Req() req: IncomingMessage,
+    @Param('id') id: string,
+    @Body() body: unknown,
+  ) {
+    const { actorId } = this.session.require(req, true);
+    const [row] = await this.db<{ workId: string }[]>`
+      select v.work_id as "workId" from clip_versions v
+      join works w on w.id = v.work_id and w.owner_id = ${actorId}
+      where v.id = ${id}`;
+    if (!row) throw new NotFoundException('CLIP_NOT_FOUND');
+    try {
+      return await this.library.review(row.workId, actorId, id, body);
+    } catch (error) {
+      publishFailure(error);
+    }
+  }
+
+  @Get('channels')
+  channels(@Req() req: IncomingMessage) {
+    const { actorId } = this.session.require(req);
+    return this.publishing.listChannels(actorId).catch(publishFailure);
+  }
+
+  @Patch('channels/:id')
+  updateChannel(
+    @Req() req: IncomingMessage,
+    @Param('id') id: string,
+    @Body() body: { channelUrl?: unknown; currentCampaign?: unknown },
+  ) {
+    const { actorId } = this.session.require(req, true);
+    if (
+      !body ||
+      (body.channelUrl !== null && typeof body.channelUrl !== 'string') ||
+      (body.currentCampaign !== null &&
+        typeof body.currentCampaign !== 'string')
+    )
+      throw new BadRequestException('INVALID_CHANNEL');
+    return this.publishing
+      .updateChannel(actorId, id, {
+        channelUrl:
+          body.channelUrl === undefined
+            ? null
+            : (body.channelUrl as string | null),
+        currentCampaign:
+          body.currentCampaign === undefined
+            ? null
+            : (body.currentCampaign as string | null),
+      })
+      .catch(publishFailure);
+  }
+
+  @Get('publications')
+  listManualPublications(
+    @Req() req: IncomingMessage,
+    @Query('accountId') accountId?: string,
+    @Query('versionId') versionId?: string,
+  ) {
+    const { actorId } = this.session.require(req);
+    return this.publishing
+      .listManualPublications(actorId, { accountId, versionId })
+      .catch(publishFailure);
+  }
+
+  @Post('publications')
+  createManualPublication(
+    @Req() req: IncomingMessage,
+    @Body() body: Record<string, unknown>,
+  ) {
+    const { actorId } = this.session.require(req, true);
+    if (
+      !body ||
+      typeof body.versionId !== 'string' ||
+      typeof body.accountId !== 'string' ||
+      typeof body.publishedUrl !== 'string' ||
+      typeof body.publishedAt !== 'string'
+    )
+      throw new BadRequestException('INVALID_PUBLICATION');
+    return this.publishing
+      .createManualPublication(actorId, {
+        versionId: body.versionId,
+        accountId: body.accountId,
+        publishedUrl: body.publishedUrl,
+        publishedAt: body.publishedAt,
+      })
+      .catch(publishFailure);
+  }
+
+  @Delete('clip-versions/:id/media')
+  async removeMedia(@Req() req: IncomingMessage, @Param('id') id: string) {
+    const { actorId } = this.session.require(req, true);
+    if (!this.byteRemover)
+      throw new ServiceUnavailableException('MEDIA_REMOVAL_UNAVAILABLE');
+    try {
+      return await this.publishing.removeClipMedia(
+        actorId,
+        id,
+        this.byteRemover,
+      );
+    } catch (error) {
+      publishFailure(error);
+    }
+  }
+}
