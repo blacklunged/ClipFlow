@@ -568,6 +568,10 @@ TEST_API_URL="http://127.0.0.1:${api_port}" \
 TEST_API_URL="http://127.0.0.1:${api_port}" \
   TEST_OPERATOR_TOKEN=local-integration-token \
   TEST_VERTICAL_FIXTURE="$fixture_dir/vertical.mp4" \
+  node --test dist/integration/api-catalog.integration.test.js
+TEST_API_URL="http://127.0.0.1:${api_port}" \
+  TEST_OPERATOR_TOKEN=local-integration-token \
+  TEST_VERTICAL_FIXTURE="$fixture_dir/vertical.mp4" \
   TEST_BANNER_FIXTURE="$fixture_dir/banner.png" \
   TEST_BANNER_BASE_FIXTURE="$fixture_dir/banner-base.mp4" \
   TEST_BANNER_VIDEO_FIXTURE="$fixture_dir/banner-key.mp4" \

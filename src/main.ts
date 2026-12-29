@@ -77,6 +77,7 @@ import { S3ObjectClient } from './infrastructure/storage/s3-object-client.js';
 import type { ArtifactContentReader } from './infrastructure/storage/artifact-content-reader.js';
 import { createArtifactStorageRuntime } from './infrastructure/storage/artifact-storage-runtime.js';
 import { SqlArtifactRegistry } from './infrastructure/storage/sql-artifact-registry.js';
+import { SqlArtifactTagRepository } from './infrastructure/storage/sql-artifact-tag-repository.js';
 import { SqlCaptionWords } from './infrastructure/storage/sql-caption-words.js';
 import { SqlHighlightRepository } from './infrastructure/storage/sql-highlight-repository.js';
 import { SqlHighlightSourceCatalog } from './infrastructure/storage/sql-highlight-source-catalog.js';
@@ -85,6 +86,8 @@ import {
   SqlPreviewCache,
   SqlPreviewSourceCatalog,
 } from './infrastructure/storage/sql-preview-cache.js';
+import { SqlRenderBatchRepository } from './infrastructure/storage/sql-render-batch-repository.js';
+import { SqlRenderPresetRepository } from './infrastructure/storage/sql-render-preset-repository.js';
 import {
   AesGcmSourceCredentialCodec,
   SqlSourceRepository,
@@ -99,6 +102,10 @@ import {
   BannerFrameService,
 } from './modules/clips/composition/banner-frame.js';
 import { BannerSettingsError } from './modules/clips/composition/banner-settings.js';
+import { CatalogError } from './modules/catalog/errors.js';
+import type { RenderBatchInput } from './modules/catalog/render-batch.js';
+import type { RenderPreset } from './modules/catalog/render-preset.js';
+import { parseTag } from './modules/catalog/tags.js';
 import {
   CAPTION_FONT_OPTIONS,
   CaptionFontError,
@@ -484,6 +491,15 @@ function mapDomainError(error: unknown): never {
     if (error.code === 'CLIP_ENGINE_FAILED')
       throw new BadGatewayException('clipyyy failed to produce a clip');
     throw new BadRequestException(error.code);
+  }
+  if (error instanceof CatalogError) {
+    const payload = {
+      code: error.code,
+      ...(error.field ? { field: error.field } : {}),
+    };
+    if (error.code === 'CATALOG_IDEMPOTENCY_CONFLICT')
+      throw new ConflictException(payload);
+    throw new UnprocessableEntityException(payload);
   }
   if (error instanceof DirectClipError) {
     const payload =
@@ -1850,6 +1866,126 @@ class WorksController {
 }
 
 @Controller('api/v1/works')
+class CatalogController {
+  constructor(
+    @Inject('SESSION') private readonly session: OperatorSession,
+    @Inject('ARTIFACT_TAGS')
+    private readonly artifactTags: SqlArtifactTagRepository,
+    @Inject('RENDER_PRESETS')
+    private readonly renderPresets: SqlRenderPresetRepository,
+    @Inject('RENDER_BATCHES')
+    private readonly renderBatches: SqlRenderBatchRepository,
+  ) {}
+
+  @Post(':id/tags')
+  async addTag(
+    @Req() request: IncomingMessage,
+    @Param('id') workId: string,
+    @Body() body: unknown,
+  ) {
+    const { actorId } = this.session.require(request, true);
+    if (!body || typeof body !== 'object' || Array.isArray(body))
+      throw new BadRequestException('tag body required');
+    const raw = body as Record<string, unknown>;
+    if (typeof raw.artifactId !== 'string' || !raw.artifactId.trim())
+      throw new BadRequestException('artifactId required');
+    try {
+      const tag = parseTag({
+        namespace: raw.namespace,
+        value: raw.value,
+        source: 'operator',
+        createdBy: actorId,
+        createdAt: new Date().toISOString(),
+        confidence: null,
+      });
+      return await this.artifactTags.save({
+        workId,
+        actorId,
+        artifactId: raw.artifactId.trim(),
+        tag,
+      });
+    } catch (error) {
+      mapDomainError(error);
+    }
+  }
+
+  @Get(':id/tags')
+  async listTags(
+    @Req() request: IncomingMessage,
+    @Param('id') workId: string,
+    @Query('artifactId') artifactId?: string,
+  ) {
+    const { actorId } = this.session.require(request);
+    return this.artifactTags.list({
+      workId,
+      actorId,
+      artifactId: artifactId?.trim() || null,
+    });
+  }
+
+  @Post(':id/render-presets')
+  async createRenderPreset(
+    @Req() request: IncomingMessage,
+    @Param('id') workId: string,
+    @Body() body: unknown,
+  ) {
+    const { actorId } = this.session.require(request, true);
+    if (!body || typeof body !== 'object' || Array.isArray(body))
+      throw new BadRequestException('render preset body required');
+    try {
+      return await this.renderPresets.createVersion({
+        workId,
+        actorId,
+        preset: body as Omit<RenderPreset, 'version'>,
+      });
+    } catch (error) {
+      mapDomainError(error);
+    }
+  }
+
+  @Get(':id/render-presets')
+  async listRenderPresets(
+    @Req() request: IncomingMessage,
+    @Param('id') workId: string,
+  ) {
+    const { actorId } = this.session.require(request);
+    return this.renderPresets.list(workId, actorId);
+  }
+
+  @Post(':id/render-batches')
+  async createRenderBatch(
+    @Req() request: IncomingMessage,
+    @Param('id') workId: string,
+    @Body() body: unknown,
+  ) {
+    const { actorId } = this.session.require(request, true);
+    if (!body || typeof body !== 'object' || Array.isArray(body))
+      throw new BadRequestException('render batch body required');
+    const raw = body as Record<string, unknown>;
+    if (
+      typeof raw.presetId !== 'string' ||
+      !Number.isSafeInteger(raw.presetVersion) ||
+      (raw.presetVersion as number) < 1 ||
+      !Array.isArray(raw.inputs)
+    )
+      throw new BadRequestException(
+        'presetId, presetVersion and inputs are required',
+      );
+    try {
+      return await this.renderBatches.create({
+        workId,
+        actorId,
+        presetId: raw.presetId,
+        presetVersion: raw.presetVersion as number,
+        inputs: raw.inputs as RenderBatchInput[],
+      });
+    } catch (error) {
+      mapDomainError(error);
+    }
+  }
+}
+
+@Controller('api/v1/works')
 class PreviewController {
   constructor(
     @Inject('SESSION') private readonly session: OperatorSession,
@@ -2197,6 +2333,9 @@ async function bootstrap(): Promise<void> {
     );
   const objects = artifactStorage.committer;
   const rawLinks = new SqlWorkArtifactRepository(db);
+  const artifactTags = new SqlArtifactTagRepository(db);
+  const renderPresets = new SqlRenderPresetRepository(db);
+  const renderBatches = new SqlRenderBatchRepository(db);
   const links = new MaterializedWorkArtifactRepository(
     rawLinks,
     artifactStorage.materializer,
@@ -2397,6 +2536,7 @@ async function bootstrap(): Promise<void> {
       SessionController,
       CaptionFontsController,
       WorksController,
+      CatalogController,
       ClipLibraryController,
       PreviewController,
       ArtifactsController,
@@ -2407,6 +2547,9 @@ async function bootstrap(): Promise<void> {
       { provide: 'SESSION', useValue: session },
       { provide: 'WORKS', useValue: works },
       { provide: 'ARTIFACTS', useValue: artifacts },
+      { provide: 'ARTIFACT_TAGS', useValue: artifactTags },
+      { provide: 'RENDER_PRESETS', useValue: renderPresets },
+      { provide: 'RENDER_BATCHES', useValue: renderBatches },
       { provide: 'ARTIFACT_CONTENT', useValue: artifactStorage.contentReader },
       {
         provide: 'MATERIALIZATION_METRICS',

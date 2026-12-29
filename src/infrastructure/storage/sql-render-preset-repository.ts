@@ -6,6 +6,10 @@ import {
   type RenderPreset,
   type RenderPresetSnapshot,
 } from '../../modules/catalog/render-preset.js';
+import {
+  CatalogError,
+  UnknownProcessingPresetError,
+} from '../../modules/catalog/errors.js';
 
 type PresetRow = {
   id: string;
@@ -50,7 +54,7 @@ export class SqlRenderPresetRepository {
     const [owner] = await this.sql<{ id: string }[]>`
       select id from works
       where id = ${input.workId} and owner_id = ${input.actorId}`;
-    if (!owner) throw new Error('RENDER_PRESET_WORK_NOT_FOUND');
+    if (!owner) throw new CatalogError('CATALOG_INVALID_INPUT', 'workId');
     const draft = parseRenderPreset({ ...input.preset, version: 1 });
     return this.sql.begin(async (tx) => {
       await tx`
@@ -97,7 +101,11 @@ export class SqlRenderPresetRepository {
       input.sourceId,
       input.sourceVersion,
     );
-    if (!source) throw new Error('RENDER_PRESET_NOT_FOUND');
+    if (!source)
+      throw new UnknownProcessingPresetError(
+        input.sourceId,
+        input.sourceVersion,
+      );
     const newId = input.newId ?? `preset-${randomUUID()}`;
     const { version: _version, ...preset } = source.preset;
     return this.createVersion({

@@ -1,4 +1,5 @@
 import type { Sql } from 'postgres';
+import { CatalogError } from '../../modules/catalog/errors.js';
 import type { Tag } from '../../modules/catalog/tags.js';
 import { parseTag } from '../../modules/catalog/tags.js';
 
@@ -50,7 +51,7 @@ export class SqlArtifactTagRepository {
         and wa.artifact_id = ${input.artifactId}
         and w.owner_id = ${input.actorId}
       limit 1`;
-    if (!linked) throw new Error('ARTIFACT_TAG_TARGET_NOT_FOUND');
+    if (!linked) throw new CatalogError('CATALOG_INVALID_INPUT', 'artifactId');
     const inserted = await this.sql<{ artifactId: string }[]>`
       insert into artifact_tags
         (work_id, artifact_id, namespace, value, source, confidence,
@@ -68,7 +69,7 @@ export class SqlArtifactTagRepository {
       from artifact_tags
       where work_id = ${input.workId} and artifact_id = ${input.artifactId}
         and namespace = ${tag.namespace} and value = ${tag.value}`;
-    if (!rows[0]) throw new Error('ARTIFACT_TAG_CONFLICT');
+    if (!rows[0]) throw new CatalogError('CATALOG_IDEMPOTENCY_CONFLICT', 'tag');
     return { artifactId: input.artifactId, tag: toTag(rows[0]), reused: true };
   }
 

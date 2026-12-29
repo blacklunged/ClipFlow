@@ -5,6 +5,10 @@ import {
   type RenderBatch,
   type RenderBatchInput,
 } from '../../modules/catalog/render-batch.js';
+import {
+  CatalogError,
+  UnknownProcessingPresetError,
+} from '../../modules/catalog/errors.js';
 import type { RenderPresetSnapshot } from '../../modules/catalog/render-preset.js';
 import { SqlRenderPresetRepository } from './sql-render-preset-repository.js';
 
@@ -69,7 +73,11 @@ export class SqlRenderBatchRepository {
       input.presetId,
       input.presetVersion,
     );
-    if (!preset) throw new Error('RENDER_PRESET_NOT_FOUND');
+    if (!preset)
+      throw new UnknownProcessingPresetError(
+        input.presetId,
+        input.presetVersion,
+      );
     const candidate = buildRenderBatch(
       `batch-${randomUUID()}`,
       preset,
@@ -116,7 +124,7 @@ export class SqlRenderBatchRepository {
         where wa.work_id = ${workId} and wa.artifact_id = ${item.artifactId}
           and w.owner_id = ${actorId} and a.sha256 = ${item.sha256}
         limit 1`;
-      if (!rows[0]) throw new Error('RENDER_BATCH_INPUT_NOT_FOUND');
+      if (!rows[0]) throw new CatalogError('CATALOG_INVALID_INPUT', 'inputs');
     }
     const snapshot = {
       presetFingerprint: candidate.presetFingerprint,
@@ -139,7 +147,8 @@ export class SqlRenderBatchRepository {
       const [existing] = await tx<BatchRow[]>`
         ${batchSelect(tx)}
         where work_id = ${workId} and fingerprint = ${candidate.fingerprint}`;
-      if (!existing) throw new Error('RENDER_BATCH_CONFLICT');
+      if (!existing)
+        throw new CatalogError('CATALOG_IDEMPOTENCY_CONFLICT', 'batch');
       const items = await tx<ItemRow[]>`
         select artifact_id as "artifactId", sha256, role,
                request_key as "requestKey"
