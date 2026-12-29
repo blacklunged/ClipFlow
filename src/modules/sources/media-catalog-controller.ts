@@ -1,0 +1,149 @@
+import type { IncomingMessage } from 'node:http';
+import {
+  BadRequestException,
+  Body,
+  Controller,
+  Get,
+  HttpCode,
+  Inject,
+  NotFoundException,
+  Param,
+  Post,
+  Query,
+  Req,
+} from '@nestjs/common';
+import type { OperatorSession } from '../access/session.js';
+import {
+  type MaterialRole,
+  MediaCatalogError,
+  type MediaCatalogKind,
+  type MediaCatalogService,
+} from './media-catalog.js';
+import type { MediaRole } from './work-artifacts.js';
+
+const kinds = new Set<MediaCatalogKind>(['source', 'material']);
+const materialRoles = new Set<MaterialRole>([
+  'background',
+  'banner',
+  'midroll',
+  'audio',
+  'other',
+]);
+const mediaRoles = new Set<MediaRole>(['video', 'audio', 'image', 'clip']);
+
+function parseCatalogKind(value: unknown): MediaCatalogKind | undefined {
+  if (value === undefined || value === '') return undefined;
+  if (typeof value !== 'string' || !kinds.has(value as MediaCatalogKind))
+    throw new BadRequestException('INVALID_MEDIA_KIND');
+  return value as MediaCatalogKind;
+}
+
+function parseMaterialRole(value: unknown): MaterialRole | undefined {
+  if (value === undefined || value === '') return undefined;
+  if (typeof value !== 'string' || !materialRoles.has(value as MaterialRole))
+    throw new BadRequestException('INVALID_MATERIAL_ROLE');
+  return value as MaterialRole;
+}
+
+@Controller('api/v1/media')
+export class MediaCatalogController {
+  constructor(
+    @Inject('SESSION') private readonly session: OperatorSession,
+    @Inject('MEDIA_CATALOG') private readonly catalog: MediaCatalogService,
+  ) {}
+
+  @Get()
+  async list(
+    @Req() request: IncomingMessage,
+    @Query() query: Record<string, unknown>,
+  ) {
+    const { actorId } = this.session.require(request);
+    const kind = parseCatalogKind(query.kind);
+    const role = parseMaterialRole(query.role);
+    const sort = query.sort === 'oldest' ? 'oldest' : 'recent';
+    return this.catalog.list({
+      actorId,
+      kind,
+      role,
+      query: typeof query.q === 'string' ? query.q : undefined,
+      tag: typeof query.tag === 'string' ? query.tag : undefined,
+      sort,
+    });
+  }
+
+  @Get(':artifactId')
+  async get(
+    @Req() request: IncomingMessage,
+    @Param('artifactId') artifactId: string,
+  ) {
+    const { actorId } = this.session.require(request);
+    const entry = await this.catalog.get(actorId, artifactId);
+    if (!entry) throw new NotFoundException();
+    return entry;
+  }
+}
+
+@Controller('api/v1/works')
+export class WorkMediaLinkController {
+  constructor(
+    @Inject('SESSION') private readonly session: OperatorSession,
+    @Inject('MEDIA_CATALOG') private readonly catalog: MediaCatalogService,
+  ) {}
+
+  @Post(':workId/media/:artifactId/link')
+  @HttpCode(200)
+  async link(
+    @Req() request: IncomingMessage,
+    @Param('workId') workId: string,
+    @Param('artifactId') artifactId: string,
+    @Body() body: unknown,
+  ) {
+    const { actorId } = this.session.require(request, true);
+    const value =
+      body && typeof body === 'object' && !Array.isArray(body)
+        ? (body as Record<string, unknown>)
+        : {};
+    const roleValue = value.role;
+    if (
+      roleValue !== undefined &&
+      (typeof roleValue !== 'string' || !mediaRoles.has(roleValue as MediaRole))
+    )
+      throw new BadRequestException('INVALID_MEDIA_ROLE');
+    if (
+      value.filename !== undefined &&
+      (typeof value.filename !== 'string' || !value.filename.trim())
+    )
+      throw new BadRequestException('INVALID_FILENAME');
+    try {
+      const linked = await this.catalog.linkToWork({
+        actorId,
+        workId,
+        artifactId,
+        ...(roleValue === undefined ? {} : { role: roleValue as MediaRole }),
+        ...(typeof value.filename === 'string'
+          ? { filename: value.filename.trim() }
+          : {}),
+        ...(parseCatalogKind(value.catalogKind)
+          ? { catalogKind: parseCatalogKind(value.catalogKind) }
+          : {}),
+        ...(parseMaterialRole(value.materialRole)
+          ? { materialRole: parseMaterialRole(value.materialRole) }
+          : {}),
+      });
+      return {
+        artifact: {
+          id: linked.artifact.id,
+          sha256: linked.artifact.sha256,
+          sizeBytes: linked.artifact.sizeBytes,
+          kind: linked.artifact.kind,
+          mediaType: linked.artifact.mediaType,
+        },
+        link: linked.link,
+      };
+    } catch (error) {
+      if (error instanceof MediaCatalogError)
+        throw new NotFoundException(error.code);
+      throw error;
+    }
+  }
+}
