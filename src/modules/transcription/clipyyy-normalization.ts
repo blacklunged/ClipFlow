@@ -147,26 +147,31 @@ function intersect(
   return startMs < endMs ? { startMs, endMs } : null;
 }
 
+interface CachedSegment {
+  segment: TranscriptSegment;
+  original: TranscriptSegment;
+  chunk: NormalizedClipyyyChunk;
+}
+
 function clipSegments(
   chunks: readonly NormalizedClipyyyChunk[],
   requested: TranscriptTimeRange,
   key: 'words' | 'segments',
-): TranscriptSegment[] {
-  const result: TranscriptSegment[] = [];
+): CachedSegment[] {
+  const result: CachedSegment[] = [];
   for (const chunk of chunks) {
     const covered = intersect(chunk.coverage, requested);
     if (!covered) continue;
-    for (const segment of chunk[key]) {
-      const overlap = intersect(segment, covered);
-      if (!overlap) continue;
-      result.push({
-        ...segment,
-        startMs: overlap.startMs,
-        endMs: overlap.endMs,
-      });
+    for (const original of chunk[key]) {
+      const overlap = intersect(original, covered);
+      if (overlap)
+        result.push({ segment: { ...original, ...overlap }, original, chunk });
     }
   }
-  return result.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+  return result.sort(
+    ({ segment: a }, { segment: b }) =>
+      a.startMs - b.startMs || a.endMs - b.endMs,
+  );
 }
 
 function textKey(text: string): string {
@@ -184,29 +189,51 @@ function mergeSegments(
   conflicts: TranscriptTimeRange[],
 ): TranscriptSegment[] {
   const candidates = clipSegments(chunks, requested, key);
-  const result: TranscriptSegment[] = [];
-  for (const candidate of candidates) {
-    const prior = result.at(-1);
-    if (!prior || candidate.startMs >= prior.endMs) {
-      result.push(candidate);
+  const result: CachedSegment[] = [];
+  for (const item of candidates) {
+    const candidate = item.segment;
+    const previous = result.at(-1);
+    const prior = previous?.segment;
+    if (!previous || !prior || candidate.startMs >= prior.endMs) {
+      result.push(item);
       continue;
     }
 
-    const duplicate = textKey(prior.text) === textKey(candidate.text);
-    if (duplicate) {
-      // Overlapping requests can yield slightly different timestamp bounds.
-      // Keep the first stable occurrence and do not duplicate its text.
+    if (textKey(prior.text) === textKey(candidate.text)) {
+      // Keep the first stable occurrence when an overlapping chunk repeats the text.
       if (candidate.endMs > prior.endMs && candidate.startMs <= prior.startMs)
-        result[result.length - 1] = { ...prior, endMs: candidate.endMs };
+        previous.segment = { ...prior, endMs: candidate.endMs };
+      continue;
+    }
+
+    // Whisper can emit point words whose one-millisecond expansion overlaps a
+    // word from the same observation. Keep both tokens without fabricating a time gap.
+    if (
+      key === 'words' &&
+      previous.chunk === item.chunk &&
+      previous.original.startMs === item.original.startMs &&
+      previous.original.endMs - previous.original.startMs === 1 &&
+      prior.endMs - candidate.startMs === 1
+    ) {
+      if (candidate.endMs > prior.endMs) {
+        result.push({
+          ...item,
+          segment: { ...candidate, startMs: prior.endMs },
+        });
+      } else {
+        const separator = /^[,.;:!?…%)\]}»]/u.test(candidate.text) ? '' : ' ';
+        previous.segment = {
+          ...prior,
+          text: prior.text + separator + candidate.text,
+        };
+      }
       continue;
     }
 
     const conflict = intersect(prior, candidate);
     if (conflict) conflicts.push(conflict);
-    // Keep the earlier chunk's text on a conflict; never emit overlapping
-    // subtitle cues or fabricate a combined word/sentence.
   }
-  return result;
+  return result.map(({ segment }) => segment);
 }
 
 function mergeRanges(

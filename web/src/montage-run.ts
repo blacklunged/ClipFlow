@@ -133,10 +133,12 @@ export class MontageRun {
       );
     }
     if (operation.resultState === 'empty') return null;
-    if (operation.resultState !== 'complete' || !operation.resultRef)
+    if (operation.resultState !== 'complete' || !operation.resultRef) {
+      this.recognitionKey = crypto.randomUUID();
       throw new Error(
-        'Распознана только часть речи. Загрузите полный файл SRT.',
+        'В расшифровке остались неполное покрытие или конфликты таймкодов. Можно загрузить готовый SRT.',
       );
+    }
     return operation.resultRef;
   }
 

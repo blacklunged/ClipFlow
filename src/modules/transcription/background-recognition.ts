@@ -363,6 +363,11 @@ export class BackgroundRecognitionHandler {
         WHERE r.work_id = ${workId} AND r.initiator_id = ${actorId}
           AND r.operation = ${OPERATION} AND r.request_fingerprint = ${run.request_fingerprint}
           AND s.status = 'succeeded'
+          AND EXISTS (
+            SELECT 1 FROM pipeline_attempts a
+            WHERE a.step_id = s.id AND a.status = 'succeeded'
+              AND a.progress->'recognition'->>'resultState' = ${merged.resultState}
+          )
         ORDER BY r.created_at, r.id LIMIT 1`
           )[0]?.ref
         : undefined;

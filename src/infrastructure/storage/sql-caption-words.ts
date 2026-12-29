@@ -170,20 +170,14 @@ export class SqlCaptionWords implements CaptionWordsPort {
     if (
       merged.resultState !== 'complete' ||
       merged.conflicts.length > 0 ||
-      merged.words.some(
-        (word) =>
-          !chunks.some((chunk) =>
-            chunk.words.some(
-              (rawWord) =>
-                rawWord.startMs === word.startMs &&
-                rawWord.endMs === word.endMs &&
-                rawWord.text === word.text,
-            ),
-          ),
-      ) ||
       !sameSegments(input.cues, merged.segments)
     )
       return [];
-    return groupWords(merged.words, input.cues) ?? [];
+    const wordKey = ({ startMs, endMs, text }: TranscriptSegment) =>
+      `${startMs}:${endMs}:${text}`;
+    const rawWords = new Set(chunks.flatMap(({ words }) => words.map(wordKey)));
+    return (groupWords(merged.words, input.cues) ?? []).filter(({ words }) =>
+      words.every((word) => rawWords.has(wordKey(word))),
+    );
   }
 }

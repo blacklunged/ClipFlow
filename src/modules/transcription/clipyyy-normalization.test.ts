@@ -222,3 +222,29 @@ test('slices cached chunks to requested range and reports partial or empty resul
     'empty',
   );
 });
+
+test('keeps coincident point words from one clipyyy chunk without marking the transcript partial', () => {
+  const local = chunk(
+    [
+      { word: 'Ну', start: 0.3, end: 0.3 },
+      { word: ',', start: 0.3, end: 0.3 },
+      { word: 'да', start: 0.3, end: 0.7 },
+    ],
+    [{ text: 'Ну, да', start: 0.3, end: 0.7 }],
+  );
+  const merged = mergeClipyyyChunks([local], coverage);
+  assert.equal(merged.resultState, 'complete');
+  assert.deepEqual(merged.conflicts, []);
+  assert.deepEqual(merged.words, [
+    { startMs: 10_300, endMs: 10_301, text: 'Ну,' },
+    { startMs: 10_301, endMs: 10_700, text: 'да' },
+  ]);
+});
+
+test('one-millisecond disagreements from independent clipyyy chunks still require review', () => {
+  const left = chunk([{ word: 'да', start: 0.3, end: 0.3 }]);
+  const right = chunk([{ word: 'нет', start: 0.3, end: 0.7 }]);
+  const merged = mergeClipyyyChunks([left, right], coverage);
+  assert.equal(merged.resultState, 'partial');
+  assert.deepEqual(merged.conflicts, [{ startMs: 10_300, endMs: 10_301 }]);
+});
