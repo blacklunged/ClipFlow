@@ -123,6 +123,11 @@ import {
   HighlightServiceError,
   type UpdateHighlightInput,
 } from './modules/highlights/service.js';
+import {
+  BackgroundEpisodeSelectionService,
+  EpisodeSelectionError,
+  EpisodeSelectionInputs,
+} from './modules/pipeline/background-episode-selection.js';
 import { BackgroundCopyService } from './modules/pipeline/background-copy.js';
 import { BackgroundRenderService } from './modules/pipeline/background-render.js';
 import { WorkExchange } from './modules/pipeline/exchange.js';
@@ -839,6 +844,8 @@ class WorksController {
     @Inject('RENDERS') private readonly renders: WorkRenderService,
     @Inject('BANNER_FRAMES') private readonly bannerFrames: BannerFrameService,
     @Inject('COPY') private readonly copy: BackgroundCopyService,
+    @Inject('EPISODE_SELECTIONS')
+    private readonly episodeSelections: BackgroundEpisodeSelectionService,
     @Inject('BACKGROUND_RENDERS')
     private readonly backgroundRenders: BackgroundRenderService,
     @Inject('REMOTE_SOURCES')
@@ -1681,6 +1688,29 @@ class WorksController {
     }
   }
 
+  @Post(':id/episode-selections')
+  @HttpCode(202)
+  async createEpisodeSelection(
+    @Req() request: IncomingMessage,
+    @Param('id') id: string,
+    @Body() body: unknown,
+  ) {
+    const { actorId } = this.session.require(request, true);
+    try {
+      const key = request.headers['idempotency-key'];
+      return await this.episodeSelections.enqueue(
+        id,
+        actorId,
+        body,
+        typeof key === 'string' ? key : undefined,
+      );
+    } catch (error) {
+      if (error instanceof EpisodeSelectionError)
+        throw new BadRequestException({ code: error.code });
+      mapDomainError(error);
+    }
+  }
+
   @Post(':id/clip-selections')
   async createClipSelection(
     @Req() request: IncomingMessage,
@@ -2299,6 +2329,13 @@ async function bootstrap(): Promise<void> {
       { provide: 'BANNER_FRAMES', useValue: bannerFrames },
       { provide: 'RUNS', useValue: runs },
       { provide: 'COPY', useValue: copy },
+      {
+        provide: 'EPISODE_SELECTIONS',
+        useValue: new BackgroundEpisodeSelectionService(
+          runs,
+          new EpisodeSelectionInputs(links, transcripts),
+        ),
+      },
       { provide: 'BACKGROUND_RENDERS', useValue: backgroundRenders },
       { provide: 'REMOTE_SOURCES', useValue: remoteSources },
       { provide: 'HIGHLIGHTS', useValue: highlights },

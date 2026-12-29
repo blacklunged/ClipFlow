@@ -296,6 +296,36 @@ TEST_MEDIA_FIXTURE="$fixture_dir/full.mp4" \
   TEST_BROKEN_CLIP_FIXTURE="$fixture_dir/broken-clip.mp4" \
   node --test dist/integration/media-tools.integration.test.js
 
+fake_episode_selector="$fixture_dir/fake-episode-selector"
+cat > "$fake_episode_selector" <<'SCRIPT'
+#!/usr/bin/python3
+import json
+import sys
+from pathlib import Path
+
+assert sys.argv[1] == "-I" and Path(sys.argv[2]).name == "select-scenes.py"
+source = json.loads(Path(sys.argv[3]).read_text())
+assert source["genre"] == "series" and source["durationMs"] >= 128000
+assert source["count"] == 2 and source["minSeconds"] == 5 and source["maxSeconds"] == 10
+assert source["model"] == "moonshotai/kimi-k3.1-pro"
+width, height = source["width"], source["height"]
+result = []
+for rank, offset in enumerate((0, 2), 1):
+    sentences = source["segments"][offset:offset + 2]
+    start, end = sentences[0]["startMs"], sentences[-1]["endMs"]
+    result.append({
+        "id": f"test-scene-{rank}", "rank": rank, "title": "Test scene",
+        "startMs": start, "endMs": end, "hookStartMs": start,
+        "punchlineStartMs": sentences[1]["startMs"], "lastSentenceEndMs": end,
+        "sentences": sentences,
+        "framing": {"mode": "face", "sourceWidth": width, "sourceHeight": height,
+                    "boxes": [{"startMs": start, "x": 30, "y": 0, "width": 50, "height": height},
+                              {"startMs": start + 2000, "x": 60, "y": 0, "width": 50, "height": height}]},
+    })
+print(json.dumps(result))
+SCRIPT
+chmod 755 "$fake_episode_selector"
+
 api_port="$((31000 + $$ % 10000))"
 start_api() {
   env -u OPENROUTER_API_KEY \
@@ -334,7 +364,8 @@ start_api() {
 }
 
 start_worker() {
-  env -u OPENROUTER_API_KEY \
+  env OPENROUTER_API_KEY=local-episode-fixture-only \
+    CLIPFLOW_SCENE_PYTHON="$fake_episode_selector" \
     CLIPFLOW_ASR_PYTHON="${CLIPFLOW_TEST_ASR_PYTHON:-$fake_asr_dir/python}" \
     CLIPFLOW_WHISPER_MODEL_DIR="${CLIPFLOW_TEST_WHISPER_MODEL_DIR:-$fake_asr_dir}" \
     DATABASE_URL="$database_url" \
@@ -468,6 +499,7 @@ TEST_API_URL="http://127.0.0.1:${api_port}" \
   TEST_REAL_BANNER_VIDEO="${TEST_REAL_BANNER_VIDEO:-}" \
   TEST_INSERT_BASE_FIXTURE="$fixture_dir/insert-base.mp4" \
   TEST_SILENT_INSERT_FIXTURE="$fixture_dir/silent.mp4" \
+  TEST_EPISODE_SOURCE="$fixture_dir/insert-base.mp4" \
   TEST_REAL_INSERT_VIDEO="${TEST_REAL_INSERT_VIDEO:-}" \
   TEST_ASR_MODE="${TEST_ASR_MODE:-fake}" \
   node --test dist/integration/api-background-render.integration.test.js

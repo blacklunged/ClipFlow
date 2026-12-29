@@ -23,7 +23,7 @@ export class MontageRun {
   private uploads = new Map<string, UploadAttempt>();
   private recognitionKey = crypto.randomUUID();
   private imported?: { file: File; captions: RenderCaptionReference };
-  private renderAttempt?: { parameters: string; key: string };
+  private renderAttempts = new Map<string, string>();
 
   async upload(
     api: ClipFlowApi,
@@ -80,6 +80,7 @@ export class MontageRun {
     csrfToken: string,
     source: WorkArtifactView,
     file: File | null,
+    timeoutMs = MONTAGE_WAIT_MS,
   ): Promise<RenderCaptionReference | null> {
     if (file) {
       if (this.imported?.file === file) return this.imported.captions;
@@ -116,11 +117,11 @@ export class MontageRun {
       csrfToken,
       this.recognitionKey,
     );
-    const deadline = Date.now() + MONTAGE_WAIT_MS;
+    const deadline = Date.now() + timeoutMs;
     while (['pending', 'queued', 'running'].includes(operation.status)) {
       if (Date.now() >= deadline)
         throw new Error(
-          'Распознавание ещё выполняется. Нажмите «Собрать MP4» повторно, чтобы продолжить ожидание.',
+          'Распознавание ещё выполняется. Повторите запуск, чтобы продолжить ожидание.',
         );
       await new Promise((resolve) => setTimeout(resolve, 1500));
       operation = await api.getRecognitionOperation(workId, operation.id);
@@ -146,11 +147,8 @@ export class MontageRun {
     input: RenderInput,
   ): Promise<WorkArtifactView> {
     const parameters = JSON.stringify(input);
-    this.renderAttempt =
-      this.renderAttempt?.parameters === parameters
-        ? this.renderAttempt
-        : { parameters, key: crypto.randomUUID() };
-    const { key } = this.renderAttempt;
+    const key = this.renderAttempts.get(parameters) ?? crypto.randomUUID();
+    this.renderAttempts.set(parameters, key);
     const { run } = await api.renderClipBackground(
       workId,
       { ...input, idempotencyKey: key },
@@ -158,7 +156,7 @@ export class MontageRun {
       { pollIntervalMs: 1000, timeoutMs: MONTAGE_WAIT_MS },
     );
     if (run.status !== 'succeeded') {
-      this.renderAttempt = undefined;
+      this.renderAttempts.delete(parameters);
       throw new Error(
         `Экспорт не завершён (${run.steps[0]?.latestAttempt?.failureCode ?? run.status}).`,
       );

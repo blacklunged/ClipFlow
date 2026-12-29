@@ -48,7 +48,7 @@ export interface CandidateRenderOptions {
   layout: CompositionLayout;
   captions: RenderCaptionReference | null;
   captionStyle: CaptionStyleSettings | null;
-  idempotencyKey: string;
+  idempotencyKey?: string;
 }
 
 export function candidateSelectionSummary(
@@ -224,6 +224,8 @@ export function candidateRenderInput(
             : {}),
         }
       : {}),
-    idempotencyKey: options.idempotencyKey,
+    ...(options.idempotencyKey
+      ? { idempotencyKey: options.idempotencyKey }
+      : {}),
   };
 }

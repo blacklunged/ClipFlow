@@ -48,6 +48,7 @@ import {
   HighlightEditor,
   type SceneRenderSelection,
 } from './HighlightEditor.js';
+import { EpisodePresetForm } from './EpisodePresetForm.js';
 import { InsertEditor } from './InsertEditor.js';
 import { MontagePresetForm } from './MontagePresetForm.js';
 import { RemoteSourcePanel } from './RemoteSourcePanel.js';
@@ -959,6 +960,7 @@ function RenderForm({
 }
 
 export function App() {
+  const [montageMode, setMontageMode] = useState<'funny' | 'episode'>('funny');
   const [token, setToken] = useState('');
   const [session, setSession] = useState<SessionView | null>(null);
   const [title, setTitle] = useState('Новая работа');
@@ -1262,6 +1264,18 @@ export function App() {
     ['video', 'clip'].includes(item.link.role),
   );
 
+  function showMontageWork(target: WorkView): void {
+    setWorkId(target.id);
+    void run(async () => {
+      setWork(null);
+      resetIntake();
+      setWork(await api.getWork(target.id));
+      await refreshArtifacts(target.id);
+      setTranscriptRefreshToken((current) => current + 1);
+      setMessage(`Работа ${target.id} загружена.`);
+    });
+  }
+
   return (
     <main className="shell">
       <header className="topbar">
@@ -1273,23 +1287,41 @@ export function App() {
         {!session && <p>Откройте сеанс, чтобы собрать ролик по пресету.</p>}
       </section>
       {session && (
-        <MontagePresetForm
-          key={session.csrfToken}
-          api={api}
-          csrfToken={session.csrfToken}
-          formatError={renderErrorText}
-          showWork={(target) => {
-            setWorkId(target.id);
-            void run(async () => {
-              setWork(null);
-              resetIntake();
-              setWork(await api.getWork(target.id));
-              await refreshArtifacts(target.id);
-              setTranscriptRefreshToken((current) => current + 1);
-              setMessage(`Работа ${target.id} загружена.`);
-            });
-          }}
-        />
+        <div>
+          <label htmlFor="montage-mode">Режим монтажа</label>
+          <select
+            id="montage-mode"
+            value={montageMode}
+            onChange={(event) =>
+              setMontageMode(
+                event.target.value === 'episode' ? 'episode' : 'funny',
+              )
+            }
+          >
+            <option value="funny">Смешные видео целиком</option>
+            <option value="episode">Сериалы и стендап</option>
+          </select>
+          <div hidden={montageMode !== 'funny'}>
+            <MontagePresetForm
+              key={session.csrfToken}
+              api={api}
+              csrfToken={session.csrfToken}
+              formatError={renderErrorText}
+              showWork={showMontageWork}
+            />
+          </div>
+          <div hidden={montageMode !== 'episode'}>
+            <EpisodePresetForm
+              key={session.csrfToken}
+              api={api}
+              csrfToken={session.csrfToken}
+              openWork={work}
+              artifacts={artifacts}
+              formatError={renderErrorText}
+              showWork={showMontageWork}
+            />
+          </div>
+        </div>
       )}
       <div className="columns">
         <section className="panel">

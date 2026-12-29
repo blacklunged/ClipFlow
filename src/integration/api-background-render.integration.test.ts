@@ -1783,3 +1783,199 @@ test('uses cached A09 words only for the unchanged accepted caption revision', {
     },
   );
 });
+
+test('episode selection saves scenes and framing for portrait renders with or without a midroll', {
+  skip: !base || !token || !process.env.TEST_EPISODE_SOURCE,
+  timeout: 120_000,
+}, async () => {
+  const filename = process.env.TEST_EPISODE_SOURCE;
+  const insertionFile = process.env.TEST_SILENT_INSERT_FIXTURE;
+  assert.ok(filename && insertionFile);
+  const session = await login();
+  const created = await fetch(`${base}/api/v1/works`, {
+    method: 'POST',
+    headers: session.jsonHeaders,
+    body: JSON.stringify({ title: 'Episode selection' }),
+  });
+  await expectStatus(created, 201, 'episode work');
+  const { id } = (await created.json()) as { id: string };
+  const workUrl = `${base}/api/v1/works/${id}`;
+  const sourceArtifactId = await upload(
+    session,
+    id,
+    await readFile(filename),
+    'episode.mp4',
+  );
+  const imported = await fetch(`${workUrl}/transcripts/import`, {
+    method: 'POST',
+    headers: session.jsonHeaders,
+    body: JSON.stringify({
+      audioArtifactId: sourceArtifactId,
+      format: 'srt',
+      timeBase: 'source',
+      content:
+        '1\n00:00:01,000 --> 00:00:03,000\nПервая сцена.\n\n2\n00:00:05,000 --> 00:00:08,000\nКонец первой сцены.\n\n3\n00:02:00,000 --> 00:02:02,000\nВторая сцена.\n\n4\n00:02:04,000 --> 00:02:08,000\nДругой финал.\n',
+    }),
+  });
+  await expectStatus(imported, 201, 'import episode transcript');
+  const transcript = (await imported.json()) as {
+    id: string;
+    revision: number;
+  };
+  const caption = {
+    transcriptId: transcript.id,
+    revision: transcript.revision,
+  };
+  const selection = {
+    ...caption,
+    sourceArtifactId,
+    genre: 'series',
+    count: 2,
+    minSeconds: 5,
+    maxSeconds: 10,
+  };
+  const queue = () =>
+    fetch(`${workUrl}/episode-selections`, {
+      method: 'POST',
+      headers: { ...session.jsonHeaders, 'Idempotency-Key': 'episode-fixture' },
+      body: JSON.stringify(selection),
+    });
+  const submitted = await queue();
+  await expectStatus(submitted, 202, 'queue episode selection');
+  const accepted = (await submitted.json()) as {
+    runId: string;
+    statusUrl: string;
+  };
+  const repeated = await queue();
+  await expectStatus(repeated, 202, 'reuse episode request');
+  assert.equal(
+    ((await repeated.json()) as { runId: string }).runId,
+    accepted.runId,
+  );
+  const reopened = await login();
+
+  async function waitForResult(statusUrl: string) {
+    const deadline = Date.now() + 30_000;
+    while (Date.now() < deadline) {
+      const response = await fetch(`${base}${statusUrl}`, {
+        headers: reopened.cookieHeaders,
+      });
+      await expectStatus(response, 200, 'read episode run');
+      const run = (await response.json()) as {
+        status: string;
+        steps: {
+          acceptedResultRef?: { id: string };
+          latestAttempt?: { failureCode: string };
+        }[];
+      };
+      if (run.status === 'succeeded')
+        return run.steps[0]?.acceptedResultRef?.id;
+      assert.notEqual(
+        run.status,
+        'failed',
+        run.steps[0]?.latestAttempt?.failureCode,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    throw new Error('Episode run timed out');
+  }
+
+  await waitForResult(accepted.statusUrl);
+  const stored = await fetch(`${workUrl}/highlights`, {
+    headers: reopened.cookieHeaders,
+  });
+  await expectStatus(stored, 200, 'list selected scenes');
+  const scenes = (
+    (await stored.json()) as Array<{
+      startMs: number;
+      endMs: number;
+      selectionRunId: string;
+      framing: { mode: string };
+    }>
+  ).sort((a, b) => a.startMs - b.startMs);
+  assert.deepEqual(
+    scenes.map(({ startMs, endMs }) => [startMs, endMs]),
+    [
+      [1000, 8000],
+      [120000, 128000],
+    ],
+  );
+  assert.ok(
+    scenes.every(
+      (scene) =>
+        scene.selectionRunId === accepted.runId &&
+        scene.framing.mode === 'face',
+    ),
+  );
+  const first = scenes[0];
+  assert.ok(first);
+  const insertArtifactId = await upload(
+    reopened,
+    id,
+    await readFile(insertionFile),
+    'midroll.mp4',
+  );
+  const common = {
+    sourceArtifactId,
+    startMs: first.startMs,
+    endMs: first.endMs,
+    framing: first.framing,
+    profile: 'vertical-360-preview',
+    layout: { kind: 'cover', focusX: 0.5, focusY: 0.5, zoom: 1 },
+    captions: caption,
+    captionStyle: {
+      fontId: 'dejavu-sans',
+      fontSize: 84,
+      singleLine: true,
+      splitLongCues: true,
+      wordHighlight: true,
+    },
+  };
+  for (const withMidroll of [false, true]) {
+    const response = await fetch(`${workUrl}/renders`, {
+      method: 'POST',
+      headers: { ...reopened.jsonHeaders, Prefer: 'respond-async' },
+      body: JSON.stringify({
+        ...common,
+        idempotencyKey: `episode-render-${withMidroll}`,
+        ...(withMidroll
+          ? {
+              insertion: {
+                artifactId: insertArtifactId,
+                startMs: 0,
+                endMs: 600,
+                punchlineMs: 4000,
+                leadMs: 0,
+                audio: 'silence',
+                captions: 'off',
+              },
+            }
+          : {}),
+      }),
+    });
+    await expectStatus(response, 202, 'queue episode render');
+    const { statusUrl } = (await response.json()) as { statusUrl: string };
+    const artifactId = await waitForResult(statusUrl);
+    assert.ok(artifactId);
+    const assetsResponse = await fetch(`${workUrl}/artifacts`, {
+      headers: reopened.cookieHeaders,
+    });
+    const assets = (await assetsResponse.json()) as Array<{
+      artifact: { id: string };
+      link: {
+        metadata: {
+          boundaries: { durationMs: number };
+          insertion?: unknown;
+          quality: { passed: boolean };
+        };
+      };
+    }>;
+    const rendered = assets.find(({ artifact }) => artifact.id === artifactId);
+    assert.ok(rendered?.link.metadata.quality.passed);
+    assert.equal(
+      rendered.link.metadata.boundaries.durationMs,
+      withMidroll ? 7600 : 7000,
+    );
+    assert.equal(Boolean(rendered.link.metadata.insertion), withMidroll);
+  }
+});

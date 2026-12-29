@@ -60,6 +60,8 @@ export const systemPipelineClock: PipelineClock = {
   now: () => new Date(),
 };
 
+export const EPISODE_SELECTION_STAGE = 'episodeSelection';
+
 export class PipelineStepTransitionError extends Error {
   constructor(
     readonly code:
@@ -331,8 +333,14 @@ export class PipelineStepStateService {
           acceptedResult.revision !== requestedResult.revision
         )
           throw new PipelineStepTransitionError('RESULT_ALREADY_ACCEPTED');
-      } else if (!(await this.inputExists(tx, row.work_id, requestedResult)))
-        throw new PipelineStepTransitionError('RESULT_NOT_AVAILABLE');
+      } else {
+        const canAccept =
+          row.stage === EPISODE_SELECTION_STAGE
+            ? await this.episodeSceneExists(tx, row, requestedResult)
+            : await this.inputExists(tx, row.work_id, requestedResult);
+        if (!canAccept)
+          throw new PipelineStepTransitionError('RESULT_NOT_AVAILABLE');
+      }
     } else if (
       acceptedResult !== null &&
       command.type !== 'start' &&
@@ -406,6 +414,20 @@ export class PipelineStepStateService {
     for (const ref of refs)
       if (!(await this.inputExists(tx, workId, ref))) missing.push(ref);
     return missing;
+  }
+
+  private async episodeSceneExists(
+    tx: ISql,
+    row: StepRow,
+    ref: PipelineInputRef,
+  ): Promise<boolean> {
+    const scenes = await tx`
+      SELECT 1 FROM highlight_revisions
+      WHERE highlight_id = ${ref.id} AND revision = ${ref.revision}
+        AND work_id = ${row.work_id} AND selection_run_id = ${row.run_id}
+        AND origin = 'clipyyy'
+      LIMIT 1`;
+    return scenes.length > 0;
   }
 
   private async inputExists(

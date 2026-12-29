@@ -76,7 +76,7 @@ COPY --from=clipyyy /opt/clipyyy /opt/clipyyy
 COPY --from=production-dependencies /app/node_modules /app/node_modules
 COPY --from=build /app/dist /app/dist
 COPY --from=build /app/dist-web /app/dist-web
-COPY deploy/clipyyy/transcribe.py /app/deploy/clipyyy/transcribe.py
+COPY deploy/clipyyy/transcribe.py deploy/clipyyy/select-scenes.py /app/deploy/clipyyy/
 RUN ln -s /opt/clipyyy/.venv/bin/clipyyy /usr/local/bin/clipyyy \
     && chmod -R a+rX /opt/clipyyy \
     && mkdir -p /data /run/clipflow \

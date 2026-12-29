@@ -1,0 +1,259 @@
+import { createHash } from 'node:crypto';
+import type { Sql } from 'postgres';
+import type { HighlightService } from '../highlights/service.js';
+import type { ClipCandidate } from '../sources/clip-production.js';
+import {
+  displayVideoGeometry,
+  type NormalizedMediaProbe,
+  primaryVideo,
+} from '../sources/media-probe.js';
+import type { WorkArtifactRepository } from '../sources/work-artifacts.js';
+import type { TranscriptionService } from '../transcription/service.js';
+import type { TranscriptSegment } from '../transcription/importers.js';
+import type { PipelineRunService } from './run.js';
+import {
+  PipelineExecutionError,
+  type PipelineStepExecutionContext,
+} from './worker-runner.js';
+
+import { EPISODE_SELECTION_STAGE } from './step-state.js';
+
+interface EpisodeSelection {
+  kind: 'episode-selection-v1';
+  sourceArtifactId: string;
+  transcriptId: string;
+  revision: number;
+  genre: 'series' | 'standup';
+  count: number;
+  minSeconds: number;
+  maxSeconds: number;
+}
+
+export interface EpisodeSelectionMedia {
+  sourcePath: string;
+  durationMs: number;
+  streamIndex: number;
+  width: number;
+  height: number;
+  segments: readonly TranscriptSegment[];
+}
+
+export interface EpisodeSceneEngine {
+  select(
+    input: EpisodeSelectionMedia &
+      Pick<EpisodeSelection, 'genre' | 'count' | 'minSeconds' | 'maxSeconds'>,
+    signal: AbortSignal,
+  ): Promise<ClipCandidate[]>;
+}
+
+export class EpisodeSelectionError extends Error {
+  constructor(readonly code: string) {
+    super(code);
+  }
+}
+
+function parse(value: unknown): EpisodeSelection {
+  if (!value || typeof value !== 'object' || Array.isArray(value))
+    throw new EpisodeSelectionError('INVALID_EPISODE_SELECTION');
+  const {
+    sourceArtifactId,
+    transcriptId,
+    revision,
+    genre,
+    count,
+    minSeconds,
+    maxSeconds,
+  } = value as Record<string, unknown>;
+  if (
+    typeof sourceArtifactId !== 'string' ||
+    !sourceArtifactId.trim() ||
+    typeof transcriptId !== 'string' ||
+    !transcriptId.trim() ||
+    typeof revision !== 'number' ||
+    !Number.isSafeInteger(revision) ||
+    revision < 1 ||
+    (genre !== 'series' && genre !== 'standup') ||
+    typeof count !== 'number' ||
+    !Number.isSafeInteger(count) ||
+    count < 1 ||
+    count > 10 ||
+    typeof minSeconds !== 'number' ||
+    !Number.isSafeInteger(minSeconds) ||
+    minSeconds < 5 ||
+    typeof maxSeconds !== 'number' ||
+    !Number.isSafeInteger(maxSeconds) ||
+    maxSeconds > 180 ||
+    maxSeconds < minSeconds + 5
+  )
+    throw new EpisodeSelectionError('INVALID_EPISODE_SELECTION');
+  return {
+    kind: 'episode-selection-v1',
+    sourceArtifactId,
+    transcriptId,
+    revision,
+    genre,
+    count,
+    minSeconds,
+    maxSeconds,
+  };
+}
+
+export class EpisodeSelectionInputs {
+  constructor(
+    private readonly links: Pick<WorkArtifactRepository, 'list'>,
+    private readonly transcripts: Pick<TranscriptionService, 'get'>,
+  ) {}
+
+  async load(
+    workId: string,
+    actorId: string,
+    request: EpisodeSelection,
+  ): Promise<EpisodeSelectionMedia> {
+    const link = (await this.links.list(workId, actorId)).find(
+      ({ artifact, link }) =>
+        artifact.id === request.sourceArtifactId && link.role === 'video',
+    );
+    if (!link) throw new EpisodeSelectionError('EPISODE_SOURCE_NOT_FOUND');
+    const probe = link.link.metadata.probe as NormalizedMediaProbe | undefined;
+    const video = primaryVideo(probe);
+    const geometry = video && displayVideoGeometry(video);
+    const durationMs = probe?.durationMs;
+    if (
+      !video ||
+      !geometry ||
+      !durationMs ||
+      durationMs < request.minSeconds * 1000
+    )
+      throw new EpisodeSelectionError('INVALID_EPISODE_DURATION');
+    const transcript = await this.transcripts.get(
+      workId,
+      actorId,
+      request.transcriptId,
+      request.revision,
+    );
+    if (
+      transcript.audioArtifactId !== link.artifact.id ||
+      !transcript.segments.length
+    )
+      throw new EpisodeSelectionError('INVALID_EPISODE_TRANSCRIPT');
+    return {
+      sourcePath: link.artifact.storageKey,
+      durationMs,
+      streamIndex: video.index,
+      width: geometry.width,
+      height: geometry.height,
+      segments: transcript.segments,
+    };
+  }
+}
+
+export class BackgroundEpisodeSelectionService {
+  constructor(
+    private readonly runs: Pick<PipelineRunService, 'create'>,
+    private readonly inputs: EpisodeSelectionInputs,
+  ) {}
+
+  async enqueue(
+    workId: string,
+    actorId: string,
+    value: unknown,
+    requestKey: string | undefined,
+  ) {
+    if (!requestKey || !/^[a-zA-Z0-9_-]{1,128}$/.test(requestKey))
+      throw new EpisodeSelectionError('INVALID_EPISODE_REQUEST_KEY');
+    const request = parse(value);
+    await this.inputs.load(workId, actorId, request);
+    const { run, stepId } = await this.runs.create({
+      workId,
+      initiatorId: actorId,
+      operation: EPISODE_SELECTION_STAGE,
+      stage: EPISODE_SELECTION_STAGE,
+      requestKey,
+      requestFingerprint: createHash('sha256')
+        .update(JSON.stringify(request))
+        .digest('hex'),
+      requestPayload: { ...request },
+      inputRefs: [{ id: request.sourceArtifactId, revision: 1 }],
+    });
+    return {
+      runId: run.id,
+      stepId,
+      statusUrl: run.statusUrl,
+      status: run.status,
+    };
+  }
+}
+
+export class BackgroundEpisodeSelectionHandler {
+  constructor(
+    private readonly db: Sql,
+    private readonly inputs: EpisodeSelectionInputs,
+    private readonly engine: EpisodeSceneEngine,
+    private readonly highlights: Pick<
+      HighlightService,
+      'acceptCandidates' | 'list'
+    >,
+  ) {}
+
+  async execute({ stepId, signal }: PipelineStepExecutionContext) {
+    const [run] = await this.db<
+      {
+        id: string;
+        work_id: string;
+        initiator_id: string;
+        request_payload: unknown;
+      }[]
+    >`
+      SELECT r.id, r.work_id, r.initiator_id, r.request_payload
+      FROM pipeline_steps s JOIN pipeline_runs r ON r.id = s.run_id
+      WHERE s.id = ${stepId}
+    `;
+    if (!run)
+      throw new PipelineExecutionError({
+        category: 'permanent',
+        code: 'EPISODE_RUN_NOT_FOUND',
+      });
+    try {
+      const request = parse(run.request_payload);
+      const media = await this.inputs.load(
+        run.work_id,
+        run.initiator_id,
+        request,
+      );
+      const alreadySaved = (
+        await this.highlights.list(run.work_id, run.initiator_id)
+      ).find(({ selectionRunId }) => selectionRunId === run.id);
+      if (alreadySaved)
+        return { id: alreadySaved.id, revision: alreadySaved.revision };
+      const candidates = await this.engine.select(
+        { ...media, ...request },
+        signal,
+      );
+      signal.throwIfAborted();
+      const selected = await this.highlights.acceptCandidates(
+        run.work_id,
+        run.initiator_id,
+        request.sourceArtifactId,
+        candidates,
+        run.id,
+      );
+      const first = selected.accepted[0];
+      if (!first)
+        throw new EpisodeSelectionError(
+          selected.duplicates.length
+            ? 'EPISODE_SCENES_ALREADY_SAVED'
+            : 'EPISODE_SCENES_EMPTY',
+        );
+      return { id: first.id, revision: first.revision };
+    } catch (error) {
+      if (signal.aborted) throw error;
+      throw new PipelineExecutionError({
+        category: 'validation',
+        code:
+          error instanceof EpisodeSelectionError
+            ? error.code
+            : 'EPISODE_SELECTION_FAILED',
+      });
+    }
+  }
+}

@@ -713,3 +713,9 @@ button:disabled {
     margin-bottom: 10px;
   }
 }
+
+.episode-preview {
+  display: block;
+  width: min(100%, 360px);
+  margin-top: 12px;
+}

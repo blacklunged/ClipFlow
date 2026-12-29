@@ -1,3 +1,4 @@
+import { createDefaultLayout } from '../../src/modules/clips/composition/layout.js';
 import { BANNER_CANVAS } from '../../src/modules/clips/composition/banner-settings.js';
 import {
   type NormalizedMediaProbe,
@@ -5,6 +6,9 @@ import {
 } from '../../src/modules/sources/media-probe.js';
 import type {
   CaptionStyleSettings,
+  HighlightSceneView,
+  InsertSettings,
+  TranscriptSegmentView,
   RenderInput,
   UploadRole,
   WorkArtifactView,
@@ -164,3 +168,58 @@ export const MONTAGE_PRESETS: readonly MontagePreset[] = [
     },
   },
 ];
+
+export const EPISODE_MONTAGE_PRESET = {
+  id: 'episode-scenes-v1',
+  title: 'Сериалы и стендап',
+  layout: createDefaultLayout('cover'),
+  captionStyle: MONTAGE_PRESETS[0].captionStyle,
+  defaults: {
+    series: { count: 5, minSeconds: 20, maxSeconds: 60 },
+    standup: { count: 5, minSeconds: 15, maxSeconds: 60 },
+  },
+} as const;
+
+export function episodeMidrollPoint(
+  scene: Pick<HighlightSceneView, 'startMs' | 'endMs'>,
+  cues: readonly TranscriptSegmentView[],
+): number {
+  const { startMs, endMs } = scene;
+  const middle = Math.round((startMs + endMs) / 2);
+  const interior = (endMs - startMs) * 0.15;
+  const points = cues
+    .flatMap(({ startMs, endMs }) => [startMs, endMs])
+    .filter((point) => point > startMs + interior && point < endMs - interior);
+  return points.reduce(
+    (best, point) =>
+      Math.abs(point - middle) < Math.abs(best - middle) ? point : best,
+    points[0] ?? middle,
+  );
+}
+
+export function buildEpisodeMidroll(
+  material: WorkArtifactView,
+  scene: Pick<HighlightSceneView, 'startMs' | 'endMs'>,
+  pointMs: number,
+): InsertSettings {
+  if (
+    !Number.isSafeInteger(pointMs) ||
+    pointMs <= scene.startMs ||
+    pointMs >= scene.endMs
+  )
+    throw new Error('Укажите точку мидролла внутри сцены.');
+  const probe = readProbe(material);
+  const video = primaryVideo(probe);
+  return {
+    artifactId: material.artifact.id,
+    startMs: 0,
+    endMs: requireDuration(
+      Math.min(probe?.durationMs ?? Infinity, video?.durationMs ?? Infinity),
+      material.link.filename,
+    ),
+    punchlineMs: pointMs,
+    leadMs: 0,
+    audio: montageHasAudio(material) ? 'source' : 'silence',
+    captions: 'off',
+  };
+}

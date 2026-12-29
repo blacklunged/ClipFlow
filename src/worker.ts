@@ -1,3 +1,11 @@
+import { ClipyyyEpisodeSelector } from './infrastructure/media/clipyyy-episode-selector.js';
+import { SqlHighlightRepository } from './infrastructure/storage/sql-highlight-repository.js';
+import { SqlHighlightSourceCatalog } from './infrastructure/storage/sql-highlight-source-catalog.js';
+import { HighlightService } from './modules/highlights/service.js';
+import {
+  BackgroundEpisodeSelectionHandler,
+  EpisodeSelectionInputs,
+} from './modules/pipeline/background-episode-selection.js';
 import { ClipyyyAsrAdapter } from './infrastructure/media/clipyyy-asr-adapter.js';
 import { FfmpegAudioExtractor } from './infrastructure/media/ffmpeg-audio-extractor.js';
 import { SqlCaptionWords } from './infrastructure/storage/sql-caption-words.js';
@@ -46,6 +54,7 @@ import {
 import { BackgroundCopyHandler } from './modules/pipeline/background-copy.js';
 import { BackgroundRemoteImportHandler } from './modules/pipeline/background-remote-import.js';
 import { BackgroundRenderHandler } from './modules/pipeline/background-render.js';
+import { EPISODE_SELECTION_STAGE } from './modules/pipeline/step-state.js';
 import { WorkRepository } from './modules/pipeline/work.js';
 import { PipelineWorkerRunner } from './modules/pipeline/worker-runner.js';
 import { LocalAcceptedObjects } from './modules/sources/accepted-object.js';
@@ -229,9 +238,29 @@ const recognition = new BackgroundRecognitionHandler(
   ),
   new SqlTranscriptCache(db),
 );
+const episodeSelection = new BackgroundEpisodeSelectionHandler(
+  db,
+  new EpisodeSelectionInputs(links, transcripts),
+  new ClipyyyEpisodeSelector(
+    process.env,
+    process.env.CLIPFLOW_JOB_DIR ?? '.clipflow/jobs',
+    positiveInteger(
+      process.env.CLIPFLOW_CLIPYYY_TIMEOUT_MS,
+      30 * 60_000,
+      'CLIPFLOW_CLIPYYY_TIMEOUT_MS',
+      24 * 60 * 60_000,
+    ),
+  ),
+  new HighlightService(
+    new SqlHighlightRepository(db),
+    works,
+    new SqlHighlightSourceCatalog(db),
+  ),
+);
 const runner = new PipelineWorkerRunner(db, {
   workerId,
   handlers: {
+    [EPISODE_SELECTION_STAGE]: (context) => episodeSelection.execute(context),
     copy: (context) => copy.execute(context),
     render: (context) => render.execute(context),
     transcribe: (context) => recognition.execute(context),
@@ -241,7 +270,12 @@ const runner = new PipelineWorkerRunner(db, {
   heartbeatIntervalMs,
   pollIntervalMs,
   retryPolicy: ({ operation }) => ({
-    maxAttempts: operation === 'remoteFetch' ? remoteMaxAttempts : 5,
+    maxAttempts:
+      operation === EPISODE_SELECTION_STAGE
+        ? 1
+        : operation === 'remoteFetch'
+          ? remoteMaxAttempts
+          : 5,
     maxDelayMs: 30_000,
     backoff: { kind: 'exponential', initialDelayMs: 500, multiplier: 2 },
   }),

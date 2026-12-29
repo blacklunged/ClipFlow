@@ -85,7 +85,9 @@ services:
   worker:
     <<: *app
     command: [node, dist/worker.js]
-    environment: *app-environment
+    environment:
+      <<: *app-environment
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
     healthcheck:
       test: [CMD-SHELL, 'test -s /run/clipflow/worker.ready']
       interval: 5s

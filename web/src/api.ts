@@ -172,6 +172,14 @@ export interface BackgroundUploadAcceptedView {
   statusUrl: string;
 }
 
+export interface EpisodeSelectionInput extends RenderCaptionReference {
+  sourceArtifactId: string;
+  genre: 'series' | 'standup';
+  count: number;
+  minSeconds: number;
+  maxSeconds: number;
+}
+
 export interface BackgroundRenderAcceptedView {
   runId: string;
   stepId: string;
@@ -1851,6 +1859,21 @@ export class ClipFlowApi {
       'POST',
       input,
       csrfToken,
+    );
+  }
+  queueEpisodeSelection(
+    workId: string,
+    input: EpisodeSelectionInput,
+    csrfToken: string,
+    key: string,
+  ): Promise<BackgroundRenderAcceptedView> {
+    return this.json(
+      `/works/${encodeURIComponent(workId)}/episode-selections`,
+      'POST',
+      input,
+      csrfToken,
+      undefined,
+      { 'Idempotency-Key': key },
     );
   }
   selectClipCandidates(
