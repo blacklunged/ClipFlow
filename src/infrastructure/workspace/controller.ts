@@ -144,7 +144,7 @@ export class WorkspaceRunsController {
   ) {
     const { actorId } = this.session.require(request, true);
     try {
-      return await this.runs.retryScene(actorId, id, operationId);
+      return await this.runs.retryOperation(actorId, id, operationId);
     } catch (error) {
       mapWorkspaceError(error);
     }
