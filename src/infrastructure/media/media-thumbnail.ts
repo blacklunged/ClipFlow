@@ -1,10 +1,10 @@
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { FfmpegExecutor } from '../../infrastructure/media/ffmpeg-executor.js';
-import type { MediaCatalogService } from './media-catalog.js';
-import type { ObjectMaterializer } from './object-materializer.js';
-import type { SourcePreviewService } from './previews/source-preview-service.js';
+import type { MediaCatalogService } from '../../modules/sources/media-catalog.js';
+import type { ObjectMaterializer } from '../../modules/sources/object-materializer.js';
+import type { SourcePreviewService } from '../../modules/sources/previews/source-preview-service.js';
+import type { FfmpegExecutor } from './ffmpeg-executor.js';
 
 const THUMBNAIL_WIDTH = 384;
 const THUMBNAIL_HEIGHT = 216;

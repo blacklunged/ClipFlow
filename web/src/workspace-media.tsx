@@ -48,6 +48,12 @@ function formatDuration(durationMs: number | null): string {
 
 function runStatusLabel(status: string): string {
   const labels: Record<string, string> = {
+    recognizing: 'Распознавание',
+    selecting: 'Отбор сцен',
+    ready: 'Размечен',
+    rendering: 'Рендер',
+    completed: 'Готов',
+    stopped: 'Остановлен',
     pending: 'Ожидает запуска',
     queued: 'В очереди',
     running: 'Идёт разметка',
@@ -442,7 +448,7 @@ export function MediaPage({ api, csrfToken, id, tab }: MediaPageProps) {
   };
   if (id && detail) {
     return (
-      <main className="workspace-panel">
+      <div className="workspace-panel">
         <nav aria-label="Хлебные крошки">
           <a href="/media">Медиатека</a> / {detail.link.filename}
         </nav>
@@ -506,11 +512,11 @@ export function MediaPage({ api, csrfToken, id, tab }: MediaPageProps) {
             </ul>
           )}
         </section>
-      </main>
+      </div>
     );
   }
   return (
-    <main className="workspace-panel">
+    <div className="workspace-panel">
       <div className="workspace-actions">
         <h1>Медиатека</h1>
         <button type="button" onClick={() => setUploadOpen(true)}>
@@ -632,7 +638,7 @@ export function MediaPage({ api, csrfToken, id, tab }: MediaPageProps) {
                 Выбрать
               </label>
               <a
-                href={`/media/${encodeURIComponent(entry.artifact.id)}`}
+                href={`/media${entry.catalogKind === 'material' ? '/materials' : ''}/${encodeURIComponent(entry.artifact.id)}`}
                 className="workspace-media-card-link"
               >
                 <Thumbnail entry={entry} />
@@ -665,11 +671,15 @@ export function MediaPage({ api, csrfToken, id, tab }: MediaPageProps) {
           ))}
         </div>
       )}
-      {selectedIds.length > 0 && (
-        <aside className="workspace-panel" aria-live="polite">
-          Выбрано исходников: {selectedIds.length}
+      {kind === 'source' && selectedIds.length > 0 && (
+        <aside
+          className="workspace-actions workspace-sticky-actions"
+          aria-live="polite"
+        >
+          <span>Выбрано исходников: {selectedIds.length}</span>
           <a
-            href={`/queue/new?workId=${encodeURIComponent(items.find((entry) => selected.has(entry.artifact.id))?.link.workId ?? '')}&sourceArtifactId=${encodeURIComponent(selectedIds[0])}`}
+            className="workspace-button workspace-primary"
+            href={`/queue/new?${selectedIds.map((id) => `sourceArtifactId=${encodeURIComponent(id)}`).join('&')}`}
           >
             Применить пресет
           </a>
@@ -688,7 +698,7 @@ export function MediaPage({ api, csrfToken, id, tab }: MediaPageProps) {
           }}
         />
       )}
-    </main>
+    </div>
   );
 }
 

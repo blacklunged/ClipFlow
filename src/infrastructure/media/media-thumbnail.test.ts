@@ -3,14 +3,14 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import type { FfmpegExecutor } from '../../infrastructure/media/ffmpeg-executor.js';
-import type { MediaCatalogService } from './media-catalog.js';
+import type { MediaCatalogService } from '../../modules/sources/media-catalog.js';
+import type { ObjectMaterializer } from '../../modules/sources/object-materializer.js';
+import type { SourcePreviewService } from '../../modules/sources/previews/source-preview-service.js';
+import type { FfmpegExecutor } from './ffmpeg-executor.js';
 import {
   MediaThumbnailError,
   MediaThumbnailService,
 } from './media-thumbnail.js';
-import type { ObjectMaterializer } from './object-materializer.js';
-import type { SourcePreviewService } from './previews/source-preview-service.js';
 
 test('image thumbnails are downscaled, cached by content and actor scoped', async () => {
   const root = await mkdtemp(join(tmpdir(), 'clipflow-media-thumbnail-test-'));

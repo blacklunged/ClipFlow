@@ -84,6 +84,9 @@ docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d cl
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0028_publication_scheduling.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0029_catalog_presets_batches.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/0030_publication_published_at.sql
+for migration in migrations/003[1-9]_*.sql; do
+  docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < "$migration"
+done
 docker exec "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow -Atqc \
   "SELECT (snapshot->'version'->>'id') || ':' || snapshot_version || ':' || char_length(input_fingerprint::text) FROM clip_versions WHERE id='legacy-a13-version'" \
   | grep -qx 'legacy-a13-version:1:64'
@@ -107,6 +110,9 @@ docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d cl
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0028.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0029.sql
 docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < migrations/verify_0030.sql
+for verification in migrations/verify_003[1-9].sql; do
+  docker exec -i "${project}-postgres-1" psql -v ON_ERROR_STOP=1 -U clipflow -d clipflow < "$verification"
+done
 db_host="$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${project}-postgres-1")"
 minio_host="$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${project}-minio-1")"
 database_url="postgres://clipflow:local-example-only-change-me@${db_host}:5432/clipflow"
@@ -307,6 +313,8 @@ TEST_DATABASE_URL="$database_url" \
   node --test dist/integration/publication-reconciliation.integration.test.js
 TEST_DATABASE_URL="$database_url" \
   node --test dist/integration/catalog-repository.integration.test.js
+TEST_DATABASE_URL="$database_url" \
+  node --test dist/modules/sources/media-catalog.integration.test.js
 TEST_DATABASE_URL="$database_url" \
   TEST_MEDIA_FIXTURE="$fixture_dir/full.mp4" \
   node --test dist/integration/sql-media-intake.integration.test.js
@@ -583,6 +591,7 @@ TEST_API_URL="http://127.0.0.1:${api_port}" \
   TEST_EPISODE_SOURCE="$fixture_dir/insert-base.mp4" \
   TEST_REAL_INSERT_VIDEO="${TEST_REAL_INSERT_VIDEO:-}" \
   TEST_ASR_MODE="${TEST_ASR_MODE:-fake}" \
+  TEST_WORKSPACE=1 \
   node --test dist/integration/api-background-render.integration.test.js
 
 web_port="$((41000 + $$ % 10000))"

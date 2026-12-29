@@ -177,14 +177,20 @@ function NewRun({ api, csrfToken }: { api: ClipFlowApi; csrfToken: string }) {
     listWorkspacePresets(api, signal),
   );
   const [sourceId, setSourceId] = useState(query.get('sourceArtifactId') ?? '');
+  const [batchIds, setBatchIds] = useState(() => {
+    const ids = [...new Set(query.getAll('sourceArtifactId'))];
+    return ids.length > 1 ? ids : [];
+  });
+  const [launched, setLaunched] = useState<Record<string, string>>({});
   const [presetIndex, setPresetIndex] = useState('');
   const [draft, setDraft] = useState<WorkspacePresetDraft>();
   const [style, setStyle] = useState<StyleGroup>('Композиция');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const source = sourceCatalog.data?.find(
-    (entry) => entry.artifact.id === sourceId,
+  const sources = (sourceCatalog.data ?? []).filter(({ artifact }) =>
+    batchIds.length ? batchIds.includes(artifact.id) : artifact.id === sourceId,
   );
+  const remaining = sources.filter(({ artifact }) => !launched[artifact.id]);
   const presets = presetCatalog.data?.presets ?? [];
   const preset = presetIndex === '' ? undefined : presets[Number(presetIndex)];
   const settings = draft?.workspace ?? DEFAULT_WORKSPACE_SETTINGS;
@@ -209,24 +215,39 @@ function NewRun({ api, csrfToken }: { api: ClipFlowApi; csrfToken: string }) {
 
   async function launch(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!source || !preset || !draft || busy) return;
+    if (!remaining.length || !preset || !draft || busy) return;
     setBusy(true);
     setError('');
-    try {
-      const response = await createWorkspaceRun(api, csrfToken, {
-        sourceWorkId: source.link.workId,
-        sourceArtifactId: source.artifact.id,
-        presetWorkId: preset.workId,
-        presetId: preset.snapshot.id,
-        presetVersion: preset.snapshot.version,
-        settings,
-        layers: draft.layers,
-        captions: draft.captions,
-      });
-      window.location.assign(runUrl(response.run.id));
-    } catch (reason) {
-      setError(workspaceError(reason));
+    const failures: string[] = [];
+    let lastId: string | undefined;
+    for (const source of remaining) {
+      try {
+        const response = await createWorkspaceRun(api, csrfToken, {
+          sourceWorkId: source.link.workId,
+          sourceArtifactId: source.artifact.id,
+          presetWorkId: preset.workId,
+          presetId: preset.snapshot.id,
+          presetVersion: preset.snapshot.version,
+          settings,
+          layers: draft.layers,
+          captions: draft.captions,
+        });
+        lastId = response.run.id;
+        setLaunched((items) => ({
+          ...items,
+          [source.artifact.id]: response.run.id,
+        }));
+      } catch (reason) {
+        failures.push(`${source.link.filename} — ${workspaceError(reason)}`);
+      }
+    }
+    if (failures.length) {
+      setError(failures.join(' · '));
       setBusy(false);
+    } else {
+      window.location.assign(
+        sources.length === 1 && lastId ? runUrl(lastId) : '/queue',
+      );
     }
   }
 
@@ -238,21 +259,45 @@ function NewRun({ api, csrfToken }: { api: ClipFlowApi; csrfToken: string }) {
         className="workspace-panel workspace-run-form"
       >
         <fieldset disabled={busy}>
-          <label>
-            Исходник
-            <select
-              required
-              value={sourceId}
-              onChange={(event) => setSourceId(event.target.value)}
-            >
-              <option value="">Выберите исходник</option>
-              {sourceCatalog.data?.map((entry) => (
-                <option key={entry.artifact.id} value={entry.artifact.id}>
-                  {entry.link.filename}
-                </option>
-              ))}
-            </select>
-          </label>
+          {batchIds.length ? (
+            <div>
+              <h2>Исходники для запуска</h2>
+              <ul>
+                {sources.map((entry) => (
+                  <li key={entry.artifact.id}>
+                    {launched[entry.artifact.id] ? (
+                      <a href={runUrl(launched[entry.artifact.id])}>
+                        {entry.link.filename}
+                      </a>
+                    ) : (
+                      entry.link.filename
+                    )}
+                  </li>
+                ))}
+              </ul>
+              {!Object.keys(launched).length && (
+                <button type="button" onClick={() => setBatchIds([])}>
+                  Выбрать один исходник
+                </button>
+              )}
+            </div>
+          ) : (
+            <label>
+              Исходник
+              <select
+                required
+                value={sourceId}
+                onChange={(event) => setSourceId(event.target.value)}
+              >
+                <option value="">Выберите исходник</option>
+                {sourceCatalog.data?.map((entry) => (
+                  <option key={entry.artifact.id} value={entry.artifact.id}>
+                    {entry.link.filename}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           <label>
             Версия пресета
             <select
@@ -378,7 +423,7 @@ function NewRun({ api, csrfToken }: { api: ClipFlowApi; csrfToken: string }) {
           <button
             type="submit"
             className="workspace-primary"
-            disabled={!source || !preset || busy}
+            disabled={!remaining.length || !preset || busy}
           >
             {busy
               ? 'Запускаем…'

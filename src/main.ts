@@ -52,6 +52,11 @@ import {
 } from './contracts/source.js';
 import { sendArtifactBytes } from './infrastructure/http/artifact-bytes.js';
 import { ClipLibraryController } from './infrastructure/http/clip-library-controller.js';
+import {
+  MediaCatalogController,
+  MediaThumbnailController,
+  WorkMediaLinkController,
+} from './infrastructure/http/media-catalog-controller.js';
 import { sendPreviewBytes } from './infrastructure/http/range-stream.js';
 import { HttpsSourceUrlNormalizer } from './infrastructure/http/source-url.js';
 import { WorkspacePresetController } from './infrastructure/http/workspace-preset-controller.js';
@@ -70,6 +75,7 @@ import { FfmpegSilenceDetector } from './infrastructure/media/ffmpeg-silence-det
 import { FfmpegSourcePreview } from './infrastructure/media/ffmpeg-source-preview.js';
 import { FfmpegSourceWindow } from './infrastructure/media/ffmpeg-source-window.js';
 import { FfprobeMediaProbe } from './infrastructure/media/ffprobe-media-probe.js';
+import { MediaThumbnailService } from './infrastructure/media/media-thumbnail.js';
 import { PinnedCaptionFontVerifier } from './infrastructure/media/pinned-caption-font.js';
 import { getDefaultMediaResourceManager } from './infrastructure/process/media-resources.js';
 import {
@@ -183,10 +189,6 @@ import {
 } from './modules/sources/clip-production.js';
 import { MaterializedWorkArtifactRepository } from './modules/sources/materialized-work-artifacts.js';
 import { MediaCatalogService } from './modules/sources/media-catalog.js';
-import {
-  MediaCatalogController,
-  WorkMediaLinkController,
-} from './modules/sources/media-catalog-controller.js';
 import {
   type AcceptedMedia,
   MediaIntake,
@@ -2528,6 +2530,7 @@ async function bootstrap(): Promise<void> {
     remoteConfig.credentialTtlMs,
   );
   const exchange = new WorkExchange(works, artifacts);
+  const mediaCatalog = new MediaCatalogService(db);
   @Module({
     controllers: [
       HealthController,
@@ -2538,6 +2541,7 @@ async function bootstrap(): Promise<void> {
       WorkspacePresetController,
       WorkspacePublishingController,
       MediaCatalogController,
+      MediaThumbnailController,
       WorkMediaLinkController,
       ClipLibraryController,
       PreviewController,
@@ -2547,7 +2551,16 @@ async function bootstrap(): Promise<void> {
     providers: [
       { provide: 'DATABASE', useValue: db },
       { provide: 'SESSION', useValue: session },
-      { provide: 'MEDIA_CATALOG', useValue: new MediaCatalogService(db) },
+      { provide: 'MEDIA_CATALOG', useValue: mediaCatalog },
+      {
+        provide: 'MEDIA_THUMBNAILS',
+        useValue: new MediaThumbnailService(
+          mediaCatalog,
+          artifactStorage.materializer,
+          previews,
+          executor,
+        ),
+      },
       {
         provide: 'WORKSPACE_PUBLISHING',
         useValue: new SqlWorkspacePublishing(db),

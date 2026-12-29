@@ -13,18 +13,18 @@ import {
   Req,
   Res,
 } from '@nestjs/common';
-import type { OperatorSession } from '../access/session.js';
+import type { OperatorSession } from '../../modules/access/session.js';
 import {
   type MaterialRole,
   MediaCatalogError,
   type MediaCatalogKind,
   type MediaCatalogService,
-} from './media-catalog.js';
+} from '../../modules/sources/media-catalog.js';
+import type { MediaRole } from '../../modules/sources/work-artifacts.js';
 import {
   MediaThumbnailError,
   type MediaThumbnailService,
-} from './media-thumbnail.js';
-import type { MediaRole } from './work-artifacts.js';
+} from '../media/media-thumbnail.js';
 
 const kinds = new Set<MediaCatalogKind>(['source', 'material']);
 const materialRoles = new Set<MaterialRole>([

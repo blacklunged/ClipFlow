@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { runBoundedProcess } from '../infrastructure/process/bounded-process.js';
+import type { RenderPreset } from '../modules/catalog/render-preset.js';
+import { DEFAULT_WORKSPACE_SETTINGS } from '../modules/catalog/workspace-preset-settings.js';
 import type { BannerSettings } from '../modules/clips/composition/banner-settings.js';
 import type { InsertSettings } from '../modules/clips/composition/insert-settings.js';
 import type { InsertSpan } from '../modules/clips/composition/insert-timing.js';
@@ -1980,4 +1982,329 @@ test('episode selection saves scenes and framing for portrait renders with or wi
     );
     assert.equal(Boolean(rendered.link.metadata.insertion), withMidroll);
   }
+});
+
+test('workspace keeps a preset, renders two scenes, and retains publication history after MP4 removal', {
+  skip:
+    !base ||
+    !token ||
+    !process.env.TEST_EPISODE_SOURCE ||
+    !process.env.TEST_WORKSPACE,
+  timeout: 180_000,
+}, async () => {
+  const session = await login();
+
+  async function api<T>(
+    url: string,
+    method: 'GET' | 'POST' | 'PATCH' | 'DELETE' = 'GET',
+    body?: unknown,
+    expected = method === 'POST' ? 201 : 200,
+  ) {
+    const response = await fetch(`${base}/api/v1${url}`, {
+      method,
+      headers: method === 'GET' ? session.cookieHeaders : session.jsonHeaders,
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    await expectStatus(response, expected, `${method} ${url}`);
+    return (await response.json()) as T;
+  }
+
+  type Scene = {
+    id: string;
+    startMs: number;
+    endMs: number;
+    errorCode: string | null;
+    status: string;
+    artifactId: string | null;
+    versionId: string | null;
+  };
+  type WorkspaceRun = {
+    run: { id: string; status: string };
+    presetSnapshot: { version: number };
+    settings: { workspace: { autoRender: boolean } };
+    scenes: Scene[];
+  };
+
+  const work = await api<{ id: string }>('/works', 'POST', {
+    title: 'Выпуск для фронтенда',
+  });
+  const sourceBytes = await readFile(process.env.TEST_EPISODE_SOURCE as string);
+  const sourceId = await upload(
+    session,
+    work.id,
+    sourceBytes,
+    'workspace-episode.mp4',
+  );
+  const materialsWork = await api<{ id: string }>('/works', 'POST', {
+    title: 'Материалы для фронтенда',
+  });
+  const imageBytes = await readFile(process.env.TEST_BANNER_FIXTURE as string);
+  const imageId = await upload(
+    session,
+    materialsWork.id,
+    imageBytes,
+    'workspace-background.png',
+    'image',
+  );
+  const insertBytes = await readFile(
+    process.env.TEST_SILENT_INSERT_FIXTURE as string,
+  );
+  const insertId = await upload(
+    session,
+    materialsWork.id,
+    insertBytes,
+    'workspace-insert.mp4',
+  );
+
+  await api(`/works/${materialsWork.id}/media/${imageId}/link`, 'POST', {
+    role: 'image',
+    catalogKind: 'material',
+    materialRole: 'background',
+  });
+  const sources =
+    await api<Array<{ artifact: { id: string }; thumbnailUrl: string }>>(
+      '/media?kind=source',
+    );
+  const entry = sources.find(({ artifact }) => artifact.id === sourceId);
+  assert.ok(entry);
+  const thumbnail = await fetch(`${base}${entry.thumbnailUrl}`, {
+    headers: session.cookieHeaders,
+  });
+  await expectStatus(thumbnail, 200, 'source thumbnail');
+  assert.match(thumbnail.headers.get('Content-Type') ?? '', /^image\/jpeg/);
+  assert.ok(
+    (await thumbnail.arrayBuffer()).byteLength < sourceBytes.byteLength,
+  );
+  await expectStatus(
+    await fetch(`${base}${entry.thumbnailUrl}`),
+    401,
+    'thumbnail authorization',
+  );
+
+  const transcript = await api<{ id: string; revision: number }>(
+    `/works/${work.id}/transcripts/import`,
+    'POST',
+    {
+      format: 'srt',
+      timeBase: 'source',
+      audioArtifactId: sourceId,
+      content:
+        '1\n00:00:01,000 --> 00:00:03,000\nПервая сцена.\n\n2\n00:00:05,000 --> 00:00:08,000\nКонец первой сцены.\n\n3\n00:02:00,000 --> 00:02:02,000\nВторая сцена.\n\n4\n00:02:04,000 --> 00:02:08,000\nДругой финал.\n',
+    },
+  );
+  type SavedPreset = {
+    workId: string;
+    snapshot: { id: string; version: number };
+  };
+  const draft: Omit<RenderPreset, 'version'> = {
+    id: 'workspace-episode-test',
+    processingPresetId: 'series-story-scene-v1',
+    processingPresetVersion: 1,
+    renderProfile: 'vertical-1080-v1',
+    layers: [
+      {
+        role: 'background',
+        artifactId: imageId,
+        sha256: createHash('sha256').update(imageBytes).digest('hex'),
+        startMs: null,
+        endMs: null,
+      },
+    ],
+    captions: { enabled: false, styleId: null },
+    audioMix: null,
+    workspace: {
+      ...DEFAULT_WORKSPACE_SETTINGS,
+      title: 'Тест нового пресета',
+      sceneCount: 2,
+      minDurationMs: 5000,
+      maxDurationMs: 10000,
+      layout: { ...DEFAULT_WORKSPACE_SETTINGS.layout, kind: 'circle' },
+    },
+  };
+  const first = await api<SavedPreset>('/workspace/presets', 'POST', {
+    preset: draft,
+  });
+  const input = {
+    sourceWorkId: work.id,
+    sourceArtifactId: sourceId,
+    presetWorkId: first.workId,
+    presetId: first.snapshot.id,
+    presetVersion: first.snapshot.version,
+    transcript: { transcriptId: transcript.id, revision: transcript.revision },
+  };
+  const initial = await api<WorkspaceRun>('/workspace/runs', 'POST', input);
+  const runUrl = `/workspace/runs/${initial.run.id}`;
+
+  async function waitForWorkspace(
+    url: string,
+    desired: string,
+    permitFailure = false,
+  ) {
+    const deadline = Date.now() + 85_000;
+    while (Date.now() < deadline) {
+      const current = await api<WorkspaceRun>(url);
+      if (current.run.status === desired) return current;
+      if (!permitFailure)
+        assert.notEqual(current.run.status, 'failed', JSON.stringify(current));
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    }
+    throw new Error(`Timed out waiting for ${desired} at ${url}`);
+  }
+  const marked = await waitForWorkspace(runUrl, 'ready');
+  assert.deepEqual(
+    marked.scenes.map(({ startMs, endMs }) => [startMs, endMs]),
+    [
+      [1000, 8000],
+      [120000, 128000],
+    ],
+  );
+  const next = await api<SavedPreset>('/workspace/presets', 'POST', {
+    workId: first.workId,
+    preset: { ...draft, workspace: { ...draft.workspace, autoRender: true } },
+  });
+  assert.equal(next.snapshot.version, first.snapshot.version + 1);
+  const reopened = await api<WorkspaceRun>(runUrl);
+  assert.equal(reopened.presetSnapshot.version, first.snapshot.version);
+  assert.equal(reopened.settings.workspace.autoRender, false);
+
+  const [firstScene, secondScene] = marked.scenes;
+  const insertion = {
+    role: 'insert',
+    artifactId: insertId,
+    sha256: createHash('sha256').update(insertBytes).digest('hex'),
+    startMs: 0,
+    endMs: 400,
+  };
+  await api(`${runUrl}/scenes`, 'PATCH', {
+    scenes: [
+      {
+        id: secondScene.id,
+        overrides: {
+          settings: { insertAtMs: 3000 },
+          layers: [...draft.layers, insertion],
+        },
+      },
+    ],
+  });
+  const preview = await api<{ runId: string; stepId: string }>(
+    `${runUrl}/previews`,
+    'POST',
+    { sceneId: secondScene.id },
+  );
+  let previewArtifactId: string | undefined;
+  for (let attempt = 0; attempt < 120; attempt += 1) {
+    const render = await api<{
+      status: string;
+      steps: Array<{
+        acceptedResultRef?: { id: string };
+        latestAttempt?: { failureCode: string };
+      }>;
+    }>(`/runs/${preview.runId}`);
+    assert.notEqual(
+      render.status,
+      'failed',
+      render.steps[0]?.latestAttempt?.failureCode,
+    );
+    previewArtifactId = render.steps[0]?.acceptedResultRef?.id;
+    if (render.status === 'succeeded') break;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  assert.ok(previewArtifactId);
+  const previewFile = await fetch(
+    `${base}/api/v1/artifacts/${previewArtifactId}/content`,
+    {
+      headers: { ...session.cookieHeaders, Range: 'bytes=0-63' },
+    },
+  );
+  await expectStatus(previewFile, 206, 'preview partial playback');
+  assert.equal((await previewFile.arrayBuffer()).byteLength, 64);
+
+  await api(`${runUrl}/renders`, 'POST', {
+    sceneIds: [firstScene.id, secondScene.id],
+  });
+  const complete = await waitForWorkspace(runUrl, 'completed');
+  assert.ok(
+    complete.scenes.every(
+      ({ versionId, artifactId }) => versionId && artifactId,
+    ),
+  );
+  const [clip] = complete.scenes;
+  assert.ok(clip.versionId && clip.artifactId);
+  const versionPath = `/publishing/clip-versions/${clip.versionId}`;
+  const version = await api<{ version: { id: string; sha256: string } }>(
+    versionPath,
+  );
+  const approved = await api<{ sha256: string }>(
+    `${versionPath}/review`,
+    'POST',
+    { decision: 'approved' },
+  );
+  assert.equal(approved.sha256, version.version.sha256);
+  const file = await fetch(`${base}/api/v1${versionPath}/content?download=1`, {
+    headers: session.cookieHeaders,
+  });
+  await expectStatus(file, 200, 'download approved clip');
+  assert.equal(
+    createHash('sha256')
+      .update(Buffer.from(await file.arrayBuffer()))
+      .digest('hex'),
+    approved.sha256,
+  );
+
+  const channel = await api<{ id: string }>('/publishing/channels', 'POST', {
+    displayName: 'Канал стендовой проверки',
+    externalChannelId: 'UC0000000000000000000000',
+  });
+  await api(`/publishing/channels/${channel.id}`, 'PATCH', {
+    currentCampaign: 'Кампания стендовой проверки',
+    channelUrl: null,
+  });
+  const publication = await api<{ id: string }>(
+    '/publishing/publications',
+    'POST',
+    {
+      versionId: clip.versionId,
+      accountId: channel.id,
+      publishedUrl: 'https://example.test/clipflow-manual-publication',
+      publishedAt: new Date().toISOString(),
+    },
+  );
+  const removed = await api<{ status: string }>(
+    `${versionPath}/media`,
+    'DELETE',
+  );
+  assert.equal(removed.status, 'deleted');
+  await expectStatus(
+    await fetch(`${base}/api/v1${versionPath}/content`, {
+      headers: session.cookieHeaders,
+    }),
+    404,
+    'removed version cannot be downloaded',
+  );
+  const history = await api<
+    Array<{
+      id: string;
+      campaign: string;
+      mediaRemoved: boolean;
+      publishedUrl: string;
+    }>
+  >(`/publishing/publications?accountId=${encodeURIComponent(channel.id)}`);
+  const savedPublication = history.find(({ id }) => id === publication.id);
+  assert.equal(
+    savedPublication?.publishedUrl,
+    'https://example.test/clipflow-manual-publication',
+  );
+  assert.equal(savedPublication?.campaign, 'Кампания стендовой проверки');
+  assert.equal(savedPublication?.mediaRemoved, true);
+
+  const automatic = await api<WorkspaceRun>('/workspace/runs', 'POST', {
+    ...input,
+    presetVersion: next.snapshot.version,
+  });
+  const autoComplete = await waitForWorkspace(
+    `/workspace/runs/${automatic.run.id}`,
+    'completed',
+  );
+  assert.equal(autoComplete.scenes.length, 2);
+  assert.ok(autoComplete.scenes.every(({ versionId }) => versionId));
 });
