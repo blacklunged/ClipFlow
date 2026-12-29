@@ -129,7 +129,7 @@ function formatDb(value: number): string {
 }
 
 function linearGainFromDb(db: number): number {
-  return Number(Math.pow(10, db / 20).toFixed(6));
+  return Number((10 ** (db / 20)).toFixed(6));
 }
 
 // The requested reduction is realized through the compressor ratio. A stronger

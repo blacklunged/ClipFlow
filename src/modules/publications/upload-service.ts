@@ -136,7 +136,7 @@ export class PublicationUploadService {
       accessToken = await this.accessTokens.ensureAccessToken(
         publication.accountId,
       );
-    } catch (error) {
+    } catch {
       return this.failAttempt(
         publication,
         attempt,

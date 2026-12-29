@@ -72,7 +72,8 @@ describe('GoogleYouTubeUploadProvider', () => {
     assert.equal(outcome.videoId, 'vid-1');
 
     assert.equal(calls.length, 2);
-    const sessionCall = calls[0]!;
+    const sessionCall = calls[0];
+    assert.ok(sessionCall);
     assert.match(sessionCall.url, /uploadType=resumable/);
     assert.match(sessionCall.url, /part=snippet%2Cstatus/);
     const headers = sessionCall.init.headers as Record<string, string>;
@@ -85,7 +86,8 @@ describe('GoogleYouTubeUploadProvider', () => {
     assert.equal(body.snippet.title, 'Pilot clip');
     assert.equal(body.status.selfDeclaredMadeForKids, false);
 
-    const uploadCall = calls[1]!;
+    const uploadCall = calls[1];
+    assert.ok(uploadCall);
     assert.equal(uploadCall.init.method, 'PUT');
     assert.equal(uploadCall.url, 'https://upload.example/session-1');
     assert.equal(
@@ -129,8 +131,10 @@ describe('GoogleYouTubeUploadProvider', () => {
     });
     assert.equal(outcome.kind, 'inserted');
     assert.equal(calls.length, 1);
+    const resumeCall = calls[0];
+    assert.ok(resumeCall);
     assert.equal(
-      (calls[0]!.init.headers as Record<string, string>)['Content-Range'],
+      (resumeCall.init.headers as Record<string, string>)['Content-Range'],
       'bytes 2-3/4',
     );
   });
