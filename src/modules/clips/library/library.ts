@@ -497,7 +497,7 @@ function normalizeProfile(value: unknown): string | null {
 function normalizeProvenance(value: unknown): ClipProvenance {
   if (!isRecord(value) || typeof value.kind !== 'string')
     throw new LibraryError('INVALID_REGISTRATION');
-  if (!['external', 'render', 'clipyyy'].includes(value.kind))
+  if (!['external', 'render', 'clipyyy', 'direct'].includes(value.kind))
     throw new LibraryError('INVALID_REGISTRATION');
   if (value.kind !== 'external') return { kind: value.kind };
   return {

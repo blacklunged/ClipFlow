@@ -112,6 +112,10 @@ import {
   WorkRenderService,
 } from './modules/clips/render/work-render.js';
 import {
+  DirectClipError,
+  DirectClipService,
+} from './modules/clips/direct/direct-clip.js';
+import {
   type HighlightFrameContext,
   type HighlightFrameDirection,
   HighlightFrameError,
@@ -480,6 +484,16 @@ function mapDomainError(error: unknown): never {
     if (error.code === 'CLIP_ENGINE_FAILED')
       throw new BadGatewayException('clipyyy failed to produce a clip');
     throw new BadRequestException(error.code);
+  }
+  if (error instanceof DirectClipError) {
+    const payload =
+      error.findings.length > 0
+        ? { code: error.code, findings: error.findings }
+        : { code: error.code };
+    if (error.code === 'NOT_FOUND') throw new NotFoundException(payload);
+    if (error.code === 'REGISTRATION_CONFLICT')
+      throw new ConflictException(payload);
+    throw new UnprocessableEntityException(payload);
   }
   if (error instanceof ClipEngineError) {
     if (error.code === 'FORBIDDEN_MODEL')
@@ -858,6 +872,7 @@ class WorksController {
     @Inject('LINKS') private readonly links: SqlWorkArtifactRepository,
     @Inject('UPLOADS') private readonly uploads: ChunkedUploadService,
     @Inject('CLIPS') private readonly clips: ClipProductionService,
+    @Inject('DIRECT_CLIPS') private readonly directClips: DirectClipService,
     @Inject('RENDERS') private readonly renders: WorkRenderService,
     @Inject('BANNER_FRAMES') private readonly bannerFrames: BannerFrameService,
     @Inject('COPY') private readonly copy: BackgroundCopyService,
@@ -1798,6 +1813,34 @@ class WorksController {
       mapDomainError(error);
     }
   }
+
+  @Post(':id/direct-clips')
+  async createDirectClip(
+    @Req() request: IncomingMessage,
+    @Param('id') id: string,
+    @Body() body: { artifactId?: unknown; clipId?: unknown },
+  ) {
+    const { actorId } = this.session.require(request, true);
+    if (!body || typeof body.artifactId !== 'string' || !body.artifactId.trim())
+      throw new BadRequestException('artifactId required');
+    if (
+      body.clipId !== undefined &&
+      (typeof body.clipId !== 'string' || !body.clipId.trim())
+    )
+      throw new BadRequestException('clipId must be a non-empty string');
+    try {
+      return await this.directClips.register({
+        workId: id,
+        actorId,
+        artifactId: body.artifactId.trim(),
+        ...(typeof body.clipId === 'string'
+          ? { clipId: body.clipId.trim() }
+          : {}),
+      });
+    } catch (error) {
+      mapDomainError(error);
+    }
+  }
 }
 
 @Controller('api/v1/works')
@@ -2257,6 +2300,7 @@ async function bootstrap(): Promise<void> {
     new FfmpegSilenceDetector(executor, { timeoutMs: ffmpegTimeoutMs }),
   );
   const library = new ClipLibrary(db, links, checker, renderResources.run);
+  const directClips = new DirectClipService(links, library, probe);
   const renders = new WorkRenderService(
     new FfmpegClipRenderer(executor, probe),
     checker,
@@ -2371,6 +2415,7 @@ async function bootstrap(): Promise<void> {
       },
       { provide: 'LIBRARY', useValue: library },
       { provide: 'CLIPS', useValue: clips },
+      { provide: 'DIRECT_CLIPS', useValue: directClips },
       { provide: 'RENDERS', useValue: renders },
       { provide: 'BANNER_FRAMES', useValue: bannerFrames },
       { provide: 'RUNS', useValue: runs },

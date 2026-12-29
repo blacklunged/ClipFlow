@@ -80,6 +80,8 @@ describe('direct pass-through profile', () => {
     assert.deepEqual(result.observed, {
       formatName: 'mov,mp4,m4a,3gp,3g2,mj2',
       durationMs: 30_000,
+      videoDurationMs: 30_000,
+      audioDurationMs: 30_000,
       sizeBytes: 5_000_000,
       videoCodec: 'h264',
       audioCodec: 'aac',

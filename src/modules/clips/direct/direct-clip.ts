@@ -60,10 +60,8 @@ function qualityReport(result: PassThroughResult): Mp4QualityReport {
     observed: {
       formatName: result.observed.formatName,
       durationMs: result.observed.durationMs,
-      videoDurationMs: result.observed.durationMs,
-      audioDurationMs: result.observed.hasAudio
-        ? result.observed.durationMs
-        : null,
+      videoDurationMs: result.observed.videoDurationMs,
+      audioDurationMs: result.observed.audioDurationMs,
       hasVideo: result.observed.videoCodec !== null,
       hasAudio: result.observed.hasAudio,
       videoCodec: result.observed.videoCodec,
@@ -128,10 +126,7 @@ export class DirectClipService {
         sizeBytes: source.artifact.sizeBytes,
         clipId: input.clipId,
         provenance: {
-          kind: 'direct-pass-through',
-          author: input.actorId,
-          source: source.link.origin,
-          profile: DIRECT_PASS_THROUGH_PROFILE_ID,
+          kind: 'direct',
         },
         quality: qualityReport(compatibility),
         snapshot: {
@@ -142,7 +137,13 @@ export class DirectClipService {
             durationMs: compatibility.observed.durationMs,
             profile: DIRECT_PASS_THROUGH_PROFILE_ID,
           },
-          inputs: [],
+          inputs: [
+            {
+              artifactId: source.artifact.id,
+              sha256: source.artifact.sha256,
+              sizeBytes: source.artifact.sizeBytes,
+            },
+          ],
           captions: null,
         },
       });

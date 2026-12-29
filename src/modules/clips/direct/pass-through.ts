@@ -20,6 +20,8 @@ export interface PassThroughFinding {
 export interface PassThroughObserved {
   readonly formatName: string | null;
   readonly durationMs: number | null;
+  readonly videoDurationMs: number | null;
+  readonly audioDurationMs: number | null;
   readonly sizeBytes: number | null;
   readonly videoCodec: string | null;
   readonly audioCodec: string | null;
@@ -194,6 +196,8 @@ export function inspectPassThrough(
     observed: {
       formatName: probe.formatName,
       durationMs: probe.durationMs,
+      videoDurationMs: video?.durationMs ?? null,
+      audioDurationMs: audio.length === 1 ? audio[0].durationMs : null,
       sizeBytes: probe.sizeBytes,
       videoCodec,
       audioCodec,
