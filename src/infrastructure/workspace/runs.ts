@@ -301,7 +301,7 @@ export class WorkspaceRunsService {
             ]
           : []),
         ...scenes
-          .filter((scene) => scene.renderRunId)
+          .filter((scene) => scene.renderRunId || scene.status === 'failed')
           .map((scene) => ({
             operationId: scene.id,
             kind: 'render',
@@ -397,6 +397,16 @@ export class WorkspaceRunsService {
     }
 
     await this.linkMaterials(actorId, sourceWorkId, layers);
+    if (preset.audioMix?.music) {
+      await this.mediaCatalog.linkToWork({
+        actorId,
+        workId: sourceWorkId,
+        artifactId: preset.audioMix.music.artifactId,
+        role: 'audio',
+        catalogKind: 'material',
+        materialRole: 'audio',
+      });
+    }
 
     const selectionRequestKey = direct ? null : undefined;
     const run = await this.repository.create({
@@ -674,7 +684,10 @@ export class WorkspaceRunsService {
   async renderSelected(actorId: string, runId: string, sceneIds?: unknown) {
     const detail = await this.repository.detail(runId, actorId);
     if (!detail) throw new WorkspaceRunError('NOT_FOUND');
-    if (detail.run.status === 'selecting')
+    if (
+      detail.run.status === 'selecting' ||
+      detail.run.status === 'recognizing'
+    )
       throw new WorkspaceRunError('SCENES_NOT_READY');
     const selectedIds =
       sceneIds === undefined
@@ -701,7 +714,10 @@ export class WorkspaceRunsService {
         });
         continue;
       }
-      if (scene.status === 'queued' || scene.status === 'rendering') {
+      if (
+        (scene.status === 'queued' && scene.renderRunId) ||
+        scene.status === 'rendering'
+      ) {
         results.push({
           sceneId,
           status: scene.status,
@@ -709,21 +725,31 @@ export class WorkspaceRunsService {
         });
         continue;
       }
-      results.push(
-        direct
-          ? await this.registerDirectScene(
-              actorId,
-              detail.run,
-              scene,
-              scene.status === 'failed',
-            )
-          : await this.enqueueScene(
-              actorId,
-              detail.run,
-              scene,
-              scene.status === 'failed',
-            ),
-      );
+      try {
+        results.push(
+          direct
+            ? await this.registerDirectScene(
+                actorId,
+                detail.run,
+                scene,
+                scene.status === 'failed',
+              )
+            : await this.enqueueScene(
+                actorId,
+                detail.run,
+                scene,
+                scene.status === 'failed',
+              ),
+        );
+      } catch (error) {
+        const failed = await this.repository.scene(runId, actorId, sceneId);
+        if (failed?.status !== 'failed') throw error;
+        results.push({
+          sceneId,
+          status: 'failed',
+          errorCode: failed.errorCode,
+        });
+      }
     }
     return { runId, items: results };
   }
@@ -831,6 +857,7 @@ export class WorkspaceRunsService {
                   ? ('audio' as const)
                   : ('video' as const),
             durationMs: probe?.durationMs ?? null,
+            sha256: artifact.sha256,
             hasAudio: Boolean(
               probe?.streams?.some((stream) => stream.kind === 'audio'),
             ),
@@ -860,7 +887,14 @@ export class WorkspaceRunsService {
           ? { captionStyle: previewCaptionStyle }
           : {}),
         ...previewOptions,
-        idempotencyKey: `workspace-preview:${runId}:${sceneId}:${hash({ settings: override, scene })}`,
+        idempotencyKey: `workspace-preview-${hash({
+          runId,
+          sceneId,
+          settings: override,
+          startMs: scene.startMs,
+          endMs: scene.endMs,
+          transcript,
+        })}`,
       },
       { workspacePreview: true },
     );
@@ -931,74 +965,92 @@ export class WorkspaceRunsService {
       retry,
     );
     if (!reservation) throw new WorkspaceRunError('SCENE_NOT_RENDERABLE');
-    const snapshot = this.snapshot(run);
-    const runSettings = settingsFrom(run.settings);
-    const override = this.resolveOverrides(
-      snapshot.preset,
-      runSettings,
-      scene.overrides,
-    );
-    const effectivePreset: RenderPreset = {
-      ...snapshot.preset,
-      layers: override.layers,
-      workspace: override.workspace,
-      captions: override.captions,
-    };
-    const links = await this.artifacts.list(run.sourceWorkId, actorId);
-    const materials = new Map(
-      links.map(({ artifact, link }) => {
-        const probe = link.metadata.probe as
-          | { durationMs?: number; streams?: readonly { kind?: string }[] }
-          | undefined;
-        return [
-          artifact.id,
-          {
-            kind:
-              link.role === 'image'
-                ? ('image' as const)
-                : link.role === 'audio'
-                  ? ('audio' as const)
-                  : ('video' as const),
-            durationMs: probe?.durationMs ?? null,
-            hasAudio: Boolean(
-              probe?.streams?.some((stream) => stream.kind === 'audio'),
-            ),
-            mediaType: artifact.mediaType ?? null,
-          },
-        ] as const;
-      }),
-    );
-    const options = workspaceRenderOptions(
-      effectivePreset,
-      materials,
-      reservation,
-    );
-    const { captionStyle: renderCaptionStyle, ...renderOptions } = options;
-    const processing = run.processingSnapshot;
-    const transcript = processing.transcript as
-      | { transcriptId: string; revision: number }
-      | null
-      | undefined;
-    const renderBody = {
-      sourceArtifactId: run.sourceArtifactId,
-      startMs: reservation.startMs,
-      endMs: reservation.endMs,
-      profile: effectivePreset.renderProfile,
-      ...(effectivePreset.captions.enabled && transcript
-        ? { captions: transcript }
-        : {}),
-      ...(renderCaptionStyle && transcript
-        ? { captionStyle: renderCaptionStyle }
-        : {}),
-      ...renderOptions,
-      idempotencyKey: `workspace:${run.id}:${reservation.id}:${reservation.renderGeneration}:${hash({ settings: override, scene: reservation })}`,
-    };
-    const accepted = await this.backgroundRenders.enqueue(
-      run.sourceWorkId,
-      actorId,
-      renderBody,
-      { workspaceRunId: run.id, workspaceRunSceneId: reservation.id },
-    );
+    let accepted: Awaited<ReturnType<BackgroundRenderService['enqueue']>>;
+    try {
+      const snapshot = this.snapshot(run);
+      const runSettings = settingsFrom(run.settings);
+      const override = this.resolveOverrides(
+        snapshot.preset,
+        runSettings,
+        scene.overrides,
+      );
+      const effectivePreset: RenderPreset = {
+        ...snapshot.preset,
+        layers: override.layers,
+        workspace: override.workspace,
+        captions: override.captions,
+      };
+      const links = await this.artifacts.list(run.sourceWorkId, actorId);
+      const materials = new Map(
+        links.map(({ artifact, link }) => {
+          const probe = link.metadata.probe as
+            | { durationMs?: number; streams?: readonly { kind?: string }[] }
+            | undefined;
+          return [
+            artifact.id,
+            {
+              kind:
+                link.role === 'image'
+                  ? ('image' as const)
+                  : link.role === 'audio'
+                    ? ('audio' as const)
+                    : ('video' as const),
+              durationMs: probe?.durationMs ?? null,
+              sha256: artifact.sha256,
+              hasAudio: Boolean(
+                probe?.streams?.some((stream) => stream.kind === 'audio'),
+              ),
+              mediaType: artifact.mediaType ?? null,
+            },
+          ] as const;
+        }),
+      );
+      const options = workspaceRenderOptions(
+        effectivePreset,
+        materials,
+        reservation,
+      );
+      const { captionStyle: renderCaptionStyle, ...renderOptions } = options;
+      const processing = run.processingSnapshot;
+      const transcript = processing.transcript as
+        | { transcriptId: string; revision: number }
+        | null
+        | undefined;
+      const renderBody = {
+        sourceArtifactId: run.sourceArtifactId,
+        startMs: reservation.startMs,
+        endMs: reservation.endMs,
+        profile: effectivePreset.renderProfile,
+        ...(effectivePreset.captions.enabled && transcript
+          ? { captions: transcript }
+          : {}),
+        ...(renderCaptionStyle && transcript
+          ? { captionStyle: renderCaptionStyle }
+          : {}),
+        ...renderOptions,
+        idempotencyKey: `workspace-render-${hash({
+          runId: run.id,
+          sceneId: reservation.id,
+          generation: reservation.renderGeneration,
+          settings: override,
+          startMs: reservation.startMs,
+          endMs: reservation.endMs,
+        })}`,
+      };
+      accepted = await this.backgroundRenders.enqueue(
+        run.sourceWorkId,
+        actorId,
+        renderBody,
+        { workspaceRunId: run.id, workspaceRunSceneId: reservation.id },
+      );
+    } catch (error) {
+      const code =
+        error instanceof Error
+          ? error.message.slice(0, 120)
+          : 'WORKSPACE_RENDER_ENQUEUE_FAILED';
+      await this.repository.failScene(run.id, reservation.id, code);
+      throw error;
+    }
     await this.repository.attachRenderRun(
       run.id,
       reservation.id,

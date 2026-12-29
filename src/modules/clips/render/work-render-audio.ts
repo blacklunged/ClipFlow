@@ -1,7 +1,5 @@
 import { mkdtemp, rename, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import type { AudioMixExecutor } from '../../../infrastructure/media/audio-mix-executor.js';
-import type { FfmpegExecutor } from '../../../infrastructure/media/ffmpeg-executor.js';
 import type { AudioMixSpec } from '../../catalog/audio-mix.js';
 
 export interface WorkRenderAudioInput {
@@ -11,6 +9,23 @@ export interface WorkRenderAudioInput {
   spec: AudioMixSpec;
   durationMs: number;
   signal?: AbortSignal;
+}
+
+interface AudioMixer {
+  execute(input: {
+    source: { inputPath: string; startMs: number; endMs: number };
+    outputPath: string;
+    spec: AudioMixSpec;
+    musicPath?: string;
+    signal?: AbortSignal;
+  }): Promise<{ passed: boolean }>;
+}
+
+interface VideoMuxer {
+  run(
+    args: readonly string[],
+    options: { timeoutMs: number; resourcePath: string; signal?: AbortSignal },
+  ): Promise<unknown>;
 }
 
 export class WorkRenderAudioError extends Error {
@@ -25,8 +40,8 @@ export class WorkRenderAudioError extends Error {
 /** Applies the supported mix to rendered audio, then copies the H.264 video stream. */
 export class WorkRenderAudioMixer {
   constructor(
-    private readonly audioMix: Pick<AudioMixExecutor, 'execute'>,
-    private readonly ffmpeg: Pick<FfmpegExecutor, 'run'>,
+    private readonly audioMix: AudioMixer,
+    private readonly ffmpeg: VideoMuxer,
   ) {}
 
   async apply(input: WorkRenderAudioInput): Promise<void> {

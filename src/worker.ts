@@ -32,6 +32,7 @@ import {
 import { SourceHttpClient } from './infrastructure/http/source-http-client.js';
 import { SourceNetworkPolicy } from './infrastructure/http/source-network-policy.js';
 import { HttpsSourceUrlNormalizer } from './infrastructure/http/source-url.js';
+import { AudioMixExecutor } from './infrastructure/media/audio-mix-executor.js';
 import { FfmpegClipRenderer } from './infrastructure/media/ffmpeg-clip-renderer.js';
 import { FfmpegDecoder } from './infrastructure/media/ffmpeg-decoder.js';
 import { FfmpegExecutor } from './infrastructure/media/ffmpeg-executor.js';
@@ -60,6 +61,7 @@ import {
   type WorkRenderResources,
   WorkRenderService,
 } from './modules/clips/render/work-render.js';
+import { WorkRenderAudioMixer } from './modules/clips/render/work-render-audio.js';
 import { BackgroundCopyHandler } from './modules/pipeline/background-copy.js';
 import { BackgroundEpisodeSelectionService } from './modules/pipeline/background-episode-selection.js';
 import { BackgroundRemoteImportHandler } from './modules/pipeline/background-remote-import.js';
@@ -247,6 +249,10 @@ const renders = new WorkRenderService(
   transcripts,
   library,
   new PinnedCaptionFontVerifier(),
+  new WorkRenderAudioMixer(
+    new AudioMixExecutor(executor, probe, mediaResources),
+    executor,
+  ),
 );
 const copy = new BackgroundCopyHandler(db, uploads);
 const pipelineRuns = new PipelineRunService(db);

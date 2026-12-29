@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { Sql, TransactionSql } from 'postgres';
+import { validateAudioMixSpec } from '../catalog/audio-mix.js';
+import { CatalogValidationError } from '../catalog/errors.js';
 import {
   CaptionFontError,
   parseResolvedCaptionStyle,
@@ -65,6 +67,7 @@ interface BackgroundRenderPayload {
   framing?: RenderParameters['framing'];
   banner?: BannerSettings;
   insertion?: InsertSettings;
+  audioMix?: RenderParameters['audioMix'];
   idempotencyKey: string | null;
   workspaceRunId?: string;
   workspaceRunSceneId?: string;
@@ -168,6 +171,7 @@ function parseRenderPayload(value: unknown): BackgroundRenderPayload {
   let banner: BannerSettings | undefined;
   let insertion: InsertSettings | undefined;
   let captionStyle: RenderParameters['captionStyle'];
+  let audioMix: RenderParameters['audioMix'];
   let framing: RenderParameters['framing'];
   const profile = payload.profile as RenderProfileName;
   let layout: RenderParameters['layout'];
@@ -181,9 +185,12 @@ function parseRenderPayload(value: unknown): BackgroundRenderPayload {
     if (payload.insertion != null)
       insertion = parseInsertSettings(payload.insertion);
     if (banner && insertion) throw new InsertSettingsError('insertion');
+    if (payload.audioMix != null)
+      audioMix = validateAudioMixSpec(payload.audioMix);
   } catch (error) {
     if (
       !(
+        error instanceof CatalogValidationError ||
         error instanceof BannerSettingsError ||
         error instanceof InsertSettingsError ||
         error instanceof CaptionFontError ||
@@ -210,6 +217,7 @@ function parseRenderPayload(value: unknown): BackgroundRenderPayload {
     ...(framing ? { framing } : {}),
     ...(banner ? { banner } : {}),
     ...(insertion ? { insertion } : {}),
+    ...(audioMix ? { audioMix } : {}),
     idempotencyKey: payload.idempotencyKey as string | null,
     ...(typeof workspaceRunId === 'string' ? { workspaceRunId } : {}),
     ...(typeof workspaceRunSceneId === 'string' ? { workspaceRunSceneId } : {}),
@@ -378,6 +386,9 @@ export class BackgroundRenderService {
             : []),
           ...(parameters.banner ? [parameters.banner.material.artifactId] : []),
           ...(parameters.insertion ? [parameters.insertion.artifactId] : []),
+          ...(parameters.audioMix?.music
+            ? [parameters.audioMix.music.artifactId]
+            : []),
         ]),
       ].map((id) => ({ id, revision: 1 })),
     });
@@ -448,6 +459,7 @@ export class BackgroundRenderHandler {
           ...(request.framing ? { framing: request.framing } : {}),
           ...(request.banner ? { banner: request.banner } : {}),
           ...(request.insertion ? { insertion: request.insertion } : {}),
+          ...(request.audioMix ? { audioMix: request.audioMix } : {}),
           idempotencyKey,
         },
         context.signal,

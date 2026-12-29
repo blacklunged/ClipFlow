@@ -3,8 +3,6 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import type { AudioMixExecutor } from '../../../infrastructure/media/audio-mix-executor.js';
-import type { FfmpegExecutor } from '../../../infrastructure/media/ffmpeg-executor.js';
 import { WorkRenderAudioMixer } from './work-render-audio.js';
 
 test('work audio stage mixes rendered audio and copies the original H.264 stream', async () => {
@@ -16,22 +14,18 @@ test('work audio stage mixes rendered audio and copies the original H.264 stream
   let muxArgs: readonly string[] = [];
   const mixer = new WorkRenderAudioMixer(
     {
-      execute: async (request: unknown) => {
-        audioRequest = request as Record<string, unknown>;
-        await writeFile(
-          (request as { outputPath: string }).outputPath,
-          'mixed-wave',
-        );
-        return { passed: true } as never;
+      execute: async (request) => {
+        audioRequest = request;
+        await writeFile(request.outputPath, 'mixed-wave');
+        return { passed: true };
       },
-    } as unknown as Pick<AudioMixExecutor, 'execute'>,
+    },
     {
       run: async (args: readonly string[]) => {
         muxArgs = args;
         await writeFile(args.at(-1) as string, 'muxed-h264-and-audio');
-        return {} as never;
       },
-    } as unknown as Pick<FfmpegExecutor, 'run'>,
+    },
   );
   try {
     await mixer.apply({

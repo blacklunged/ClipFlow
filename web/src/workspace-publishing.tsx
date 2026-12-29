@@ -365,9 +365,7 @@ function ReviewDetail({
           </div>
         ) : (
           <div className="workspace-review-actions">
-            <label htmlFor="review-reason">
-              Причина возврата (необязательно)
-            </label>
+            <label htmlFor="review-reason">Причина возврата</label>
             <textarea
               id="review-reason"
               maxLength={2000}
@@ -378,7 +376,7 @@ function ReviewDetail({
               <button
                 type="button"
                 onClick={() => void submitDecision('rejected')}
-                disabled={decisionBusy}
+                disabled={decisionBusy || !reason.trim()}
               >
                 На доработку
               </button>

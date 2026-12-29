@@ -40,7 +40,11 @@ function requireMaterial(
   materials: ReadonlyMap<string, WorkspaceMaterial>,
 ) {
   const material = materials.get(layer.artifactId);
-  if (!material || material.kind === 'audio')
+  if (
+    !material ||
+    material.kind === 'audio' ||
+    (material.sha256 !== undefined && material.sha256 !== layer.sha256)
+  )
     throw new CatalogValidationError(`materials.${layer.role}`);
   return material;
 }

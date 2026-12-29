@@ -28,7 +28,7 @@ cleanup() {
 trap cleanup EXIT
 
 node --test dist/integration/render.integration.test.js
-TEST_AUDIO_MIX_FFMPEG=1 node --test dist/integration/audio-mix.integration.test.js
+TEST_AUDIO_MIX_FFMPEG=1 node --test dist/integration/audio-mix.integration.test.js dist/integration/work-render-audio.integration.test.js
 
 "${compose[@]}" config --quiet
 "${compose[@]}" up -d --wait --wait-timeout 120
@@ -199,6 +199,9 @@ ffmpeg -hide_banner -loglevel error -y \
   -vf "drawbox=x=0:y=0:w=iw:h=ih:color=red:t=fill:enable='gte(t,30)*lt(t,35)',drawbox=x=0:y=0:w=iw:h=ih:color=yellow:t=fill:enable='gte(t,140)'" \
   -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -b:a 32k -shortest \
   "$fixture_dir/insert-base.mp4"
+ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i sine=frequency=660:sample_rate=48000:duration=2 \
+  "$fixture_dir/workspace-mix.wav"
 printf '\x89PNG\r\n\x1a\ninvalid' > "$fixture_dir/broken.png"
 vertical_size="$(stat -c %s "$fixture_dir/vertical.mp4")"
 head -c "$((vertical_size * 2 / 3))" "$fixture_dir/vertical.mp4" > "$fixture_dir/broken-clip.mp4"
@@ -286,14 +289,16 @@ if 600 <= duration_ms < 700:
 if 700 <= duration_ms < 800:
     time.sleep(15)
 silent = 800 <= duration_ms < 900
+long_text = [{"text": "Продолжение речи.", "start": 6, "end": 7.5}] if duration_ms >= 45000 else []
+long_words = [{"word": "Продолжение", "start": 6, "end": 6.7}, {"word": "речи.", "start": 6.8, "end": 7.5}] if long_text else []
 print(json.dumps({
     "language": "ru",
     "model": "small",
     "words": [] if silent else [
         {"word": "Проверка", "start": 0.1, "end": 0.2},
         {"word": "речи.", "start": 0.3, "end": 0.5},
-    ],
-    "sentences": [] if silent else [{"text": "Проверка речи.", "start": 0.1, "end": 0.5}],
+    ] + long_words,
+    "sentences": [] if silent else [{"text": "Проверка речи.", "start": 0.1, "end": 0.5}] + long_text,
     "resources": {"wallMs": 12, "cpuMs": 5, "peakRssBytes": 1024, "diskBytes": 512},
 }))
 SCRIPT
@@ -360,7 +365,7 @@ from pathlib import Path
 
 assert sys.argv[1] == "-I" and Path(sys.argv[2]).name == "select-scenes.py"
 source = json.loads(Path(sys.argv[3]).read_text())
-assert source["genre"] == "series" and source["durationMs"] >= 128000
+assert source["genre"] in ("series", "standup") and source["durationMs"] >= 128000
 assert source["count"] == 2 and source["minSeconds"] == 5 and source["maxSeconds"] == 10
 assert source["model"] == "moonshotai/kimi-k3.1-pro"
 width, height = source["width"], source["height"]
@@ -591,7 +596,7 @@ TEST_API_URL="http://127.0.0.1:${api_port}" \
   TEST_EPISODE_SOURCE="$fixture_dir/insert-base.mp4" \
   TEST_REAL_INSERT_VIDEO="${TEST_REAL_INSERT_VIDEO:-}" \
   TEST_ASR_MODE="${TEST_ASR_MODE:-fake}" \
-  TEST_WORKSPACE=1 \
+  TEST_WORKSPACE=1 TEST_WORKSPACE_AUDIO="$fixture_dir/workspace-mix.wav" \
   node --test dist/integration/api-background-render.integration.test.js
 
 for route in /media /media/materials /queue/example /review/example /publications /presets/new /channels/example; do

@@ -108,6 +108,7 @@ function Thumbnail({ entry }: { entry: MediaCatalogEntry }) {
           .then((value) => {
             objectUrl = value;
             if (active) setUrl(value);
+            else URL.revokeObjectURL(value);
           })
           .catch(() => {
             if (active) setFailed(true);
