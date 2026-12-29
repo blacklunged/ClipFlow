@@ -11,6 +11,10 @@ import {
 } from './canonical.js';
 import { CatalogValidationError } from './errors.js';
 import {
+  parseWorkspacePresetSettings,
+  type WorkspacePresetSettings,
+} from './workspace-preset-settings.js';
+import {
   type ArtifactRole,
   getProcessingPreset,
   type ProcessingPresetId,
@@ -57,6 +61,7 @@ export interface RenderPreset {
   readonly layers: readonly RenderLayerRef[];
   readonly captions: CaptionsConfig;
   readonly audioMix: AudioMixSpec | null;
+  readonly workspace?: WorkspacePresetSettings;
 }
 
 export interface RenderPresetSnapshot {
@@ -75,6 +80,7 @@ const presetKeys = [
   'layers',
   'captions',
   'audioMix',
+  'workspace',
 ] as const;
 const layerKeys = ['role', 'artifactId', 'sha256', 'startMs', 'endMs'] as const;
 const captionKeys = ['enabled', 'styleId'] as const;
@@ -91,7 +97,8 @@ function exactKeys(
   const unexpected = Object.keys(value).find((key) => !keys.includes(key));
   if (unexpected) fail(`${field}.${unexpected}`);
   for (const key of keys)
-    if (!Object.hasOwn(value, key)) fail(`${field}.${key}`);
+    if (key !== 'workspace' && !Object.hasOwn(value, key))
+      fail(`${field}.${key}`);
 }
 
 function text(value: unknown, field: string): string {
@@ -185,6 +192,9 @@ export function parseRenderPreset(input: unknown): RenderPreset {
     layers,
     captions: parseCaptions(input.captions),
     audioMix,
+    ...(input.workspace === undefined
+      ? {}
+      : { workspace: parseWorkspacePresetSettings(input.workspace) }),
   });
 }
 
@@ -231,6 +241,9 @@ export function renderPresetFingerprint(preset: RenderPreset): string {
       layers: preset.layers,
       captions: preset.captions,
       audioMix: preset.audioMix,
+      ...(preset.workspace === undefined
+        ? {}
+        : { workspace: preset.workspace }),
     },
     'renderPreset',
   );
@@ -252,6 +265,11 @@ export function renderPresetForcesRender(preset: RenderPreset): boolean {
   return !(
     preset.renderProfile === PASS_THROUGH_RENDER_PROFILE &&
     preset.layers.length === 0 &&
+    (!preset.workspace ||
+      (preset.workspace.layout.zoom === 1 &&
+        preset.workspace.layout.focusX === 0.5 &&
+        preset.workspace.layout.focusY === 0.5 &&
+        preset.workspace.layout.kind === 'cover')) &&
     !preset.captions.enabled &&
     !audioMixRequiresRender(preset.audioMix)
   );
