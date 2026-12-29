@@ -4,7 +4,9 @@ export type ReviewState = 'pending' | 'rejected' | 'approved' | 'all';
 
 export interface WorkspaceClipVersion {
   workId: string;
-  version: ClipVersionView;
+  version: ClipVersionView & {
+    snapshot?: { render?: Record<string, unknown> };
+  };
   mediaRemoved: boolean;
   removalStatus: 'detached' | 'pending' | 'deleted' | null;
 }
@@ -33,6 +35,12 @@ export interface ManualPublication {
   campaign: string | null;
   mediaRemoved: boolean;
   origin: 'manual' | 'platform';
+}
+
+export interface WorkspaceChannelInput {
+  externalChannelId: string;
+  displayName: string;
+  channelUrl: string | null;
 }
 
 export interface ManualPublicationInput {
@@ -148,6 +156,13 @@ export function listChannels(): Promise<WorkspaceChannel[]> {
   return request('/channels', 'GET');
 }
 
+export function createChannel(
+  input: WorkspaceChannelInput,
+  csrfToken: string,
+): Promise<WorkspaceChannel> {
+  return request('/channels', 'POST', { csrfToken, body: input });
+}
+
 export function updateChannel(
   id: string,
   input: { channelUrl: string | null; currentCampaign: string | null },
@@ -195,6 +210,10 @@ export function removeClipMedia(
   );
 }
 
+export function clipVersionContentUrl(versionId: string): string {
+  return `/api/v1/publishing/clip-versions/${encodeURIComponent(versionId)}/content`;
+}
+
 export function clipVersionDownloadUrl(versionId: string): string {
-  return `/api/v1/publishing/clip-versions/${encodeURIComponent(versionId)}/content?download=1`;
+  return `${clipVersionContentUrl(versionId)}?download=1`;
 }

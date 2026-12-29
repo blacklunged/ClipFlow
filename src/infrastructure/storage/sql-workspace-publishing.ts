@@ -35,6 +35,7 @@ export class WorkspacePublishingError extends Error {
   constructor(
     readonly code:
       | 'CHANNEL_NOT_FOUND'
+      | 'INVALID_CHANNEL'
       | 'CLIP_NOT_FOUND'
       | 'CLIP_NOT_APPROVED'
       | 'CLIP_MEDIA_REMOVED'
@@ -59,7 +60,8 @@ function parseHttpUrl(value: unknown): string {
   if (
     !['https:', 'http:'].includes(parsed.protocol) ||
     parsed.username ||
-    parsed.password
+    parsed.password ||
+    parsed.href.length > 2048
   )
     throw new WorkspacePublishingError('INVALID_PUBLICATION');
   return parsed.href;
@@ -68,7 +70,7 @@ function parseHttpUrl(value: unknown): string {
 export class SqlWorkspacePublishing {
   constructor(private readonly sql: Sql) {}
 
-  async listChannels(actorId: string): Promise<WorkspaceChannel[]> {
+  async listChannels(): Promise<WorkspaceChannel[]> {
     const rows = await this.sql<
       {
         id: string;
@@ -88,9 +90,6 @@ export class SqlWorkspacePublishing {
         (select count(*)::integer from publications p where p.account_id = a.id and p.state = 'published')
           as "publicationCount"
       from social_accounts a
-      where exists (
-        select 1 from works w where w.owner_id = ${actorId}
-      )
       group by a.id
       order by lower(a.display_name), a.id`;
     return rows.map((row) => ({
@@ -108,8 +107,54 @@ export class SqlWorkspacePublishing {
     }));
   }
 
+  async createChannel(input: {
+    externalChannelId: string;
+    displayName: string;
+    channelUrl: string | null;
+  }): Promise<WorkspaceChannel> {
+    const externalChannelId = input.externalChannelId.trim();
+    const displayName = input.displayName.trim();
+    if (
+      !externalChannelId ||
+      externalChannelId.length > 128 ||
+      [...externalChannelId].some((character) => {
+        const code = character.charCodeAt(0);
+        return code <= 0x1f || code === 0x7f;
+      }) ||
+      !displayName ||
+      displayName.length > 200 ||
+      [...displayName].some((character) => {
+        const code = character.charCodeAt(0);
+        return code <= 0x1f || code === 0x7f;
+      })
+    )
+      throw new WorkspacePublishingError('INVALID_CHANNEL');
+    let channelUrl: string | null = null;
+    if (input.channelUrl?.trim()) {
+      try {
+        channelUrl = parseHttpUrl(input.channelUrl.trim());
+      } catch {
+        throw new WorkspacePublishingError('INVALID_CHANNEL');
+      }
+    }
+    await this.sql`
+      insert into social_accounts
+        (id, platform, external_channel_id, display_name, status, channel_url)
+      values
+        (${randomUUID()}, 'youtube', ${externalChannelId}, ${displayName},
+         'authorization_required', ${channelUrl})
+      on conflict (platform, external_channel_id) do nothing`;
+    const rows = await this.sql<{ id: string }[]>`
+      select id from social_accounts
+      where platform = 'youtube' and external_channel_id = ${externalChannelId}`;
+    const created = rows[0]
+      ? (await this.listChannels()).find((item) => item.id === rows[0]?.id)
+      : undefined;
+    if (!created) throw new WorkspacePublishingError('CHANNEL_NOT_FOUND');
+    return created;
+  }
+
   async updateChannel(
-    actorId: string,
     accountId: string,
     input: { channelUrl: string | null; currentCampaign: string | null },
   ): Promise<WorkspaceChannel> {
@@ -126,9 +171,6 @@ export class SqlWorkspacePublishing {
     )
       throw new WorkspacePublishingError('INVALID_PUBLICATION');
     const rows = await this.sql.begin(async (tx) => {
-      const owner =
-        await tx`select 1 from works where owner_id = ${actorId} limit 1`;
-      if (!owner[0]) throw new WorkspacePublishingError('CHANNEL_NOT_FOUND');
       return tx`
         update social_accounts
         set channel_url = ${channelUrl}, current_campaign = ${campaign}, updated_at = now()
@@ -136,7 +178,7 @@ export class SqlWorkspacePublishing {
         returning id`;
     });
     if (!rows[0]) throw new WorkspacePublishingError('CHANNEL_NOT_FOUND');
-    const channel = (await this.listChannels(actorId)).find(
+    const channel = (await this.listChannels()).find(
       (item) => item.id === accountId,
     );
     if (!channel) throw new WorkspacePublishingError('CHANNEL_NOT_FOUND');
@@ -259,7 +301,10 @@ export class SqlWorkspacePublishing {
         if (!version) throw new WorkspacePublishingError('CLIP_NOT_FOUND');
         if (!version.approved)
           throw new WorkspacePublishingError('CLIP_NOT_APPROVED');
-        if (version.removed)
+        const [removal] = await tx`
+          select 1 from clip_version_media_removals
+          where version_id = ${input.versionId}`;
+        if (version.removed || removal)
           throw new WorkspacePublishingError('CLIP_MEDIA_REMOVED');
         await tx`
           insert into manual_publications
@@ -267,7 +312,8 @@ export class SqlWorkspacePublishing {
              title_snapshot, campaign_snapshot, created_by)
           values
             (${id}, ${version.id}, ${input.accountId}, ${publishedUrl}, ${publishedAt},
-             ${version.title}, ${version.campaign}, ${actorId})`;
+             ${version.title}, ${version.campaign}, ${actorId})
+          on conflict (clip_version_id, account_id, published_url) do nothing`;
       });
     } catch (error) {
       if (error instanceof WorkspacePublishingError) throw error;
@@ -277,7 +323,11 @@ export class SqlWorkspacePublishing {
     }
     const created = (
       await this.listManualPublications(actorId, { versionId: input.versionId })
-    ).find((item) => item.id === id);
+    ).find(
+      (item) =>
+        item.accountId === input.accountId &&
+        item.publishedUrl === publishedUrl,
+    );
     if (!created) throw new WorkspacePublishingError('PUBLICATION_NOT_FOUND');
     return created;
   }
@@ -352,6 +402,13 @@ export class SqlWorkspacePublishing {
             exists(select 1 from media_previews where source_artifact_id = ${version.artifactId}) or
             exists(select 1 from upload_sessions where artifact_id = ${version.artifactId}) or
             exists(select 1 from render_batch_items where artifact_id = ${version.artifactId}) or
+            exists(
+              select 1 from render_presets preset
+              where coalesce(preset.snapshot->'layers', '[]'::jsonb) @>
+                    jsonb_build_array(jsonb_build_object('artifactId', ${version.artifactId}))
+                or coalesce(preset.snapshot->'audioMix'->'music', 'null'::jsonb) @>
+                    jsonb_build_object('artifactId', ${version.artifactId})
+            ) or
             exists(select 1 from clip_versions where artifact_id = ${version.artifactId} and id <> ${versionId}) or
             exists(select 1 from manual_results where input_refs @> ${tx.json([{ kind: 'artifact', id: version.artifactId }])})
           ) as used`;

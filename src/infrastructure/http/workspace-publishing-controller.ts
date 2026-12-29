@@ -42,7 +42,10 @@ function publishFailure(error: unknown): never {
       error.code === 'MEDIA_REMOVED'
     )
       throw new ConflictException(error.code);
-    if (error.code === 'INVALID_PUBLICATION')
+    if (
+      error.code === 'INVALID_PUBLICATION' ||
+      error.code === 'INVALID_CHANNEL'
+    )
       throw new BadRequestException(error.code);
     throw new BadRequestException(error.code);
   }
@@ -231,8 +234,37 @@ export class WorkspacePublishingController {
 
   @Get('channels')
   channels(@Req() req: IncomingMessage) {
-    const { actorId } = this.session.require(req);
-    return this.publishing.listChannels(actorId).catch(publishFailure);
+    this.session.require(req);
+    return this.publishing.listChannels().catch(publishFailure);
+  }
+
+  @Post('channels')
+  createChannel(
+    @Req() req: IncomingMessage,
+    @Body() body: {
+      externalChannelId?: unknown;
+      displayName?: unknown;
+      channelUrl?: unknown;
+    },
+  ) {
+    this.session.require(req, true);
+    if (
+      !body ||
+      typeof body.externalChannelId !== 'string' ||
+      typeof body.displayName !== 'string' ||
+      (body.channelUrl !== undefined &&
+        body.channelUrl !== null &&
+        typeof body.channelUrl !== 'string')
+    )
+      throw new BadRequestException('INVALID_CHANNEL');
+    return this.publishing
+      .createChannel({
+        externalChannelId: body.externalChannelId,
+        displayName: body.displayName,
+        channelUrl:
+          typeof body.channelUrl === 'string' ? body.channelUrl : null,
+      })
+      .catch(publishFailure);
   }
 
   @Patch('channels/:id')
@@ -241,7 +273,7 @@ export class WorkspacePublishingController {
     @Param('id') id: string,
     @Body() body: { channelUrl?: unknown; currentCampaign?: unknown },
   ) {
-    const { actorId } = this.session.require(req, true);
+    this.session.require(req, true);
     if (
       !body ||
       (body.channelUrl !== null && typeof body.channelUrl !== 'string') ||
@@ -250,7 +282,7 @@ export class WorkspacePublishingController {
     )
       throw new BadRequestException('INVALID_CHANNEL');
     return this.publishing
-      .updateChannel(actorId, id, {
+      .updateChannel(id, {
         channelUrl:
           body.channelUrl === undefined
             ? null

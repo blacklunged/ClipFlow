@@ -1,7 +1,9 @@
 import { type FormEvent, useEffect, useMemo, useRef, useState } from 'react';
-import type { ClipFlowApi, ClipVersionPreviewView } from './api.js';
+import type { ClipFlowApi } from './api.js';
 import {
+  clipVersionContentUrl,
   clipVersionDownloadUrl,
+  createChannel,
   createManualPublication,
   decideClipReview,
   getWorkspaceClipVersion,
@@ -14,6 +16,7 @@ import {
   removeClipMedia,
   updateChannel,
   type WorkspaceChannel,
+  type WorkspaceChannelInput,
   type WorkspaceClipVersion,
 } from './workspace-publishing-api.js';
 
@@ -111,15 +114,7 @@ function ClipPoster({
       observer.disconnect();
       if (createdUrl) URL.revokeObjectURL(createdUrl);
     };
-  }, [
-    api,
-    csrfToken,
-    failed,
-    imageUrl,
-    item.mediaRemoved,
-    item.workId,
-    version,
-  ]);
+  }, [api, csrfToken, item.mediaRemoved, item.workId, version]);
 
   return (
     <div ref={posterRef} className="workspace-poster">
@@ -173,42 +168,67 @@ function useReviewItem(api: ClipFlowApi, id?: string) {
   return { item, setItem, history, busy, error };
 }
 
+function channelStatusLabel(status: string): string {
+  switch (status) {
+    case 'active':
+      return 'Подключён';
+    case 'authorization_required':
+      return 'Требует авторизации';
+    case 'restricted':
+      return 'Ограничен';
+    case 'revoked':
+      return 'Доступ отозван';
+    default:
+      return status;
+  }
+}
+
+function formatMilliseconds(milliseconds: number): string {
+  const seconds = Math.floor(milliseconds / 1000);
+  const minutes = Math.floor(seconds / 60);
+  return `${String(minutes).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}.${String(milliseconds % 1000).padStart(3, '0')}`;
+}
+
 function ReviewDetail({
   api,
   csrfToken,
   id,
 }: Pick<PublishingPageProps, 'api' | 'csrfToken' | 'id'>) {
   const { item, setItem, history, busy, error } = useReviewItem(api, id);
-  const [preview, setPreview] = useState<ClipVersionPreviewView | null>(null);
-  const [previewUrl, setPreviewUrl] = useState('');
-  const [previewBusy, setPreviewBusy] = useState(false);
+  const [sourceLabel, setSourceLabel] = useState('Не определён');
   const [reason, setReason] = useState('');
   const [decisionBusy, setDecisionBusy] = useState(false);
   const [message, setMessage] = useState('');
+  const sourceArtifactId =
+    typeof item?.version.snapshot?.render?.sourceArtifactId === 'string'
+      ? item.version.snapshot.render.sourceArtifactId
+      : null;
+  const provenanceSource =
+    typeof item?.version.provenance.source === 'string'
+      ? item.version.provenance.source
+      : null;
 
   useEffect(() => {
-    return () => {
-      if (previewUrl) URL.revokeObjectURL(previewUrl);
-    };
-  }, [previewUrl]);
-
-  async function loadPreview() {
-    if (!item || item.mediaRemoved || previewBusy) return;
-    setPreviewBusy(true);
-    setMessage('');
-    try {
-      const next = await api.previewClipVersion(item.workId, item.version.id, {
-        csrfToken,
-        expectedSha256: item.version.sha256,
-      });
-      setPreview(next);
-      setPreviewUrl(URL.createObjectURL(next.blob));
-    } catch (failure) {
-      setMessage(errorMessage(failure));
-    } finally {
-      setPreviewBusy(false);
+    if (!item) return;
+    if (!sourceArtifactId) {
+      setSourceLabel(provenanceSource ?? 'Не определён');
+      return;
     }
-  }
+    const controller = new AbortController();
+    void api
+      .listArtifacts(item.workId)
+      .then((artifacts) => {
+        if (controller.signal.aborted) return;
+        const source = artifacts.find(
+          (entry) => entry.artifact.id === sourceArtifactId,
+        );
+        setSourceLabel(source?.link.filename ?? sourceArtifactId);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setSourceLabel(sourceArtifactId);
+      });
+    return () => controller.abort();
+  }, [api, item?.workId, item?.version.id, sourceArtifactId, provenanceSource]);
 
   async function submitDecision(decision: 'approved' | 'rejected') {
     if (!item || decisionBusy) return;
@@ -221,7 +241,7 @@ function ReviewDetail({
         decision,
         csrfToken,
         decision === 'rejected' ? reason.trim() : undefined,
-        preview?.previewId,
+        null,
       );
       setItem({ ...item, version: { ...item.version, review } });
       setMessage(
@@ -251,6 +271,9 @@ function ReviewDetail({
 
   const version = item.version;
   const observed = version.quality.observed;
+  const render = version.snapshot?.render ?? {};
+  const startMs = typeof render.startMs === 'number' ? render.startMs : null;
+  const endMs = typeof render.endMs === 'number' ? render.endMs : null;
   return (
     <div className="workspace-grid workspace-review-detail">
       <section className="workspace-panel workspace-review-player">
@@ -268,25 +291,16 @@ function ReviewDetail({
           <div className="workspace-empty" role="status">
             MP4 удалён. Решение и данные версии сохранены.
           </div>
-        ) : previewUrl ? (
+        ) : (
           // biome-ignore lint/a11y/useMediaCaption: The reviewed MP4 owns any embedded caption track; no sidecar exists in this API.
           <video
             className="workspace-review-video"
             controls
             playsInline
-            src={previewUrl}
+            preload="metadata"
+            src={clipVersionContentUrl(version.id)}
+            aria-label={`Видео ${version.filename}, версия ${version.revision}`}
           />
-        ) : (
-          <div className="workspace-review-video workspace-review-placeholder">
-            <span>Предпросмотр загружается только по запросу</span>
-            <button
-              type="button"
-              onClick={() => void loadPreview()}
-              disabled={previewBusy}
-            >
-              {previewBusy ? 'Загружаю…' : 'Открыть видео'}
-            </button>
-          </div>
         )}
         {message && (
           <p className="workspace-message" role="status">
@@ -308,8 +322,16 @@ function ReviewDetail({
         <dl className="workspace-details">
           <dt>Версия клипа</dt>
           <dd>{version.revision}</dd>
-          <dt>Исходник</dt>
+          <dt>Источник</dt>
+          <dd>{sourceLabel}</dd>
+          <dt>Тип результата</dt>
           <dd>{String(version.provenance.kind)}</dd>
+          <dt>Таймкоды исходника</dt>
+          <dd>
+            {startMs !== null && endMs !== null
+              ? `${formatMilliseconds(startMs)}–${formatMilliseconds(endMs)}`
+              : 'Не сохранены'}
+          </dd>
           <dt>SHA-256</dt>
           <dd>
             <code>{version.sha256}</code>
@@ -880,6 +902,102 @@ function PublicationsPage({
   );
 }
 
+function ChannelCreateDialog({
+  csrfToken,
+  onClose,
+  onCreated,
+}: {
+  csrfToken: string;
+  onClose(): void;
+  onCreated(channel: WorkspaceChannel): void;
+}) {
+  const [externalChannelId, setExternalChannelId] = useState('');
+  const [displayName, setDisplayName] = useState('');
+  const [channelUrl, setChannelUrl] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      const input: WorkspaceChannelInput = {
+        externalChannelId: externalChannelId.trim(),
+        displayName: displayName.trim(),
+        channelUrl: channelUrl.trim() || null,
+      };
+      onCreated(await createChannel(input, csrfToken));
+    } catch (failure) {
+      setError(errorMessage(failure));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="workspace-dialog-backdrop" role="presentation">
+      <section
+        className="workspace-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="channel-create-title"
+      >
+        <div className="workspace-actions">
+          <h2 id="channel-create-title">Добавить YouTube-канал</h2>
+          <button type="button" onClick={onClose} aria-label="Закрыть">
+            ×
+          </button>
+        </div>
+        <p>
+          Сохранится только ID и введённые данные. Авторизация и запросы к
+          YouTube здесь не выполняются.
+        </p>
+        <form onSubmit={(event) => void submit(event)}>
+          <label htmlFor="channel-external-id">ID канала YouTube</label>
+          <input
+            id="channel-external-id"
+            required
+            maxLength={128}
+            value={externalChannelId}
+            onChange={(event) => setExternalChannelId(event.target.value)}
+            placeholder="UC…"
+          />
+          <label htmlFor="channel-display-name">Название</label>
+          <input
+            id="channel-display-name"
+            required
+            maxLength={200}
+            value={displayName}
+            onChange={(event) => setDisplayName(event.target.value)}
+          />
+          <label htmlFor="channel-create-url">Ссылка (необязательно)</label>
+          <input
+            id="channel-create-url"
+            type="url"
+            value={channelUrl}
+            onChange={(event) => setChannelUrl(event.target.value)}
+            placeholder="https://www.youtube.com/channel/UC…"
+          />
+          {error && (
+            <p className="workspace-error" role="alert">
+              {error}
+            </p>
+          )}
+          <div className="workspace-actions">
+            <button type="button" onClick={onClose}>
+              Отмена
+            </button>
+            <button type="submit" className="workspace-primary" disabled={busy}>
+              {busy ? 'Сохраняю…' : 'Добавить канал'}
+            </button>
+          </div>
+        </form>
+      </section>
+    </div>
+  );
+}
+
 function ChannelsPage({
   csrfToken,
   id,
@@ -895,6 +1013,7 @@ function ChannelsPage({
   const [channelUrl, setChannelUrl] = useState('');
   const [campaign, setCampaign] = useState('');
   const [saving, setSaving] = useState(false);
+  const [addOpen, setAddOpen] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -975,12 +1094,24 @@ function ChannelsPage({
             <p className="workspace-eyebrow">Настройки публикации</p>
             <h1>Каналы</h1>
           </div>
-          <a href="/publications">Публикации</a>
+          <div className="workspace-actions">
+            <a href="/publications">Публикации</a>
+            <button
+              type="button"
+              className="workspace-primary"
+              onClick={() => setAddOpen(true)}
+            >
+              Добавить канал
+            </button>
+          </div>
         </header>
         {channels.length === 0 ? (
           <div className="workspace-empty">
             <strong>Каналов пока нет</strong>
-            <p>Каналы появятся после авторизации через официальный контур.</p>
+            <p>
+              Добавьте канал по его ID и названию, чтобы вручную учитывать
+              публикации.
+            </p>
           </div>
         ) : (
           <div className="workspace-grid workspace-channel-grid">
@@ -999,10 +1130,30 @@ function ChannelsPage({
                   {item.publicationCount} записанных публикаций ·{' '}
                   {item.metrics ? 'Есть метрики' : 'Нет данных'}
                 </p>
-                <span className="workspace-status">{item.status}</span>
+                <span className="workspace-status">
+                  {channelStatusLabel(item.status)}
+                </span>
               </a>
             ))}
           </div>
+        )}
+        {addOpen && (
+          <ChannelCreateDialog
+            csrfToken={csrfToken}
+            onClose={() => setAddOpen(false)}
+            onCreated={(created) => {
+              setChannels((current) =>
+                current.some((item) => item.id === created.id)
+                  ? current.map((item) =>
+                      item.id === created.id ? created : item,
+                    )
+                  : [...current, created].sort((a, b) =>
+                      a.displayName.localeCompare(b.displayName, 'ru'),
+                    ),
+              );
+              setAddOpen(false);
+            }}
+          />
         )}
       </section>
     );
@@ -1057,7 +1208,9 @@ function ChannelsPage({
               {saving ? 'Сохраняю…' : 'Сохранить'}
             </button>
           </form>
-          <p>Состояние подключения: {channel?.status}</p>
+          <p>
+            Состояние подключения: {channelStatusLabel(channel?.status ?? '')}
+          </p>
         </section>
         <section className="workspace-card">
           <h2>Статистика</h2>
