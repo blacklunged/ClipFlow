@@ -14,6 +14,8 @@ import type {
   PreviewSourceCatalog,
   StoredPreviewBlob,
 } from '../../modules/sources/previews/preview-media.js';
+import type { AcceptedObject } from '../../modules/sources/accepted-object.js';
+import type { ObjectMaterializer } from '../../modules/sources/object-materializer.js';
 
 type PreviewRow = {
   id: string;
@@ -338,6 +340,10 @@ type SourceRow = {
   id: string;
   sha256: string;
   storageKey: string;
+  backend: 'local' | 's3';
+  versionId: string | null;
+  etag: string | null;
+  sizeBytes: string | number;
   mediaType: string;
   metadata: unknown;
 };
@@ -373,7 +379,10 @@ function positiveInteger(value: unknown): number | null {
 }
 
 export class SqlPreviewSourceCatalog implements PreviewSourceCatalog {
-  constructor(private readonly sql: Sql) {}
+  constructor(
+    private readonly sql: Sql,
+    private readonly materializer?: ObjectMaterializer,
+  ) {}
 
   async findVideo(
     workId: string,
@@ -382,6 +391,9 @@ export class SqlPreviewSourceCatalog implements PreviewSourceCatalog {
   ): Promise<PreviewSource | undefined> {
     const rows = await this.sql<SourceRow[]>`
       select a.id, a.sha256, a.storage_key as "storageKey",
+             a.storage_backend as "backend",
+             a.storage_version as "versionId", a.storage_etag as "etag",
+             a.size_bytes as "sizeBytes",
              a.media_type as "mediaType", wa.metadata
       from work_artifacts wa
       join artifacts a on a.id = wa.artifact_id
@@ -406,10 +418,23 @@ export class SqlPreviewSourceCatalog implements PreviewSourceCatalog {
     const hasAudio = rawStreams
       ? streams.some((stream) => stream.kind === 'audio')
       : null;
+    const artifact: AcceptedObject = {
+      id: row.id,
+      storageKey: row.storageKey,
+      backend: row.backend,
+      versionId: row.versionId,
+      etag: row.etag,
+      sizeBytes: Number(row.sizeBytes),
+      sha256: row.sha256,
+      mediaType: row.mediaType,
+    };
+    const storageKey = this.materializer
+      ? await this.materializer.materialize(artifact)
+      : row.storageKey;
     return {
       id: row.id,
       sha256: row.sha256,
-      storageKey: row.storageKey,
+      storageKey,
       mediaType: row.mediaType,
       durationMs: finiteInteger(probe.durationMs),
       startTimeMs: finiteInteger(probe.startTimeMs),

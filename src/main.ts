@@ -33,6 +33,7 @@ import postgres, { type Sql } from 'postgres';
 import {
   apiHost,
   apiPort,
+  artifactStorageConfig,
   positiveInteger,
   remoteSourceConfig,
   sourceUrlKey,
@@ -73,6 +74,8 @@ import {
   markTemporaryPathActive,
 } from './infrastructure/process/temporary-artifacts.js';
 import { S3ObjectClient } from './infrastructure/storage/s3-object-client.js';
+import type { ArtifactContentReader } from './infrastructure/storage/artifact-content-reader.js';
+import { createArtifactStorageRuntime } from './infrastructure/storage/artifact-storage-runtime.js';
 import { SqlArtifactRegistry } from './infrastructure/storage/sql-artifact-registry.js';
 import { SqlCaptionWords } from './infrastructure/storage/sql-caption-words.js';
 import { SqlHighlightRepository } from './infrastructure/storage/sql-highlight-repository.js';
@@ -143,7 +146,6 @@ import {
 } from './modules/pipeline/work.js';
 import {
   type AcceptedObject,
-  LocalAcceptedObjects,
   ObjectError,
 } from './modules/sources/accepted-object.js';
 import { GenericHttpsDirectAdapter } from './modules/sources/adapters/generic-https-direct.js';
@@ -167,6 +169,7 @@ import {
   MediaIntake,
   MediaIntakeError,
 } from './modules/sources/media-intake.js';
+import { MaterializedWorkArtifactRepository } from './modules/sources/materialized-work-artifacts.js';
 import {
   MediaValidationError,
   RoleMediaValidator,
@@ -1979,7 +1982,8 @@ class ArtifactsController {
     @Inject('SESSION') private readonly session: OperatorSession,
     @Inject('WORKS') private readonly works: WorkRepository,
     @Inject('ARTIFACTS') private readonly artifacts: SqlArtifactRegistry,
-    @Inject('OBJECTS') private readonly objects: LocalAcceptedObjects,
+    @Inject('ARTIFACT_CONTENT')
+    private readonly contentReader: ArtifactContentReader,
     @Inject('LINKS') private readonly links: SqlWorkArtifactRepository,
   ) {}
   private async permitted(request: IncomingMessage, id: string) {
@@ -2007,10 +2011,9 @@ class ArtifactsController {
     @Res() response: ServerResponse,
   ): Promise<void> {
     const { artifact, link } = await this.permitted(request, id);
-    let stream: Awaited<ReturnType<LocalAcceptedObjects['open']>>;
+    let stream: AsyncIterable<Uint8Array>;
     try {
-      const grant = await this.objects.grant(id, 60_000);
-      stream = await this.objects.open(grant);
+      stream = await this.contentReader.open(artifact);
     } catch (error) {
       if (
         (error as NodeJS.ErrnoException).code === 'ENOENT' ||
@@ -2055,6 +2058,8 @@ async function bootstrap(): Promise<void> {
       'DATABASE_URL, CLIPFLOW_OPERATOR_ID and CLIPFLOW_OPERATOR_TOKEN are required',
     );
   const artifactDir = env.CLIPFLOW_ARTIFACT_DIR ?? '.clipflow/artifacts';
+  const materializedDir =
+    env.CLIPFLOW_MATERIALIZED_DIR ?? '.clipflow/materialized';
   const stagingDir = env.CLIPFLOW_STAGING_DIR ?? '.clipflow/staging';
   const uploadsDir = env.CLIPFLOW_UPLOAD_DIR ?? '.clipflow/uploads';
   const jobsDir = env.CLIPFLOW_JOB_DIR ?? '.clipflow/jobs';
@@ -2109,13 +2114,24 @@ async function bootstrap(): Promise<void> {
     'CLIPFLOW_S3_TIMEOUT_MS',
   );
   const remoteConfig = remoteSourceConfig(env);
+  const storageConfig = artifactStorageConfig(env);
 
   const db = postgres(databaseUrl);
   const session = new OperatorSession(actorId, token);
   const works = new WorkRepository(db);
   const artifacts = new SqlArtifactRegistry(db, 'video', 'video/mp4');
-  const objects = new LocalAcceptedObjects(artifactDir, artifacts);
-  const links = new SqlWorkArtifactRepository(db);
+  const artifactStorage = createArtifactStorageRuntime({
+    config: storageConfig,
+    registry: artifacts,
+    artifactDirectory: artifactDir,
+    materializedDirectory: materializedDir,
+  });
+  const objects = artifactStorage.committer;
+  const rawLinks = new SqlWorkArtifactRepository(db);
+  const links = new MaterializedWorkArtifactRepository(
+    rawLinks,
+    artifactStorage.materializer,
+  );
   const probe = new FfprobeMediaProbe(
     env.CLIPFLOW_FFPROBE_BIN ?? 'ffprobe',
     ffprobeTimeoutMs,
@@ -2127,14 +2143,20 @@ async function bootstrap(): Promise<void> {
   const executor = new FfmpegExecutor(ffmpegBin);
   const mediaResources = getDefaultMediaResourceManager();
   const highlightRepository = new SqlHighlightRepository(db);
-  const highlightSources = new SqlHighlightSourceCatalog(db);
+  const highlightSources = new SqlHighlightSourceCatalog(
+    db,
+    artifactStorage.materializer,
+  );
   const highlights = new HighlightService(
     highlightRepository,
     works,
     highlightSources,
   );
   const previewCache = new SqlPreviewCache(db);
-  const previewSources = new SqlPreviewSourceCatalog(db);
+  const previewSources = new SqlPreviewSourceCatalog(
+    db,
+    artifactStorage.materializer,
+  );
   const previewStorage = new FilePreviewBlobStore(previewDir);
   const frameMedia = new FfmpegSourcePreview({
     ffmpegBinary: ffmpegBin,
@@ -2315,9 +2337,9 @@ async function bootstrap(): Promise<void> {
       { provide: 'SESSION', useValue: session },
       { provide: 'WORKS', useValue: works },
       { provide: 'ARTIFACTS', useValue: artifacts },
-      { provide: 'OBJECTS', useValue: objects },
+      { provide: 'ARTIFACT_CONTENT', useValue: artifactStorage.contentReader },
       { provide: 'EXCHANGE', useValue: exchange },
-      { provide: 'LINKS', useValue: links },
+      { provide: 'LINKS', useValue: rawLinks },
       { provide: 'UPLOADS', useValue: uploads },
       {
         provide: 'REVIEW_MEDIA',
@@ -2350,6 +2372,9 @@ async function bootstrap(): Promise<void> {
   class AppModule {}
   const app = await NestFactory.create(AppModule);
   app.enableShutdownHooks();
+  const closeStorage = () => void artifactStorage.close();
+  process.once('SIGINT', closeStorage);
+  process.once('SIGTERM', closeStorage);
   await app.listen(apiPort(env.PORT), apiHost(env.CLIPFLOW_API_HOST));
 }
 

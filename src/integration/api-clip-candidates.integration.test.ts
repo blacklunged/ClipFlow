@@ -122,7 +122,11 @@ test('accepts, deduplicates, edits and renders clipyyy candidates from the origi
       body: JSON.stringify(selectionInput),
     },
   );
-  assert.equal(selectedResponse.status, 201);
+  assert.equal(
+    selectedResponse.status,
+    201,
+    await selectedResponse.clone().text(),
+  );
   const selected = (await selectedResponse.json()) as {
     acceptedCount: number;
     accepted: Array<{

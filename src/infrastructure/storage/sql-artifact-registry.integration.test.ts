@@ -42,6 +42,16 @@ describe('SQL backed accepted objects', { skip: !databaseUrl }, () => {
         .filter(Boolean)) {
         await db.unsafe(statement);
       }
+      const objectMigration = await readFile(
+        'migrations/0022_object_ref_columns.sql',
+        'utf8',
+      );
+      for (const statement of objectMigration
+        .split(';')
+        .map((part) => part.trim())
+        .filter(Boolean)) {
+        await db.unsafe(statement);
+      }
       const staged = await stageObject(
         (async function* () {
           yield Buffer.from('persistent object');

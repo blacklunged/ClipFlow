@@ -1,5 +1,7 @@
 import type { Sql } from 'postgres';
 import { displayVideoGeometry } from '../../modules/sources/media-probe.js';
+import type { AcceptedObject } from '../../modules/sources/accepted-object.js';
+import type { ObjectMaterializer } from '../../modules/sources/object-materializer.js';
 import type {
   HighlightSourceCatalog,
   HighlightSourceInfo,
@@ -9,6 +11,10 @@ type SourceRow = {
   id: string;
   sha256: string;
   storageKey: string;
+  backend: 'local' | 's3';
+  versionId: string | null;
+  etag: string | null;
+  sizeBytes: string | number;
   metadata: unknown;
 };
 
@@ -76,7 +82,10 @@ function videoGeometry(probe: Record<string, unknown>) {
 }
 
 export class SqlHighlightSourceCatalog implements HighlightSourceCatalog {
-  constructor(private readonly sql: Sql) {}
+  constructor(
+    private readonly sql: Sql,
+    private readonly materializer?: ObjectMaterializer,
+  ) {}
 
   async findVideo(
     workId: string,
@@ -84,7 +93,10 @@ export class SqlHighlightSourceCatalog implements HighlightSourceCatalog {
     actorId: string,
   ): Promise<HighlightSourceInfo | undefined> {
     const rows = await this.sql<SourceRow[]>`
-      select a.id, a.sha256, a.storage_key as "storageKey", wa.metadata
+      select a.id, a.sha256, a.storage_key as "storageKey",
+             a.storage_backend as "backend",
+             a.storage_version as "versionId", a.storage_etag as "etag",
+             a.size_bytes as "sizeBytes", wa.metadata
       from work_artifacts wa
       join artifacts a on a.id = wa.artifact_id
       join works w on w.id = wa.work_id
@@ -98,10 +110,22 @@ export class SqlHighlightSourceCatalog implements HighlightSourceCatalog {
     const metadata = metadataRecord(row.metadata);
     const probe = metadataRecord(metadata.probe);
     const geometry = videoGeometry(probe);
+    const artifact: AcceptedObject = {
+      id: row.id,
+      storageKey: row.storageKey,
+      backend: row.backend,
+      versionId: row.versionId,
+      etag: row.etag,
+      sizeBytes: Number(row.sizeBytes),
+      sha256: row.sha256,
+    };
+    const storageKey = this.materializer
+      ? await this.materializer.materialize(artifact)
+      : row.storageKey;
     return {
       id: row.id,
       sha256: row.sha256,
-      storageKey: row.storageKey,
+      storageKey,
       durationMs: finiteInteger(probe.durationMs),
       startTimeMs: finiteInteger(probe.startTimeMs),
       displayWidth: geometry?.width ?? null,

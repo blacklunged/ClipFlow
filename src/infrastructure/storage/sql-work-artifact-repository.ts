@@ -21,6 +21,9 @@ type LinkRow = {
   metadata: Record<string, unknown>;
   createdAt: Date | string;
   storageKey: string;
+  backend: 'local' | 's3';
+  versionId: string | null;
+  etag: string | null;
   sizeBytes: string | number;
   sha256: string;
   kind: string;
@@ -52,6 +55,9 @@ function toResult(row: LinkRow): ArtifactWithLink {
     artifact: {
       id: row.artifactId,
       storageKey: row.storageKey,
+      backend: row.backend,
+      versionId: row.versionId,
+      etag: row.etag,
       sizeBytes,
       sha256: row.sha256,
       kind: row.kind,
@@ -64,7 +70,9 @@ const selectLink = (sql: Sql) => sql`
   select wa.id, wa.work_id as "workId", wa.artifact_id as "artifactId",
          wa.role, wa.origin, wa.origin_ref as "originRef", wa.filename,
          wa.actor_id as "actorId", wa.metadata, wa.created_at as "createdAt",
-         a.storage_key as "storageKey", a.size_bytes as "sizeBytes",
+         a.storage_key as "storageKey", a.storage_backend as "backend",
+         a.storage_version as "versionId", a.storage_etag as "etag",
+         a.size_bytes as "sizeBytes",
          a.sha256, a.kind, a.media_type as "mediaType"
   from work_artifacts wa
   join artifacts a on a.id = wa.artifact_id

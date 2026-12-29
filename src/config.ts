@@ -116,6 +116,85 @@ export function remoteSourceConfig(
   };
 }
 
+export type ArtifactStorageConfig =
+  | { readonly backend: 'local' }
+  | {
+      readonly backend: 's3';
+      readonly endpoint: string;
+      readonly region: string;
+      readonly accessKeyId: string;
+      readonly secretAccessKey: string;
+      readonly sessionToken?: string;
+      readonly bucket: string;
+      readonly prefix: string;
+      readonly forcePathStyle: boolean;
+      readonly timeoutMs: number;
+      readonly partSizeBytes: number;
+      readonly maxRetries: number;
+    };
+
+function booleanValue(
+  value: string | undefined,
+  fallback: boolean,
+  label: string,
+): boolean {
+  if (value === undefined) return fallback;
+  if (value === 'true') return true;
+  if (value === 'false') return false;
+  throw new Error(`${label} must be true or false`);
+}
+
+export function artifactStorageConfig(
+  env: NodeJS.ProcessEnv = process.env,
+): ArtifactStorageConfig {
+  const backend = env.CLIPFLOW_ARTIFACT_STORAGE_BACKEND?.trim() || 'local';
+  if (backend === 'local') return { backend: 'local' };
+  if (backend !== 's3')
+    throw new Error('CLIPFLOW_ARTIFACT_STORAGE_BACKEND must be local or s3');
+  const endpoint = env.CLIPFLOW_S3_ENDPOINT?.trim();
+  const region = env.CLIPFLOW_S3_REGION?.trim();
+  const accessKeyId = env.CLIPFLOW_S3_ACCESS_KEY_ID?.trim();
+  const secretAccessKey = env.CLIPFLOW_S3_SECRET_ACCESS_KEY?.trim();
+  const bucket = env.CLIPFLOW_ARTIFACT_BUCKET?.trim();
+  if (!endpoint || !region || !accessKeyId || !secretAccessKey || !bucket)
+    throw new Error(
+      'CLIPFLOW_S3_ENDPOINT, CLIPFLOW_S3_REGION, CLIPFLOW_S3_ACCESS_KEY_ID, CLIPFLOW_S3_SECRET_ACCESS_KEY and CLIPFLOW_ARTIFACT_BUCKET must be set together',
+    );
+  const sessionToken = env.CLIPFLOW_S3_SESSION_TOKEN?.trim();
+  return {
+    backend: 's3',
+    endpoint,
+    region,
+    accessKeyId,
+    secretAccessKey,
+    ...(sessionToken ? { sessionToken } : {}),
+    bucket,
+    prefix: env.CLIPFLOW_ARTIFACT_PREFIX?.trim() || 'artifacts',
+    forcePathStyle: booleanValue(
+      env.CLIPFLOW_S3_FORCE_PATH_STYLE,
+      true,
+      'CLIPFLOW_S3_FORCE_PATH_STYLE',
+    ),
+    timeoutMs: positiveInteger(
+      env.CLIPFLOW_S3_TIMEOUT_MS,
+      60_000,
+      'CLIPFLOW_S3_TIMEOUT_MS',
+    ),
+    partSizeBytes: positiveInteger(
+      env.CLIPFLOW_S3_PART_SIZE_BYTES,
+      8 * 1024 * 1024,
+      'CLIPFLOW_S3_PART_SIZE_BYTES',
+      1024 * 1024 * 1024,
+    ),
+    maxRetries: nonnegativeInteger(
+      env.CLIPFLOW_S3_MAX_RETRIES,
+      3,
+      'CLIPFLOW_S3_MAX_RETRIES',
+      10,
+    ),
+  };
+}
+
 export function sourceUrlKey(
   env: NodeJS.ProcessEnv = process.env,
 ): Buffer | undefined {

@@ -37,11 +37,6 @@ interface PartDescriptor {
   readonly etag: string;
 }
 
-function abortIf(signal: AbortSignal | undefined, error: S3HttpError): void {
-  if (signal?.aborted) throw new ObjectStorageError('ABORTED');
-  throw error;
-}
-
 function mapError(error: unknown): never {
   if (error instanceof ObjectStorageError) throw error;
   if (error instanceof S3HttpError) {

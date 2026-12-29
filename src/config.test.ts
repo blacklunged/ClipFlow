@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import {
   apiHost,
   apiPort,
+  artifactStorageConfig,
   positiveInteger,
   remoteSourceConfig,
   sourceUrlKey,
@@ -103,6 +104,54 @@ describe('sourceUrlKey', () => {
     assert.throws(() => sourceUrlKey({ CLIPFLOW_SOURCE_URL_KEY: 'secret' }));
     assert.throws(() =>
       sourceUrlKey({ CLIPFLOW_SOURCE_URL_KEY: '00'.repeat(31) }),
+    );
+  });
+});
+
+describe('artifactStorageConfig', () => {
+  it('uses local storage by default and accepts an explicit S3 backend', () => {
+    assert.deepEqual(artifactStorageConfig({}), { backend: 'local' });
+    const configured = artifactStorageConfig({
+      CLIPFLOW_ARTIFACT_STORAGE_BACKEND: 's3',
+      CLIPFLOW_S3_ENDPOINT: 'http://minio:9000',
+      CLIPFLOW_S3_REGION: 'us-east-1',
+      CLIPFLOW_S3_ACCESS_KEY_ID: 'access',
+      CLIPFLOW_S3_SECRET_ACCESS_KEY: 'secret',
+      CLIPFLOW_ARTIFACT_BUCKET: 'clipflow',
+      CLIPFLOW_ARTIFACT_PREFIX: 'media',
+      CLIPFLOW_S3_FORCE_PATH_STYLE: 'false',
+      CLIPFLOW_S3_PART_SIZE_BYTES: '5242880',
+      CLIPFLOW_S3_MAX_RETRIES: '2',
+    });
+    assert.equal(configured.backend, 's3');
+    if (configured.backend !== 's3') throw new Error('expected S3');
+    assert.equal(configured.bucket, 'clipflow');
+    assert.equal(configured.prefix, 'media');
+    assert.equal(configured.forcePathStyle, false);
+    assert.equal(configured.partSizeBytes, 5_242_880);
+    assert.equal(configured.maxRetries, 2);
+  });
+
+  it('rejects incomplete or invalid S3 settings before bootstrap', () => {
+    assert.throws(() =>
+      artifactStorageConfig({ CLIPFLOW_ARTIFACT_STORAGE_BACKEND: 'ftp' }),
+    );
+    assert.throws(() =>
+      artifactStorageConfig({
+        CLIPFLOW_ARTIFACT_STORAGE_BACKEND: 's3',
+        CLIPFLOW_S3_ENDPOINT: 'http://minio:9000',
+      }),
+    );
+    assert.throws(() =>
+      artifactStorageConfig({
+        CLIPFLOW_ARTIFACT_STORAGE_BACKEND: 's3',
+        CLIPFLOW_S3_ENDPOINT: 'http://minio:9000',
+        CLIPFLOW_S3_REGION: 'us-east-1',
+        CLIPFLOW_S3_ACCESS_KEY_ID: 'access',
+        CLIPFLOW_S3_SECRET_ACCESS_KEY: 'secret',
+        CLIPFLOW_ARTIFACT_BUCKET: 'clipflow',
+        CLIPFLOW_S3_FORCE_PATH_STYLE: 'yes',
+      }),
     );
   });
 });

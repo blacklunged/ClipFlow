@@ -18,6 +18,7 @@ import { hostname } from 'node:os';
 import { dirname } from 'node:path';
 import postgres from 'postgres';
 import {
+  artifactStorageConfig,
   positiveInteger,
   remoteSourceConfig,
   sourceUrlKey,
@@ -38,6 +39,7 @@ import {
   markTemporaryPathActive,
 } from './infrastructure/process/temporary-artifacts.js';
 import { SqlArtifactRegistry } from './infrastructure/storage/sql-artifact-registry.js';
+import { createArtifactStorageRuntime } from './infrastructure/storage/artifact-storage-runtime.js';
 import { SqlRemoteImportRepository } from './infrastructure/storage/sql-remote-import-repository.js';
 import {
   AesGcmSourceCredentialCodec,
@@ -57,9 +59,9 @@ import { BackgroundRenderHandler } from './modules/pipeline/background-render.js
 import { EPISODE_SELECTION_STAGE } from './modules/pipeline/step-state.js';
 import { WorkRepository } from './modules/pipeline/work.js';
 import { PipelineWorkerRunner } from './modules/pipeline/worker-runner.js';
-import { LocalAcceptedObjects } from './modules/sources/accepted-object.js';
 import { ChunkedUploadService } from './modules/sources/chunked-upload.js';
 import { MediaIntake } from './modules/sources/media-intake.js';
+import { MaterializedWorkArtifactRepository } from './modules/sources/materialized-work-artifacts.js';
 import { RoleMediaValidator } from './modules/sources/media-validator.js';
 import { RemoteFileImporter } from './modules/sources/remote-file-import.js';
 import { ResumableObjectStager } from './modules/sources/resumable-object-stager.js';
@@ -70,6 +72,8 @@ if (!databaseUrl)
   throw new Error('DATABASE_URL is required for the background worker');
 
 const artifactDir = process.env.CLIPFLOW_ARTIFACT_DIR ?? '.clipflow/artifacts';
+const materializedDir =
+  process.env.CLIPFLOW_MATERIALIZED_DIR ?? '.clipflow/materialized';
 const stagingDir = process.env.CLIPFLOW_STAGING_DIR ?? '.clipflow/staging';
 const uploadsDir = process.env.CLIPFLOW_UPLOAD_DIR ?? '.clipflow/uploads';
 const maxUploadBytes = positiveInteger(
@@ -116,6 +120,7 @@ const workerId =
   process.env.CLIPFLOW_WORKER_ID?.trim() ||
   `worker-${hostname()}-${process.pid}-${randomUUID().slice(0, 8)}`;
 const remoteConfig = remoteSourceConfig(process.env);
+const storageConfig = artifactStorageConfig(process.env);
 const remoteMaxAttempts = 4;
 const readinessFile =
   process.env.CLIPFLOW_WORKER_READY_FILE?.trim() || undefined;
@@ -123,8 +128,17 @@ const readinessFile =
 const db = postgres(databaseUrl);
 const works = new WorkRepository(db);
 const artifacts = new SqlArtifactRegistry(db, 'video', 'video/mp4');
-const objects = new LocalAcceptedObjects(artifactDir, artifacts);
-const links = new SqlWorkArtifactRepository(db);
+const artifactStorage = createArtifactStorageRuntime({
+  config: storageConfig,
+  registry: artifacts,
+  artifactDirectory: artifactDir,
+  materializedDirectory: materializedDir,
+});
+const objects = artifactStorage.committer;
+const links = new MaterializedWorkArtifactRepository(
+  new SqlWorkArtifactRepository(db),
+  artifactStorage.materializer,
+);
 const probe = new FfprobeMediaProbe(
   process.env.CLIPFLOW_FFPROBE_BIN ?? 'ffprobe',
   ffprobeTimeoutMs,
@@ -154,7 +168,7 @@ const remoteImporter = new RemoteFileImporter(
   (repositories) =>
     new MediaIntake(
       validator,
-      new LocalAcceptedObjects(artifactDir, repositories.artifacts),
+      artifactStorage.committerFor(repositories.artifacts),
       repositories.links,
     ),
   remoteImports,
@@ -254,7 +268,7 @@ const episodeSelection = new BackgroundEpisodeSelectionHandler(
   new HighlightService(
     new SqlHighlightRepository(db),
     works,
-    new SqlHighlightSourceCatalog(db),
+    new SqlHighlightSourceCatalog(db, artifactStorage.materializer),
   ),
 );
 const runner = new PipelineWorkerRunner(db, {
@@ -312,6 +326,11 @@ async function runWorker(): Promise<void> {
     await setReadiness(false).catch((error: unknown) => {
       process.stderr.write(
         `ClipFlow worker readiness cleanup failed: ${String(error)}\n`,
+      );
+    });
+    await artifactStorage.close().catch((error: unknown) => {
+      process.stderr.write(
+        `ClipFlow worker object cleanup failed: ${String(error)}\n`,
       );
     });
     await db.end();
