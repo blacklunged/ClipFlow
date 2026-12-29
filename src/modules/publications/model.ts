@@ -87,6 +87,14 @@ function requireUtc(value: string, field: string): void {
     throw new PublicationDomainError('INVALID_PUBLICATION', field);
 }
 
+function hasControlCharacters(value: string): boolean {
+  for (const character of value) {
+    const code = character.charCodeAt(0);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
 export function isOccupying(state: PublicationState): boolean {
   return OCCUPYING_PUBLICATION_STATES.includes(state);
 }
@@ -108,7 +116,7 @@ export function validateOverride(input: {
   if (
     reason.length === 0 ||
     reason.length > 2000 ||
-    /[\u0000-\u001f]/.test(reason)
+    hasControlCharacters(reason)
   )
     throw new PublicationDomainError('INVALID_OVERRIDE', 'reason');
   if (!input.confirmedRisk)
