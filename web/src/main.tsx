@@ -4,6 +4,7 @@ import { App } from './App.js';
 import { Workspace } from './workspace.js';
 import { MediaPage } from './workspace-media.js';
 import { PresetsPage } from './workspace-presets.js';
+import { PublishingPage } from './workspace-publishing.js';
 import { QueuePage } from './workspace-runs.js';
 import '@fontsource-variable/inter';
 import './styles.css';
@@ -33,6 +34,19 @@ createRoot(root).render(
             return <QueuePage api={api} csrfToken={csrfToken} id={path[0]} />;
           if (section === 'presets')
             return <PresetsPage api={api} csrfToken={csrfToken} path={path} />;
+          if (
+            section === 'review' ||
+            section === 'publications' ||
+            section === 'channels'
+          )
+            return (
+              <PublishingPage
+                api={api}
+                csrfToken={csrfToken}
+                page={section}
+                id={path[0]}
+              />
+            );
           return null;
         }}
       />

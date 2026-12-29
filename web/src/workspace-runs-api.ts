@@ -25,20 +25,18 @@ export interface WorkspaceRunOverrides {
 export interface WorkspaceRunSummary {
   id: string;
   sourceWorkId: string;
-  sourceAssetId: string;
-  sourceTitle?: string;
+  sourceArtifactId: string;
+  sourceTitle: string;
   title: string;
   presetWorkId: string;
   presetId: string;
   presetVersion: number;
-  presetSnapshot: RenderPresetSnapshot;
+  presetName: string;
   status: WorkspaceRunStatus;
   createdAt: string;
-  settings?: WorkspacePresetSettings;
-  overrides?: WorkspaceRunOverrides;
-  errorCode?: string | null;
-  totalScenes?: number;
-  completedScenes?: number;
+  sceneCount: number;
+  completedSceneCount: number;
+  failedSceneCount: number;
 }
 
 export interface WorkspaceRunScene {
@@ -52,13 +50,13 @@ export interface WorkspaceRunScene {
   overrides?: WorkspaceRunOverrides;
   status: WorkspaceSceneStatus;
   artifactId?: string | null;
-  clipVersionId?: string | null;
+  versionId?: string | null;
   errorCode?: string | null;
 }
 
 export interface WorkspaceRunOperation {
-  id: string;
-  kind: string;
+  operationId: string;
+  kind?: string;
   status: string;
   sceneId?: string | null;
   errorCode?: string | null;
@@ -66,26 +64,31 @@ export interface WorkspaceRunOperation {
 
 export interface WorkspaceRunDetail {
   run: WorkspaceRunSummary;
+  presetSnapshot: RenderPresetSnapshot;
+  settings: {
+    workspace: WorkspacePresetSettings;
+    layers: RenderPresetSnapshot['preset']['layers'];
+    captions: RenderPresetSnapshot['preset']['captions'];
+  };
+  errorCode?: string | null;
   scenes: WorkspaceRunScene[];
   operations: WorkspaceRunOperation[];
 }
 
 export interface WorkspaceRunInput extends WorkspaceRunOverrides {
   sourceWorkId: string;
-  sourceAssetId: string;
+  sourceArtifactId: string;
   presetWorkId: string;
   presetId: string;
   presetVersion: number;
-  mode: 'episode' | 'whole';
-  title?: string;
-  sceneSelectionPolicy: 'manual' | 'auto';
+  transcript?: { transcriptId: string; revision: number };
 }
 
 const pathFor = (id: string, suffix = '') =>
   `/workspace/runs/${encodeURIComponent(id)}${suffix}`;
 
 export function listWorkspaceRuns(api: ClipFlowApi, signal?: AbortSignal) {
-  return api.json<{ items: WorkspaceRunSummary[]; nextCursor: string | null }>(
+  return api.json<{ items: WorkspaceRunSummary[] }>(
     '/workspace/runs?limit=100',
     'GET',
     undefined,

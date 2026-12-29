@@ -87,9 +87,14 @@ function QueueList({ api }: { api: ClipFlowApi }) {
     4000,
   );
   const [filter, setFilter] = useState(0);
+  const sourceArtifactId = new URLSearchParams(location.search).get(
+    'sourceArtifactId',
+  );
   const matches: readonly string[] = filters[filter].values;
   const runs = (resource.data?.items ?? []).filter(
-    ({ status }) => !matches.length || matches.includes(status),
+    (run) =>
+      (!sourceArtifactId || run.sourceArtifactId === sourceArtifactId) &&
+      (!matches.length || matches.includes(run.status)),
   );
   return (
     <>
@@ -134,17 +139,16 @@ function QueueList({ api }: { api: ClipFlowApi }) {
                   <a href={runUrl(run.id)}>{run.sourceTitle ?? run.title}</a>
                 </h2>
                 <p className="workspace-muted">
-                  {run.presetSnapshot?.preset.workspace?.title ?? run.presetId}{' '}
-                  · v{run.presetVersion}
+                  {run.presetName} · v{run.presetVersion}
                 </p>
               </div>
               <RunStatus status={run.status} />
               <time dateTime={run.createdAt}>
                 {workspaceDate(run.createdAt)}
               </time>
-              {Boolean(run.totalScenes) && (
+              {Boolean(run.sceneCount) && (
                 <span className="workspace-time">
-                  {run.completedScenes ?? 0} / {run.totalScenes}
+                  {run.completedSceneCount} / {run.sceneCount}
                 </span>
               )}
               <a className="workspace-button" href={runUrl(run.id)}>
@@ -211,13 +215,10 @@ function NewRun({ api, csrfToken }: { api: ClipFlowApi; csrfToken: string }) {
     try {
       const response = await createWorkspaceRun(api, csrfToken, {
         sourceWorkId: source.link.workId,
-        sourceAssetId: source.artifact.id,
+        sourceArtifactId: source.artifact.id,
         presetWorkId: preset.workId,
         presetId: preset.snapshot.id,
         presetVersion: preset.snapshot.version,
-        mode,
-        sceneSelectionPolicy: settings.autoRender ? 'auto' : 'manual',
-        title: source.link.filename,
         settings,
         layers: draft.layers,
         captions: draft.captions,
@@ -563,7 +564,7 @@ function RunDetail({
     listMediaCatalog({ kind: 'source' }, signal),
   );
   const source = sourceCatalog.data?.find(
-    (entry) => entry.artifact.id === run.sourceAssetId,
+    (entry) => entry.artifact.id === run.sourceArtifactId,
   );
   const initialSceneId =
     new URLSearchParams(window.location.search).get('scene') ?? '';
@@ -582,7 +583,7 @@ function RunDetail({
   }));
   const active = scenes.find(({ id }) => id === activeId) ?? scenes[0];
   const selected = scenes.filter(({ selected }) => selected);
-  const baseDraft = run.presetSnapshot?.preset;
+  const baseDraft = data.presetSnapshot.preset;
   const baseSettings = baseDraft?.workspace ?? {
     ...DEFAULT_WORKSPACE_SETTINGS,
     title: run.title || run.presetId,
@@ -591,12 +592,11 @@ function RunDetail({
     ...baseDraft,
     workspace: {
       ...baseSettings,
-      ...run.settings,
-      ...run.overrides?.settings,
+      ...data.settings.workspace,
       ...batch?.settings,
     },
-    layers: batch?.layers ?? run.overrides?.layers ?? baseDraft.layers,
-    captions: batch?.captions ?? run.overrides?.captions ?? baseDraft.captions,
+    layers: batch?.layers ?? data.settings.layers ?? baseDraft.layers,
+    captions: batch?.captions ?? data.settings.captions ?? baseDraft.captions,
   };
   const sceneDraft = batchDraft && {
     ...batchDraft,
@@ -711,9 +711,9 @@ function RunDetail({
         {' · '}
         {workspaceDate(run.createdAt)} · {scenes.length} сцен
       </p>
-      {run.errorCode && (
+      {data.errorCode && (
         <p className="workspace-error" role="alert">
-          {run.errorCode}
+          {data.errorCode}
         </p>
       )}
       {active && sceneDraft && batchDraft ? (
@@ -749,10 +749,8 @@ function RunDetail({
                   {scene.errorCode && (
                     <p className="workspace-error">{scene.errorCode}</p>
                   )}
-                  {scene.clipVersionId && (
-                    <a
-                      href={`/review/${encodeURIComponent(scene.clipVersionId)}`}
-                    >
+                  {scene.versionId && (
+                    <a href={`/review/${encodeURIComponent(scene.versionId)}`}>
                       Открыть проверку
                     </a>
                   )}
@@ -773,7 +771,7 @@ function RunDetail({
                                 api,
                                 csrfToken,
                                 run.id,
-                                operation.id,
+                                operation.operationId,
                               );
                             });
                         }}
@@ -882,7 +880,7 @@ function RunDetail({
       {data.operations
         .filter(({ sceneId }) => !sceneId)
         .map((operation) => (
-          <p key={operation.id} className="workspace-actions">
+          <p key={operation.operationId} className="workspace-actions">
             {operation.kind === 'recognition'
               ? 'Распознавание'
               : operation.kind === 'selection'
@@ -900,7 +898,7 @@ function RunDetail({
                       api,
                       csrfToken,
                       run.id,
-                      operation.id,
+                      operation.operationId,
                     );
                   })
                 }
@@ -932,15 +930,20 @@ function RunPage({
     (signal) => getWorkspaceRun(api, id, signal),
     3500,
   );
-  return resource.loading || resource.error || !resource.data ? (
+  return resource.loading || !resource.data ? (
     <WorkspaceFeedback {...resource} retry={resource.refresh} />
   ) : (
-    <RunDetail
-      api={api}
-      csrfToken={csrfToken}
-      data={resource.data}
-      refresh={resource.refresh}
-    />
+    <>
+      {resource.error && (
+        <WorkspaceFeedback error={resource.error} retry={resource.refresh} />
+      )}
+      <RunDetail
+        api={api}
+        csrfToken={csrfToken}
+        data={resource.data}
+        refresh={resource.refresh}
+      />
+    </>
   );
 }
 

@@ -55,6 +55,7 @@ import { ClipLibraryController } from './infrastructure/http/clip-library-contro
 import { sendPreviewBytes } from './infrastructure/http/range-stream.js';
 import { HttpsSourceUrlNormalizer } from './infrastructure/http/source-url.js';
 import { WorkspacePresetController } from './infrastructure/http/workspace-preset-controller.js';
+import { WorkspacePublishingController } from './infrastructure/http/workspace-publishing-controller.js';
 import { ClipyyyAdapter } from './infrastructure/media/clipyyy-adapter.js';
 import { ClipyyyAsrAdapter } from './infrastructure/media/clipyyy-asr-adapter.js';
 import { FfmpegBannerFrameExtractor } from './infrastructure/media/ffmpeg-banner-frame.js';
@@ -97,6 +98,7 @@ import {
 import { SqlTranscriptCache } from './infrastructure/storage/sql-transcript-cache.js';
 import { SqlUploadSessionRepository } from './infrastructure/storage/sql-upload-session-repository.js';
 import { SqlWorkArtifactRepository } from './infrastructure/storage/sql-work-artifact-repository.js';
+import { SqlWorkspacePublishing } from './infrastructure/storage/sql-workspace-publishing.js';
 import { OperatorSession } from './modules/access/session.js';
 import { verifyManualResult } from './modules/access/verify-result.js';
 import { CatalogError } from './modules/catalog/errors.js';
@@ -2534,6 +2536,7 @@ async function bootstrap(): Promise<void> {
       WorksController,
       CatalogController,
       WorkspacePresetController,
+      WorkspacePublishingController,
       MediaCatalogController,
       WorkMediaLinkController,
       ClipLibraryController,
@@ -2545,6 +2548,19 @@ async function bootstrap(): Promise<void> {
       { provide: 'DATABASE', useValue: db },
       { provide: 'SESSION', useValue: session },
       { provide: 'MEDIA_CATALOG', useValue: new MediaCatalogService(db) },
+      {
+        provide: 'WORKSPACE_PUBLISHING',
+        useValue: new SqlWorkspacePublishing(db),
+      },
+      {
+        provide: 'ARTIFACT_BYTES_REMOVER',
+        useValue: {
+          async removeAcceptedArtifact(id: string) {
+            const artifact = await artifacts.getPendingRemoval(id);
+            if (artifact) await artifactStorage.remove(artifact);
+          },
+        },
+      },
       { provide: 'WORKS', useValue: works },
       { provide: 'ARTIFACTS', useValue: artifacts },
       { provide: 'ARTIFACT_TAGS', useValue: artifactTags },
