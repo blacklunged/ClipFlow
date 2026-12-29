@@ -24,6 +24,7 @@ interface EpisodeSelection {
   transcriptId: string;
   revision: number;
   genre: 'series' | 'standup';
+  framing?: 'center' | 'face';
   count: number;
   minSeconds: number;
   maxSeconds: number;
@@ -41,7 +42,10 @@ export interface EpisodeSelectionMedia {
 export interface EpisodeSceneEngine {
   select(
     input: EpisodeSelectionMedia &
-      Pick<EpisodeSelection, 'genre' | 'count' | 'minSeconds' | 'maxSeconds'>,
+      Pick<
+        EpisodeSelection,
+        'genre' | 'framing' | 'count' | 'minSeconds' | 'maxSeconds'
+      >,
     signal: AbortSignal,
   ): Promise<ClipCandidate[]>;
 }
@@ -60,6 +64,7 @@ function parse(value: unknown): EpisodeSelection {
     transcriptId,
     revision,
     genre,
+    framing,
     count,
     minSeconds,
     maxSeconds,
@@ -73,6 +78,7 @@ function parse(value: unknown): EpisodeSelection {
     !Number.isSafeInteger(revision) ||
     revision < 1 ||
     (genre !== 'series' && genre !== 'standup') ||
+    (framing !== undefined && framing !== 'center' && framing !== 'face') ||
     typeof count !== 'number' ||
     !Number.isSafeInteger(count) ||
     count < 1 ||
@@ -92,6 +98,7 @@ function parse(value: unknown): EpisodeSelection {
     transcriptId,
     revision,
     genre,
+    ...(framing ? { framing } : {}),
     count,
     minSeconds,
     maxSeconds,

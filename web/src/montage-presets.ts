@@ -172,6 +172,7 @@ export const MONTAGE_PRESETS: readonly MontagePreset[] = [
 export const EPISODE_MONTAGE_PRESET = {
   id: 'episode-scenes-v1',
   title: 'Сериалы и стендап',
+  framing: 'center',
   layout: createDefaultLayout('cover'),
   captionStyle: MONTAGE_PRESETS[0].captionStyle,
   defaults: {

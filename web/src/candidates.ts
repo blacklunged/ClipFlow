@@ -49,6 +49,7 @@ export interface CandidateRenderOptions {
   captions: RenderCaptionReference | null;
   captionStyle: CaptionStyleSettings | null;
   idempotencyKey?: string;
+  useSceneFraming?: boolean;
 }
 
 export function candidateSelectionSummary(
@@ -215,7 +216,9 @@ export function candidateRenderInput(
     endMs: scene.endMs,
     profile: options.profile,
     layout: options.layout,
-    ...(scene.framing ? { framing: scene.framing } : {}),
+    ...(scene.framing && options.useSceneFraming !== false
+      ? { framing: scene.framing }
+      : {}),
     ...(options.captions
       ? {
           captions: options.captions,

@@ -154,6 +154,7 @@ export function EpisodePresetForm({
         ...reference,
         sourceArtifactId: source.artifact.id,
         genre,
+        framing: preset.framing,
         count: Number(count),
         minSeconds: Number(minimum),
         maxSeconds: Number(maximum),
@@ -282,6 +283,7 @@ export function EpisodePresetForm({
           const input = candidateRenderInput(scene, {
             profile: asPreview ? 'vertical-360-preview' : 'vertical-1080-v1',
             layout: preset.layout,
+            useSceneFraming: false,
             captions: {
               transcriptId: captions.id,
               revision: captions.revision,
@@ -486,11 +488,7 @@ export function EpisodePresetForm({
                     {((scene.endMs - scene.startMs) / 1000).toFixed(1)} с
                   </label>
                   <p>{scene.sentences[0]?.text.slice(0, 150)}</p>
-                  <p className="meta">
-                    {scene.framing?.mode === 'face'
-                      ? 'Кадрирование по лицу'
-                      : 'Центральное кадрирование'}
-                  </p>
+                  <p className="meta">Фиксированный кадр по центру</p>
                   {midrollEnabled && (
                     <label>
                       Мидролл после начала сцены, с

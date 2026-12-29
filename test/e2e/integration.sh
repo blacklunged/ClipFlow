@@ -313,14 +313,19 @@ result = []
 for rank, offset in enumerate((0, 2), 1):
     sentences = source["segments"][offset:offset + 2]
     start, end = sentences[0]["startMs"], sentences[-1]["endMs"]
+    mode = source.get("framing", "face")
+    boxes = (
+        [{"startMs": start, "x": (width - 50) // 2, "y": 0, "width": 50, "height": height}]
+        if mode == "center"
+        else [{"startMs": start, "x": 30, "y": 0, "width": 50, "height": height},
+              {"startMs": start + 2000, "x": 60, "y": 0, "width": 50, "height": height}]
+    )
     result.append({
         "id": f"test-scene-{rank}", "rank": rank, "title": "Test scene",
         "startMs": start, "endMs": end, "hookStartMs": start,
         "punchlineStartMs": sentences[1]["startMs"], "lastSentenceEndMs": end,
         "sentences": sentences,
-        "framing": {"mode": "face", "sourceWidth": width, "sourceHeight": height,
-                    "boxes": [{"startMs": start, "x": 30, "y": 0, "width": 50, "height": height},
-                              {"startMs": start + 2000, "x": 60, "y": 0, "width": 50, "height": height}]},
+        "framing": {"mode": mode, "sourceWidth": width, "sourceHeight": height, "boxes": boxes},
     })
 print(json.dumps(result))
 SCRIPT

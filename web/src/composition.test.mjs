@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { candidateRenderInput } from './candidates.ts';
 import {
   copyCompositionVariant,
   createCompositionGuideVisibility,
@@ -67,4 +68,37 @@ test('editor guide toggles stay separate from an export layout', () => {
     zoom: 1,
   });
   assert.equal(Object.hasOwn(layout, 'guides'), false);
+});
+
+test('fixed episode crop ignores saved face movements and keeps the scene bounds', () => {
+  const framing = {
+    mode: 'face',
+    sourceWidth: 640,
+    sourceHeight: 360,
+    boxes: [
+      { startMs: 1000, x: 110, y: 0, width: 202, height: 360 },
+      { startMs: 3500, x: 285, y: 0, width: 202, height: 360 },
+    ],
+  };
+  const scene = {
+    sourceArtifactId: 'video-1',
+    startMs: 1000,
+    endMs: 8600,
+    framing,
+  };
+  const options = {
+    profile: 'vertical-1080-v1',
+    layout: { kind: 'cover', focusX: 0.5, focusY: 0.5, zoom: 1 },
+    captions: null,
+    captionStyle: null,
+  };
+  const fixed = candidateRenderInput(scene, {
+    ...options,
+    useSceneFraming: false,
+  });
+  assert.equal(fixed.layout, options.layout);
+  assert.equal(fixed.startMs, 1000);
+  assert.equal(fixed.endMs, 8600);
+  assert.equal(fixed.framing, undefined);
+  assert.deepEqual(candidateRenderInput(scene, options).framing, framing);
 });

@@ -30,6 +30,8 @@ INSTRUCTIONS = {
 def frame_boxes(request, start, end):
     width, height = request["width"], request["height"]
     centered = center_plan(width, height, 9 / 16, None)
+    if request.get("framing") == "center":
+        return centered
     model = Path(request["faceModel"])
     if not model.is_file():
         return centered

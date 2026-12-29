@@ -175,6 +175,7 @@ export interface BackgroundUploadAcceptedView {
 export interface EpisodeSelectionInput extends RenderCaptionReference {
   sourceArtifactId: string;
   genre: 'series' | 'standup';
+  framing?: 'center' | 'face';
   count: number;
   minSeconds: number;
   maxSeconds: number;

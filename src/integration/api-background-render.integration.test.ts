@@ -1830,6 +1830,7 @@ test('episode selection saves scenes and framing for portrait renders with or wi
     ...caption,
     sourceArtifactId,
     genre: 'series',
+    framing: 'center',
     count: 2,
     minSeconds: 5,
     maxSeconds: 10,
@@ -1890,7 +1891,7 @@ test('episode selection saves scenes and framing for portrait renders with or wi
       startMs: number;
       endMs: number;
       selectionRunId: string;
-      framing: { mode: string };
+      framing: { mode: string; boxes: unknown[] };
     }>
   ).sort((a, b) => a.startMs - b.startMs);
   assert.deepEqual(
@@ -1904,7 +1905,8 @@ test('episode selection saves scenes and framing for portrait renders with or wi
     scenes.every(
       (scene) =>
         scene.selectionRunId === accepted.runId &&
-        scene.framing.mode === 'face',
+        scene.framing.mode === 'center' &&
+        scene.framing.boxes.length === 1,
     ),
   );
   const first = scenes[0];
