@@ -67,6 +67,9 @@ export const artifacts = pgTable(
     kind: text('kind').notNull(),
     schemaVersion: integer('schema_version').notNull(),
     storageKey: text('storage_key').notNull(),
+    storageBackend: text('storage_backend').notNull().default('local'),
+    storageVersion: text('storage_version'),
+    storageEtag: text('storage_etag'),
     sha256: char('sha256', { length: 64 }).notNull(),
     sizeBytes: bigint('size_bytes', { mode: 'number' }).notNull(),
     mediaType: text('media_type').notNull(),
@@ -85,6 +88,11 @@ export const artifacts = pgTable(
       'artifacts_validation_status',
       sql`${table.validationStatus} IN ('candidate', 'accepted', 'rejected')`,
     ),
+    check(
+      'artifacts_storage_backend',
+      sql`${table.storageBackend} IN ('local', 's3')`,
+    ),
+    index('artifacts_storage_backend_idx').on(table.storageBackend),
   ],
 );
 

@@ -14,9 +14,19 @@ export class SqlArtifactRegistry implements ArtifactRegistry {
 
   async get(id: string): Promise<AcceptedObject | undefined> {
     const rows = await this.sql<
-      { id: string; storageKey: string; sizeBytes: string; sha256: string }[]
+      {
+        id: string;
+        storageKey: string;
+        backend: 'local' | 's3';
+        versionId: string | null;
+        etag: string | null;
+        sizeBytes: string;
+        sha256: string;
+      }[]
     >`
-      select id, storage_key as "storageKey", size_bytes as "sizeBytes", sha256
+      select id, storage_key as "storageKey", storage_backend as "backend",
+             storage_version as "versionId", storage_etag as "etag",
+             size_bytes as "sizeBytes", sha256
       from artifacts where id = ${id} and validation_status = 'accepted'
     `;
     const row = rows[0];
@@ -35,14 +45,18 @@ export class SqlArtifactRegistry implements ArtifactRegistry {
       {
         id: string;
         storageKey: string;
+        backend: 'local' | 's3';
+        versionId: string | null;
+        etag: string | null;
         sizeBytes: string;
         sha256: string;
         kind: string;
         mediaType: string;
       }[]
     >`
-      select id, storage_key as "storageKey", size_bytes as "sizeBytes", sha256,
-             kind, media_type as "mediaType"
+      select id, storage_key as "storageKey", storage_backend as "backend",
+             storage_version as "versionId", storage_etag as "etag",
+             size_bytes as "sizeBytes", sha256, kind, media_type as "mediaType"
       from artifacts
       where sha256 = ${sha256} and size_bytes = ${sizeBytes}
         and validation_status = 'accepted'
@@ -60,9 +74,13 @@ export class SqlArtifactRegistry implements ArtifactRegistry {
   async insert(value: AcceptedObject): Promise<void> {
     await this.sql`
       insert into artifacts
-        (id, kind, schema_version, storage_key, sha256, size_bytes, media_type, validation_status)
+        (id, kind, schema_version, storage_key, storage_backend, storage_version,
+         storage_etag, sha256, size_bytes, media_type, validation_status)
       values
-        (${value.id}, ${value.kind ?? this.kind}, 1, ${value.storageKey}, ${value.sha256}, ${value.sizeBytes}, ${value.mediaType ?? this.mediaType}, 'accepted')
+        (${value.id}, ${value.kind ?? this.kind}, 1, ${value.storageKey},
+         ${value.backend ?? 'local'}, ${value.versionId ?? null},
+         ${value.etag ?? null}, ${value.sha256}, ${value.sizeBytes},
+         ${value.mediaType ?? this.mediaType}, 'accepted')
     `;
   }
 }

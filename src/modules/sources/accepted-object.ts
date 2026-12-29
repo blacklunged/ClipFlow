@@ -6,7 +6,11 @@ import type { StagedObject } from './stage-object.js';
 
 export interface AcceptedObject {
   id: string;
+  /** Opaque object key. For the local backend it is a path inside the storage root. */
   storageKey: string;
+  backend?: 'local' | 's3';
+  versionId?: string | null;
+  etag?: string | null;
   sizeBytes: number;
   sha256: string;
   kind?: string;
@@ -69,6 +73,9 @@ export class LocalAcceptedObjects {
     const value = {
       id: staged.id,
       storageKey,
+      backend: 'local' as const,
+      versionId: null,
+      etag: null,
       sizeBytes: staged.sizeBytes,
       sha256: staged.sha256,
       ...descriptor,
