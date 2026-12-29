@@ -427,8 +427,10 @@ export class SqlWorkspaceRunRepository {
     scenes: readonly WorkspaceSceneInput[],
   ): Promise<boolean> {
     return this.sql.begin(async (tx) => {
-      const rows = await tx<{ id: string; auto_render: boolean }[]>`
-        SELECT id, auto_render FROM workspace_runs
+      const rows = await tx<
+        { id: string; auto_render: boolean; status: WorkspaceRunStatus }[]
+      >`
+        SELECT id, auto_render, status FROM workspace_runs
         WHERE id = ${runId} AND actor_id = ${actorId}
           AND (selection_run_id = ${selectionRunId}
             OR selection_request_key = (
@@ -447,10 +449,11 @@ export class SqlWorkspaceRunRepository {
         await this.insertScenes(tx, runId, scenes);
       await tx`
         UPDATE workspace_runs
-        SET status = CASE WHEN auto_render THEN 'rendering' ELSE 'ready' END,
+        SET status = CASE WHEN status = 'stopped' THEN 'stopped'
+          WHEN auto_render THEN 'rendering' ELSE 'ready' END,
             updated_at = now()
         WHERE id = ${runId}`;
-      return run.auto_render;
+      return run.auto_render && run.status !== 'stopped';
     });
   }
 
@@ -584,7 +587,8 @@ export class SqlWorkspaceRunRepository {
           updated_at = now()
       FROM workspace_runs r
       WHERE s.id = ${sceneId} AND s.run_id = ${runId} AND r.id = s.run_id
-        AND r.actor_id = ${actorId} AND s.selected = true
+        AND r.actor_id = ${actorId} AND r.status <> 'stopped'
+        AND s.selected = true
         AND (s.status IN ('selected', 'failed') OR EXISTS (
           SELECT 1 FROM pipeline_steps ps WHERE ps.run_id = s.render_run_id
             AND ps.status IN ('failed', 'cancelled')
@@ -629,7 +633,7 @@ export class SqlWorkspaceRunRepository {
       WHERE id = ${sceneId} AND run_id = ${runId}`;
     await tx`
       UPDATE workspace_runs r
-      SET status = CASE
+      SET status = CASE WHEN r.status = 'stopped' THEN 'stopped'
         WHEN EXISTS (SELECT 1 FROM workspace_run_scenes s
           WHERE s.run_id = r.id AND s.selected AND s.status <> 'completed')
           THEN 'rendering' ELSE 'completed' END,
@@ -651,7 +655,7 @@ export class SqlWorkspaceRunRepository {
         WHERE run_id = ${runId} AND id = ${sceneId}`;
       await tx`
         UPDATE workspace_runs r
-        SET status = CASE
+        SET status = CASE WHEN r.status = 'stopped' THEN 'stopped'
           WHEN EXISTS (SELECT 1 FROM workspace_run_scenes s
             WHERE s.run_id = r.id AND s.selected AND s.status <> 'completed')
             THEN 'rendering' ELSE 'completed' END,
