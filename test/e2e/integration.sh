@@ -28,6 +28,7 @@ cleanup() {
 trap cleanup EXIT
 
 node --test dist/integration/render.integration.test.js
+TEST_AUDIO_MIX_FFMPEG=1 node --test dist/integration/audio-mix.integration.test.js
 
 "${compose[@]}" config --quiet
 "${compose[@]}" up -d --wait --wait-timeout 120
