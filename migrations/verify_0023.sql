@@ -122,6 +122,21 @@ BEGIN
   END IF;
 END $$;
 
+-- An override without explicit risk confirmation must not be persisted.
+DO $$
+BEGIN
+  BEGIN
+    INSERT INTO publication_overrides
+      (id, clip_version_id, actor_id, reason, confirmed_risk)
+    VALUES
+      ('verify-ovr-unconfirmed', 'verify-0023-version', 'operator-1',
+       'Risk was not confirmed', false);
+    RAISE EXCEPTION 'unconfirmed override was accepted';
+  EXCEPTION WHEN check_violation THEN
+    NULL;
+  END;
+END $$;
+
 -- An explicit override records actor, reason, risk confirmation, time and the
 -- channel list, then unlocks publication on channel B.
 INSERT INTO publication_overrides

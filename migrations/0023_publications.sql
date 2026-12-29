@@ -1,5 +1,5 @@
 -- B05.02: publication model for the official YouTube publication contour.
--- Source of truth for state is PostgreSQL; credentials and OAuth secrets are
+-- Source of truth for state is PostgreSQL. Credentials and OAuth secrets are
 -- introduced separately (B05.03) and never stored here.
 
 CREATE TABLE social_accounts (
@@ -49,7 +49,8 @@ CREATE TABLE publication_overrides (
     char_length(reason) BETWEEN 1 AND 2000 AND
     btrim(reason) <> '' AND
     reason !~ '[[:cntrl:]]'
-  )
+  ),
+  CONSTRAINT publication_overrides_risk_confirmed CHECK (confirmed_risk)
 );
 
 CREATE TABLE publication_override_channels (
