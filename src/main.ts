@@ -110,6 +110,8 @@ import { SqlTranscriptCache } from './infrastructure/storage/sql-transcript-cach
 import { SqlUploadSessionRepository } from './infrastructure/storage/sql-upload-session-repository.js';
 import { SqlWorkArtifactRepository } from './infrastructure/storage/sql-work-artifact-repository.js';
 import { SqlWorkspacePublishing } from './infrastructure/storage/sql-workspace-publishing.js';
+import { WorkspaceRunsController } from './infrastructure/workspace/controller.js';
+import { WorkspaceRunsService } from './infrastructure/workspace/runs.js';
 import { OperatorSession } from './modules/access/session.js';
 import { verifyManualResult } from './modules/access/verify-result.js';
 import { CatalogError } from './modules/catalog/errors.js';
@@ -2524,6 +2526,10 @@ async function bootstrap(): Promise<void> {
   );
   const copy = new BackgroundCopyService(uploads, runs);
   const backgroundRenders = new BackgroundRenderService(renders, runs);
+  const episodeSelections = new BackgroundEpisodeSelectionService(
+    runs,
+    new EpisodeSelectionInputs(links, transcripts),
+  );
   const sourceCredentials = new AesGcmSourceCredentialCodec({
     key: sourceUrlKey(env),
     keyId: sourceUrlKeyId(env),
@@ -2544,6 +2550,16 @@ async function bootstrap(): Promise<void> {
   );
   const exchange = new WorkExchange(works, artifacts);
   const mediaCatalog = new MediaCatalogService(db);
+  const workspaceRuns = new WorkspaceRunsService(
+    db,
+    works,
+    links,
+    renderPresets,
+    mediaCatalog,
+    episodeSelections,
+    backgroundRenders,
+    directClips,
+  );
   async function removeAcceptedArtifact(id: string) {
     const artifact = await artifacts.getPendingRemoval(id);
     if (artifact) await artifactStorage.remove(artifact);
@@ -2556,6 +2572,7 @@ async function bootstrap(): Promise<void> {
       WorksController,
       CatalogController,
       WorkspacePresetController,
+      WorkspaceRunsController,
       WorkspacePublishingController,
       MediaCatalogController,
       MediaThumbnailController,
@@ -2569,6 +2586,7 @@ async function bootstrap(): Promise<void> {
       { provide: 'DATABASE', useValue: db },
       { provide: 'SESSION', useValue: session },
       { provide: 'MEDIA_CATALOG', useValue: mediaCatalog },
+      { provide: 'WORKSPACE_RUNS', useValue: workspaceRuns },
       {
         provide: 'MEDIA_THUMBNAILS',
         useValue: new MediaThumbnailService(
@@ -2614,13 +2632,7 @@ async function bootstrap(): Promise<void> {
       { provide: 'BANNER_FRAMES', useValue: bannerFrames },
       { provide: 'RUNS', useValue: runs },
       { provide: 'COPY', useValue: copy },
-      {
-        provide: 'EPISODE_SELECTIONS',
-        useValue: new BackgroundEpisodeSelectionService(
-          runs,
-          new EpisodeSelectionInputs(links, transcripts),
-        ),
-      },
+      { provide: 'EPISODE_SELECTIONS', useValue: episodeSelections },
       { provide: 'BACKGROUND_RENDERS', useValue: backgroundRenders },
       { provide: 'REMOTE_SOURCES', useValue: remoteSources },
       { provide: 'HIGHLIGHTS', useValue: highlights },

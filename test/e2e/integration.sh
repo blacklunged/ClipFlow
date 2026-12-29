@@ -314,7 +314,7 @@ TEST_DATABASE_URL="$database_url" \
 TEST_DATABASE_URL="$database_url" \
   node --test dist/integration/catalog-repository.integration.test.js
 TEST_DATABASE_URL="$database_url" \
-  node --test dist/modules/sources/media-catalog.integration.test.js
+  node --test dist/modules/sources/media-catalog.integration.test.js dist/infrastructure/storage/sql-workspace-run-repository.integration.test.js
 TEST_DATABASE_URL="$database_url" \
   TEST_MEDIA_FIXTURE="$fixture_dir/full.mp4" \
   node --test dist/integration/sql-media-intake.integration.test.js

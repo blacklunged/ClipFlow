@@ -1,5 +1,4 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { pipeline } from 'node:stream/promises';
 import {
   BadRequestException,
   Body,
@@ -27,6 +26,7 @@ import {
   type SqlWorkspacePublishing,
   WorkspacePublishingError,
 } from '../storage/sql-workspace-publishing.js';
+import { sendArtifactBytes } from './artifact-bytes.js';
 
 function publishFailure(error: unknown): never {
   if (error instanceof WorkspacePublishingError) {
@@ -119,6 +119,12 @@ export class WorkspacePublishingController {
     if (!row) throw new NotFoundException('CLIP_NOT_FOUND');
     try {
       const version = await this.library.get(row.workId, actorId, id);
+      const [scene] = await this.db<{ runId: string; sceneId: string }[]>`
+        select r.id as "runId", s.id as "sceneId"
+        from workspace_run_scenes s join workspace_runs r on r.id = s.run_id
+        where r.actor_id = ${actorId} and r.source_work_id = ${row.workId}
+          and (s.clip_version_id = ${id} or 'workspace-' || r.id || '-' || s.id = ${version.clipId})
+        limit 1`;
       const [removed] = await this.db<
         { status: 'detached' | 'pending' | 'deleted' }[]
       >`
@@ -126,6 +132,7 @@ export class WorkspacePublishingController {
       return {
         workId: row.workId,
         version,
+        scene: scene ?? null,
         mediaRemoved: Boolean(removed),
         removalStatus: removed?.status ?? null,
       };
@@ -191,7 +198,6 @@ export class WorkspacePublishingController {
     if (!row || row.removed) throw new NotFoundException('CLIP_MEDIA_REMOVED');
     const artifact = await this.artifacts.get(row.artifactId);
     if (!artifact) throw new NotFoundException('CLIP_UNAVAILABLE');
-    const stream = await this.contentReader.open(artifact);
     const download =
       new URL(req.url ?? '/', 'http://clipflow.local').searchParams.get(
         'download',
@@ -201,16 +207,11 @@ export class WorkspacePublishingController {
       /[!'()*]/g,
       (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`,
     );
-    res.statusCode = 200;
-    res.setHeader('Content-Type', row.mediaType ?? 'application/octet-stream');
-    res.setHeader('Content-Length', Number(row.sizeBytes));
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader(
       'Content-Disposition',
       `${download ? 'attachment' : 'inline'}; filename*=UTF-8''${encoded}`,
     );
-    await pipeline(stream, res);
+    await sendArtifactBytes(req, res, artifact, this.contentReader);
   }
 
   @Post('clip-versions/:id/review')

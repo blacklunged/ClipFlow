@@ -198,22 +198,27 @@ export class WorkspacePresetController {
           artifactId: ref.artifactId,
         });
       }
-      return await this.renders.enqueue(workId, actorId, {
-        sourceArtifactId: artifactId,
-        startMs,
-        endMs,
-        profile: 'vertical-360-preview',
-        ...options,
-        ...(transcript
-          ? {
-              captions: {
-                transcriptId: transcript.id,
-                revision: transcript.revision,
-              },
-            }
-          : {}),
-        idempotencyKey: `preset-preview-${randomUUID()}`,
-      });
+      return await this.renders.enqueue(
+        workId,
+        actorId,
+        {
+          sourceArtifactId: artifactId,
+          startMs,
+          endMs,
+          profile: 'vertical-360-preview',
+          ...options,
+          ...(transcript
+            ? {
+                captions: {
+                  transcriptId: transcript.id,
+                  revision: transcript.revision,
+                },
+              }
+            : {}),
+          idempotencyKey: `preset-preview-${randomUUID()}`,
+        },
+        { workspacePreview: true },
+      );
     } catch (error) {
       if (error instanceof CatalogError)
         throw new BadRequestException({
@@ -244,6 +249,7 @@ export class WorkspacePresetController {
           where a.id = any(${refs.map(({ artifactId }) => artifactId)})
             and w.owner_id = ${actorId} and a.validation_status = 'accepted'
             and wa.role in ('image', 'video', 'audio')
+            and not exists (select 1 from final_artifact_removals m where m.artifact_id = a.id)
           order by a.id, wa.created_at desc`
       : [];
     validateRenderPresetMaterials(preset, materials);

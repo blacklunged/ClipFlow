@@ -7,6 +7,7 @@ export interface WorkspaceClipVersion {
   version: ClipVersionView & {
     snapshot?: { render?: Record<string, unknown> };
   };
+  scene?: { runId: string; sceneId: string } | null;
   mediaRemoved: boolean;
   removalStatus: 'detached' | 'pending' | 'deleted' | null;
 }

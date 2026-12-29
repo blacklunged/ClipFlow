@@ -343,6 +343,14 @@ function ReviewDetail({
           <dt>Проверка</dt>
           <dd>{stateLabel(item)}</dd>
         </dl>
+        {item.scene && (
+          <a
+            className="workspace-button"
+            href={`/queue/${encodeURIComponent(item.scene.runId)}?scene=${encodeURIComponent(item.scene.sceneId)}`}
+          >
+            Настройки сцены
+          </a>
+        )}
         {version.review ? (
           <div
             className={`workspace-review-decision ${version.review.decision}`}
