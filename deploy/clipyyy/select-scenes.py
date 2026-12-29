@@ -142,5 +142,10 @@ if __name__ == "__main__":
     # Avoid logging the provider body, key, or source speech.
     try:
         sys.exit(main())
+    except httpx.HTTPStatusError as error:
+        status = error.response.status_code
+        sys.exit({401: 80, 402: 81, 403: 80, 429: 82}.get(status, 83))
+    except httpx.RequestError:
+        sys.exit(84)
     except Exception:
         sys.exit(1)

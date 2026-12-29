@@ -69,6 +69,31 @@ function requireDuration(durationMs: number | null | undefined, label: string) {
   return durationMs;
 }
 
+export function buildCircleLayout(
+  background: WorkArtifactView,
+): NonNullable<RenderInput['layout']> {
+  const imageOrVideo = {
+    artifactId: background.artifact.id,
+    sha256: background.artifact.sha256,
+    fit: 'cover',
+    focusX: 0.5,
+    focusY: 0.5,
+  } as const;
+  return {
+    kind: 'circle',
+    centerX: 0.5,
+    centerY: 0.453125,
+    sizeByWidth: 5 / 6,
+    focusX: 0.5,
+    focusY: 0.5,
+    zoom: 1,
+    background:
+      background.link.role === 'video'
+        ? { ...imageOrVideo, kind: 'video', startMs: 0, loop: true }
+        : { ...imageOrVideo, kind: 'image' },
+  };
+}
+
 function buildFunnyVideoRender({
   source,
   background,
@@ -78,31 +103,12 @@ function buildFunnyVideoRender({
     readProbe(source)?.durationMs,
     source.link.filename,
   );
-  const imageOrVideo = {
-    artifactId: background.artifact.id,
-    sha256: background.artifact.sha256,
-    fit: 'cover',
-    focusX: 0.5,
-    focusY: 0.5,
-  } as const;
   const input: RenderInput = {
     sourceArtifactId: source.artifact.id,
     startMs: 0,
     endMs,
     profile: 'vertical-1080-v1',
-    layout: {
-      kind: 'circle',
-      centerX: 0.5,
-      centerY: 0.453125,
-      sizeByWidth: 5 / 6,
-      focusX: 0.5,
-      focusY: 0.5,
-      zoom: 1,
-      background:
-        background.link.role === 'video'
-          ? { ...imageOrVideo, kind: 'video', startMs: 0, loop: true }
-          : { ...imageOrVideo, kind: 'image' },
-    },
+    layout: buildCircleLayout(background),
   };
   if (ad.kind === 'none') return input;
 

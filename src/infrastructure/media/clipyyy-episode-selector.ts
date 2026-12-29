@@ -12,6 +12,14 @@ import { runBoundedProcess } from '../process/bounded-process.js';
 import { getDefaultMediaResourceManager } from '../process/media-resources.js';
 import { markTemporaryPathActive } from '../process/temporary-artifacts.js';
 
+const providerFailureCodes: Readonly<Record<number, string>> = {
+  80: 'EPISODE_PROVIDER_ACCESS_DENIED',
+  81: 'EPISODE_PROVIDER_PAYMENT_REQUIRED',
+  82: 'EPISODE_PROVIDER_RATE_LIMITED',
+  83: 'EPISODE_PROVIDER_HTTP_ERROR',
+  84: 'EPISODE_PROVIDER_CONNECTION_FAILED',
+};
+
 export class ClipyyyEpisodeSelector implements EpisodeSceneEngine {
   constructor(
     private readonly env: NodeJS.ProcessEnv,
@@ -74,7 +82,11 @@ export class ClipyyyEpisodeSelector implements EpisodeSceneEngine {
       if (result.code === 78 || result.code === 79)
         throw new EpisodeSelectionError('EPISODE_MODEL_UNAVAILABLE');
       if (result.code !== 0)
-        throw new EpisodeSelectionError('EPISODE_ENGINE_FAILED');
+        throw new EpisodeSelectionError(
+          (result.code === null
+            ? undefined
+            : providerFailureCodes[result.code]) ?? 'EPISODE_ENGINE_FAILED',
+        );
       const candidates: unknown = JSON.parse(result.stdout.toString('utf8'));
       if (
         !Array.isArray(candidates) ||

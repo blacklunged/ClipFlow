@@ -11,6 +11,7 @@ import {
 import { candidateRenderInput } from './candidates.js';
 import { formatTimecodeMs } from './highlights.js';
 import {
+  buildCircleLayout,
   buildEpisodeMidroll,
   EPISODE_MONTAGE_PRESET,
   episodeMidrollPoint,
@@ -61,6 +62,11 @@ export function EpisodePresetForm({
   const [scenes, setScenes] = useState<HighlightSceneView[]>([]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [captions, setCaptions] = useState<TranscriptView>();
+  const [layoutMode, setLayoutMode] = useState<'cover' | 'circle'>('cover');
+  const [backgroundKind, setBackgroundKind] = useState<'image' | 'video'>(
+    'image',
+  );
+  const [backgroundFile, setBackgroundFile] = useState<File | null>(null);
   const [midrollEnabled, setMidrollEnabled] = useState(false);
   const [midrollFile, setMidrollFile] = useState<File | null>(null);
   const [midrollTimes, setMidrollTimes] = useState<Record<string, string>>({});
@@ -94,6 +100,7 @@ export function EpisodePresetForm({
     target: WorkView,
     slot: string,
     media: File,
+    role: 'image' | 'video' = 'video',
   ): Promise<WorkArtifactView> {
     if (!attempt.current) throw new Error('Сначала выберите исходник.');
     setProgress(`Загрузка «${media.name}»…`);
@@ -103,7 +110,7 @@ export function EpisodePresetForm({
       csrfToken,
       slot,
       media,
-      'video',
+      role,
       (percent) => setProgress(`Загрузка «${media.name}» · ${percent}%`),
     );
   }
@@ -252,6 +259,10 @@ export function EpisodePresetForm({
 
   const targets = scenes.filter(({ id }) => selected.has(id));
 
+  const missingMedia =
+    (layoutMode === 'circle' && !backgroundFile) ||
+    (midrollEnabled && !midrollFile);
+
   async function render(asPreview: boolean) {
     const current = attempt.current;
     if (
@@ -260,12 +271,18 @@ export function EpisodePresetForm({
       !captions ||
       busy ||
       targets.length === 0 ||
-      (midrollEnabled && !midrollFile)
+      missingMedia
     )
       return;
     setBusy(true);
     setError('');
     try {
+      const layout =
+        layoutMode === 'circle' && backgroundFile
+          ? buildCircleLayout(
+              await upload(work, 'background', backgroundFile, backgroundKind),
+            )
+          : preset.layout;
       const midroll =
         midrollEnabled && midrollFile
           ? await upload(work, 'midroll', midrollFile)
@@ -282,7 +299,7 @@ export function EpisodePresetForm({
         try {
           const input = candidateRenderInput(scene, {
             profile: asPreview ? 'vertical-360-preview' : 'vertical-1080-v1',
-            layout: preset.layout,
+            layout,
             useSceneFraming: false,
             captions: {
               transcriptId: captions.id,
@@ -440,6 +457,45 @@ export function EpisodePresetForm({
       {scenes.length > 0 && captions && (
         <fieldset disabled={busy}>
           <h3>Сцены для экспорта</h3>
+          <label htmlFor="episode-layout">Кадр</label>
+          <select
+            id="episode-layout"
+            value={layoutMode}
+            onChange={(event) =>
+              setLayoutMode(
+                event.target.value === 'circle' ? 'circle' : 'cover',
+              )
+            }
+          >
+            <option value="cover">Полноэкранный 9:16</option>
+            <option value="circle">Видео в круге</option>
+          </select>
+          <div hidden={layoutMode !== 'circle'}>
+            <label htmlFor="episode-background-kind">Тип фона</label>
+            <select
+              id="episode-background-kind"
+              value={backgroundKind}
+              onChange={(event) => {
+                setBackgroundKind(
+                  event.target.value === 'video' ? 'video' : 'image',
+                );
+                setBackgroundFile(null);
+              }}
+            >
+              <option value="image">Картинка</option>
+              <option value="video">Зацикленное видео</option>
+            </select>
+            <label htmlFor="episode-background">Файл фона</label>
+            <input
+              key={backgroundKind}
+              id="episode-background"
+              type="file"
+              accept={backgroundKind === 'video' ? 'video/*' : 'image/*'}
+              onChange={(event) =>
+                setBackgroundFile(event.target.files?.[0] ?? null)
+              }
+            />
+          </div>
           <label className="checkbox-row">
             <input
               type="checkbox"
@@ -526,14 +582,14 @@ export function EpisodePresetForm({
           <div className="actions">
             <button
               type="button"
-              disabled={!targets.length || (midrollEnabled && !midrollFile)}
+              disabled={!targets.length || missingMedia}
               onClick={() => void render(true)}
             >
               Превью первой выбранной
             </button>
             <button
               type="button"
-              disabled={!targets.length || (midrollEnabled && !midrollFile)}
+              disabled={!targets.length || missingMedia}
               onClick={() => void render(false)}
             >
               Собрать выбранные ({targets.length})
