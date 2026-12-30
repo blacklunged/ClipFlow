@@ -471,17 +471,19 @@ export class BackgroundRenderHandler {
         resultRef,
         persist: async (tx) => {
           let versionId: string | null = null;
-          if (!request.workspacePreview && this.registrar)
-            await this.registrar.registerAcceptedInTransaction(
-              tx,
-              pending.registration,
-            );
           if (!request.workspacePreview && this.registrar) {
-            const versions = await tx<{ id: string }[]>`
-              SELECT id FROM clip_versions
-              WHERE producer_step_id = ${context.stepId}
-              ORDER BY created_at DESC LIMIT 1`;
-            versionId = versions[0]?.id ?? null;
+            const workspaceClipId =
+              request.workspaceRunId && request.workspaceRunSceneId
+                ? `workspace-${request.workspaceRunId}-${request.workspaceRunSceneId}`
+                : null;
+            const { version } =
+              await this.registrar.registerAcceptedInTransaction(
+                tx,
+                workspaceClipId
+                  ? { ...pending.registration, clipId: workspaceClipId }
+                  : pending.registration,
+              );
+            versionId = version.id;
           }
           if (request.workspaceRunId && request.workspaceRunSceneId)
             await this.workspaceRuns?.renderAcceptedInTransaction(

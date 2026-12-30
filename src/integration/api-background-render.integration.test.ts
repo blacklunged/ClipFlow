@@ -2478,4 +2478,36 @@ test('workspace keeps a preset, renders two scenes, and retains publication hist
     wholeResult.scenes[0].artifactId as string,
   );
   assert.equal(wholeComposition.layout.kind, 'circle');
+
+  const wholeVersionId = wholeResult.scenes[0].versionId;
+  assert.ok(wholeVersionId);
+  const wholeVersionPath = `/publishing/clip-versions/${wholeVersionId}`;
+  await api(`${wholeVersionPath}/review`, 'POST', { decision: 'approved' });
+  await api(`${wholePath}/scenes`, 'PATCH', {
+    scenes: [{ id: whole.scenes[0].id, endMs: whole.scenes[0].endMs - 200 }],
+  });
+  await api(`${wholePath}/renders`, 'POST', { sceneIds: [whole.scenes[0].id] });
+  const revised = await waitForWorkspace(wholePath, 'completed');
+  assert.notEqual(revised.scenes[0].versionId, wholeVersionId);
+
+  const revisions = await api<
+    Array<{
+      version: {
+        id: string;
+        revision: number;
+        review: { decision: string } | null;
+      };
+    }>
+  >(`${wholeVersionPath}/history`);
+  assert.deepEqual(
+    revisions.map(({ version }) => [
+      version.id,
+      version.revision,
+      version.review?.decision ?? null,
+    ]),
+    [
+      [revised.scenes[0].versionId, 2, null],
+      [wholeVersionId, 1, 'approved'],
+    ],
+  );
 });

@@ -277,8 +277,26 @@ function ReviewDetail({
   const version = item.version;
   const observed = version.quality.observed;
   const render = version.snapshot?.render ?? {};
-  const startMs = typeof render.startMs === 'number' ? render.startMs : null;
-  const endMs = typeof render.endMs === 'number' ? render.endMs : null;
+  const startMs =
+    typeof render.startMs === 'number'
+      ? render.startMs
+      : typeof render.durationMs === 'number'
+        ? 0
+        : null;
+  const endMs =
+    typeof render.endMs === 'number'
+      ? render.endMs
+      : typeof render.durationMs === 'number'
+        ? render.durationMs
+        : null;
+  const layout = render.layout as { kind?: string } | undefined;
+  const composition = [
+    layout?.kind === 'circle' ? 'Круг' : 'Полный кадр',
+    render.banner && 'Баннер',
+    render.insertion && 'Мидролл',
+    version.snapshot?.captions && 'Субтитры',
+    render.audioMix && 'Микс звука',
+  ].filter(Boolean);
   return (
     <div className="workspace-grid workspace-review-detail">
       <section className="workspace-panel workspace-review-player">
@@ -331,6 +349,22 @@ function ReviewDetail({
           <dd>{sourceLabel}</dd>
           <dt>Тип результата</dt>
           <dd>{String(version.provenance.kind)}</dd>
+          {item.scene && (
+            <>
+              <dt>Пресет</dt>
+              <dd>
+                {item.scene.presetTitle} · версия {item.scene.presetVersion}
+              </dd>
+            </>
+          )}
+          {typeof render.profile === 'string' && (
+            <>
+              <dt>Профиль экспорта</dt>
+              <dd>{render.profile}</dd>
+              <dt>Оформление</dt>
+              <dd>{composition.join(' · ')}</dd>
+            </>
+          )}
           <dt>Таймкоды исходника</dt>
           <dd>
             {startMs !== null && endMs !== null

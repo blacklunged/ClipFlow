@@ -125,8 +125,17 @@ export class WorkspacePublishingController {
     if (!row) throw new NotFoundException('CLIP_NOT_FOUND');
     try {
       const version = await this.library.get(row.workId, actorId, id);
-      const [scene] = await this.db<{ runId: string; sceneId: string }[]>`
-        select r.id as "runId", s.id as "sceneId"
+      const [scene] = await this.db<
+        {
+          runId: string;
+          sceneId: string;
+          presetTitle: string;
+          presetVersion: number;
+        }[]
+      >`
+        select r.id as "runId", s.id as "sceneId",
+          coalesce(nullif(r.preset_snapshot #>> '{preset,workspace,title}', ''), r.preset_id)
+            as "presetTitle", r.preset_version as "presetVersion"
         from workspace_run_scenes s join workspace_runs r on r.id = s.run_id
         where r.actor_id = ${actorId} and r.source_work_id = ${row.workId}
           and (s.clip_version_id = ${id} or 'workspace-' || r.id || '-' || s.id = ${version.clipId})

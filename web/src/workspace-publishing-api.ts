@@ -5,9 +5,17 @@ export type ReviewState = 'pending' | 'rejected' | 'approved' | 'all';
 export interface WorkspaceClipVersion {
   workId: string;
   version: ClipVersionView & {
-    snapshot?: { render?: Record<string, unknown> };
+    snapshot?: {
+      render?: Record<string, unknown>;
+      captions?: unknown;
+    };
   };
-  scene?: { runId: string; sceneId: string } | null;
+  scene?: {
+    runId: string;
+    sceneId: string;
+    presetTitle: string;
+    presetVersion: number;
+  } | null;
   mediaRemoved: boolean;
   removalStatus: 'detached' | 'pending' | 'deleted' | null;
 }
