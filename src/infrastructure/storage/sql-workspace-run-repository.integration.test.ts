@@ -124,6 +124,78 @@ describe('SQL workspace run repository', { skip: !databaseUrl }, () => {
         await reopened.get(created.id, 'another-operator'),
         undefined,
       );
+
+      const direct = await reopened.create({
+        actorId,
+        sourceWorkId,
+        sourceArtifactId,
+        presetWorkId: sourceWorkId,
+        presetId: 'funny-direct-v1',
+        presetVersion: 1,
+        presetSnapshot: {
+          id: 'funny-direct-v1',
+          version: 1,
+          fingerprint: 'c'.repeat(64),
+          preset: { id: 'funny-direct-v1' },
+        },
+        processingSnapshot: { mode: 'direct', transcript: null },
+        settings: initialSettings,
+        autoRender: false,
+        status: 'recognizing',
+        initialScenes: [{ startMs: 0, endMs: 100, selected: true }],
+      });
+      assert.equal(
+        await reopened.setDirectTranscript(direct.id, actorId, {
+          transcriptId: 'transcript-direct',
+          revision: 1,
+        }),
+        true,
+      );
+      const resumedDirect = await reopened.get(direct.id, actorId);
+      assert.equal(resumedDirect?.status, 'ready');
+      assert.deepEqual(resumedDirect?.processingSnapshot.transcript, {
+        transcriptId: 'transcript-direct',
+        revision: 1,
+      });
+      assert.equal(
+        await reopened.requireDirectRecognition(direct.id, actorId),
+        false,
+      );
+      const needsDirectRecognition = await reopened.create({
+        actorId,
+        sourceWorkId,
+        sourceArtifactId,
+        presetWorkId: sourceWorkId,
+        presetId: 'funny-direct-v1',
+        presetVersion: 1,
+        presetSnapshot: {
+          id: 'funny-direct-v1',
+          version: 1,
+          fingerprint: 'd'.repeat(64),
+          preset: { id: 'funny-direct-v1' },
+        },
+        processingSnapshot: { mode: 'direct', transcript: null },
+        settings: initialSettings,
+        autoRender: false,
+        status: 'ready',
+        initialScenes: [{ startMs: 0, endMs: 100, selected: true }],
+      });
+      assert.equal(
+        await reopened.requireDirectRecognition(
+          needsDirectRecognition.id,
+          actorId,
+        ),
+        true,
+      );
+      const recognitionAgain = await reopened.get(
+        needsDirectRecognition.id,
+        actorId,
+      );
+      assert.equal(recognitionAgain?.status, 'recognizing');
+      assert.equal(
+        recognitionAgain?.recognitionGeneration,
+        (needsDirectRecognition.recognitionGeneration ?? 0) + 1,
+      );
     } finally {
       await db?.end();
       await admin`drop database if exists ${admin(name)} with (force)`;
