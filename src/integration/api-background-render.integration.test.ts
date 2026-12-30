@@ -2529,7 +2529,10 @@ test('workspace keeps a preset, renders two scenes, and retains publication hist
         processingPresetId: 'funny-direct-v1',
         renderProfile: DIRECT_PASS_THROUGH_PROFILE_ID,
         layers: [],
-        workspace: DEFAULT_WORKSPACE_SETTINGS,
+        workspace: {
+          ...DEFAULT_WORKSPACE_SETTINGS,
+          title: 'Готовое видео без оформления',
+        },
       },
     },
   );
