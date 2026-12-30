@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { ClipFlowApi, UploadRole } from './api.js';
 import {
   type CatalogKind,
@@ -36,7 +36,10 @@ export interface MaterialPickerProps {
   value: string | null;
   onChange: (asset: MediaCatalogEntry | null) => void;
   materialRole?: MaterialRole;
-  onUpload?: (file: File, role: UploadRole) => Promise<void>;
+  onUpload?: (
+    file: File,
+    role: UploadRole,
+  ) => Promise<MediaCatalogEntry | undefined>;
 }
 
 const materialLabels: Record<MaterialRole, string> = {
@@ -169,6 +172,20 @@ function UploadDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const previousFocus = document.activeElement;
+    if (!dialog.open) dialog.showModal();
+    closeButtonRef.current?.focus();
+    return () => {
+      if (dialog.open) dialog.close();
+      if (previousFocus instanceof HTMLElement && previousFocus.isConnected)
+        previousFocus.focus();
+    };
+  }, []);
   const addFiles = (selected: FileList | null) => {
     if (!selected) return;
     const drafts = readUploadDrafts();
@@ -306,15 +323,23 @@ function UploadDialog({
     if (!hasFailure) onUploaded();
   };
   return (
-    <div
-      className="workspace-panel"
-      role="dialog"
-      aria-modal="true"
+    <dialog
+      ref={dialogRef}
+      className="workspace-upload-dialog"
       aria-labelledby="media-upload-title"
+      onCancel={(event) => {
+        if (busy) event.preventDefault();
+      }}
+      onClose={onClose}
     >
       <div className="workspace-actions">
         <h2 id="media-upload-title">Загрузка файлов</h2>
-        <button type="button" onClick={onClose}>
+        <button
+          ref={closeButtonRef}
+          type="button"
+          disabled={busy}
+          onClick={() => dialogRef.current?.close()}
+        >
           Закрыть
         </button>
       </div>
@@ -381,7 +406,7 @@ function UploadDialog({
           {busy ? 'Загрузка…' : 'Загрузить'}
         </button>
       </div>
-    </div>
+    </dialog>
   );
 }
 
@@ -390,6 +415,7 @@ export function MediaPage({ api, csrfToken, id, tab }: MediaPageProps) {
   const [items, setItems] = useState<MediaCatalogEntry[]>([]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [query, setQuery] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
   const [tag, setTag] = useState('');
   const [stage, setStage] = useState('');
   const [role, setRole] = useState<MaterialRole | ''>('');
@@ -401,15 +427,21 @@ export function MediaPage({ api, csrfToken, id, tab }: MediaPageProps) {
   const [windowUrl, setWindowUrl] = useState<string>();
   const [detailBusy, setDetailBusy] = useState(false);
   const [workspaceRuns, setWorkspaceRuns] = useState<WorkspaceRunSummary[]>([]);
+  const [detailRuns, setDetailRuns] = useState<WorkspaceRunSummary[]>([]);
   const [runsLoading, setRunsLoading] = useState(false);
   const [runsError, setRunsError] = useState<string | null>(null);
   const [refresh, setRefresh] = useState(0);
   useEffect(() => {
+    const timer = window.setTimeout(() => setSearchQuery(query.trim()), 250);
+    return () => window.clearTimeout(timer);
+  }, [query]);
+  useEffect(() => {
+    if (id) return;
     const controller = new AbortController();
     setLoading(true);
     setError(null);
     void listMediaCatalog(
-      { kind, q: query, tag, role: role || undefined, sort },
+      { kind, q: searchQuery, tag, role: role || undefined, sort },
       controller.signal,
     )
       .then(setItems)
@@ -420,16 +452,20 @@ export function MediaPage({ api, csrfToken, id, tab }: MediaPageProps) {
         if (!controller.signal.aborted) setLoading(false);
       });
     return () => controller.abort();
-  }, [kind, query, refresh, role, sort, tag]);
+  }, [kind, searchQuery, refresh, role, sort, tag]);
   useEffect(() => {
     if (!id) {
       setDetail(null);
       return;
     }
     const controller = new AbortController();
+    setDetail(null);
+    setError(null);
     void getMediaCatalogEntry(id, controller.signal)
       .then(setDetail)
-      .catch((reason) => setError(errorText(reason)));
+      .catch((reason) => {
+        if (!controller.signal.aborted) setError(errorText(reason));
+      });
     return () => controller.abort();
   }, [id, refresh]);
   useEffect(() => {
@@ -445,11 +481,25 @@ export function MediaPage({ api, csrfToken, id, tab }: MediaPageProps) {
         if (!controller.signal.aborted) setRunsLoading(false);
       });
     return () => controller.abort();
-  }, [refresh]);
-  const detailRuns = useMemo(
-    () => workspaceRuns.filter((run) => run.sourceArtifactId === id),
-    [id, workspaceRuns],
-  );
+  }, [id, refresh]);
+  useEffect(() => {
+    if (!id) {
+      setDetailRuns([]);
+      return;
+    }
+    const controller = new AbortController();
+    setRunsLoading(true);
+    setRunsError(null);
+    void listWorkspaceRuns(controller.signal, id)
+      .then(setDetailRuns)
+      .catch((reason) => {
+        if (!controller.signal.aborted) setRunsError(errorText(reason));
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setRunsLoading(false);
+      });
+    return () => controller.abort();
+  }, [id, refresh]);
   const selectedIds = useMemo(() => [...selected], [selected]);
   const toggleSelected = (artifactId: string) => {
     setSelected((current) => {
@@ -655,6 +705,7 @@ export function MediaPage({ api, csrfToken, id, tab }: MediaPageProps) {
         <label>
           Поиск{' '}
           <input
+            type="search"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             placeholder="Название"
@@ -752,7 +803,7 @@ export function MediaPage({ api, csrfToken, id, tab }: MediaPageProps) {
           </button>
         </section>
       ) : (
-        <div className="workspace-grid">
+        <div className="workspace-grid" aria-busy={loading}>
           {visible.map((entry) => (
             <article className="workspace-card" key={entry.artifact.id}>
               {kind === 'source' && !entry.removalPending && (
@@ -813,6 +864,11 @@ export function MediaPage({ api, csrfToken, id, tab }: MediaPageProps) {
           ))}
         </div>
       )}
+      {!loading && !error && visible.length > 0 && (
+        <p className="workspace-muted" role="status">
+          Найдено файлов: {visible.length}
+        </p>
+      )}
       {kind === 'source' && selectedIds.length > 0 && (
         <aside
           className="workspace-actions workspace-sticky-actions"
@@ -853,19 +909,36 @@ export function MaterialPicker({
   materialRole,
   onUpload,
 }: MaterialPickerProps) {
+  const inputId = useId();
   const [items, setItems] = useState<MediaCatalogEntry[]>([]);
   const [query, setQuery] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
-  const refresh = () => {
+  const [refreshVersion, setRefreshVersion] = useState(0);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setSearchQuery(query.trim()), 250);
+    return () => window.clearTimeout(timer);
+  }, [query]);
+  const refresh = () => setRefreshVersion((value) => value + 1);
+  useEffect(() => {
+    const controller = new AbortController();
     setBusy(true);
-    void listMediaCatalog({ kind: 'material', role: materialRole, q: query })
+    setError(null);
+    void listMediaCatalog(
+      { kind: 'material', role: materialRole, q: searchQuery },
+      controller.signal,
+    )
       .then(setItems)
-      .catch((reason) => setError(errorText(reason)))
-      .finally(() => setBusy(false));
-  };
-  useEffect(refresh, [query, materialRole]);
+      .catch((reason) => {
+        if (!controller.signal.aborted) setError(errorText(reason));
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setBusy(false);
+      });
+    return () => controller.abort();
+  }, [materialRole, refreshVersion, searchQuery]);
   const uploadOne = async (file?: File) => {
     if (!file) return;
     setError(null);
@@ -877,7 +950,8 @@ export function MaterialPicker({
         : 'video';
     try {
       if (onUpload) {
-        await onUpload(file, uploadRole);
+        const entry = await onUpload(file, uploadRole);
+        if (entry) onChange(entry);
       } else {
         const draft = readUploadDrafts().find(
           (item) =>
@@ -944,15 +1018,19 @@ export function MaterialPicker({
         <label>
           Поиск материала{' '}
           <input
+            type="search"
             value={query}
+            aria-label="Поиск материала"
             onChange={(event) => setQuery(event.target.value)}
           />
         </label>
-        <label className="workspace-button">
+        <label className="workspace-button" htmlFor={inputId}>
           Загрузить материал
           <input
+            id={inputId}
             type="file"
-            hidden
+            className="visually-hidden"
+            aria-label="Файл материала для загрузки"
             onChange={(event) => {
               void uploadOne(event.currentTarget.files?.[0]);
               event.currentTarget.value = '';
@@ -970,7 +1048,7 @@ export function MaterialPicker({
       )}
       {error && <p role="alert">{error}</p>}
       {busy ? (
-        <p>Загрузка материалов…</p>
+        <p role="status">Загрузка материалов…</p>
       ) : (
         <div className="workspace-grid">
           {items
@@ -994,9 +1072,11 @@ export function MaterialPicker({
             ))}
         </div>
       )}
-      {value && !items.some((entry) => entry.artifact.id === value) && (
-        <p>Выбранный материал больше не доступен в каталоге.</p>
-      )}
+      {value &&
+        !searchQuery &&
+        !items.some((entry) => entry.artifact.id === value) && (
+          <p>Выбранный материал больше не доступен в каталоге.</p>
+        )}
     </section>
   );
 }
