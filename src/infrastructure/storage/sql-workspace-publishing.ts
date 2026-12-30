@@ -299,6 +299,11 @@ export class SqlWorkspacePublishing {
           where v.id = ${input.versionId}
           for update of v`;
         if (!version) throw new WorkspacePublishingError('CLIP_NOT_FOUND');
+        const [existing] = await tx<{ id: string }[]>`
+          select id from manual_publications
+          where clip_version_id = ${input.versionId}
+            and account_id = ${input.accountId} and published_url = ${publishedUrl}`;
+        if (existing) return;
         if (!version.approved)
           throw new WorkspacePublishingError('CLIP_NOT_APPROVED');
         const [removal] = await tx`
@@ -422,10 +427,8 @@ export class SqlWorkspacePublishing {
             exists(select 1 from render_batch_items where artifact_id = ${version.artifactId}) or
             exists(
               select 1 from render_presets preset
-              where coalesce(preset.snapshot->'layers', '[]'::jsonb) @>
-                    jsonb_build_array(jsonb_build_object('artifactId', ${version.artifactId}))
-                or coalesce(preset.snapshot->'audioMix'->'music', 'null'::jsonb) @>
-                    jsonb_build_object('artifactId', ${version.artifactId})
+              where preset.snapshot @> ${tx.json({ preset: { layers: [{ artifactId: version.artifactId }] } })}
+                or preset.snapshot @> ${tx.json({ preset: { audioMix: { music: { artifactId: version.artifactId } } } })}
             ) or
             exists(
               select 1 from workspace_runs r
