@@ -73,3 +73,62 @@ test('image thumbnails are downscaled, cached by content and actor scoped', asyn
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('clip thumbnails use a bounded vertical FFmpeg frame instead of source-video previews', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'clipflow-clip-thumbnail-test-'));
+  const sourcePath = join(root, 'clip.mp4');
+  await writeFile(sourcePath, Buffer.from('video fixture'));
+  let previewCalls = 0;
+  let ffmpegOptions: Record<string, unknown> | undefined;
+  let argumentsUsed: readonly string[] = [];
+  const catalog = {
+    getStoredMedia: async () => ({
+      artifact: {
+        id: 'clip-artifact',
+        storageKey: sourcePath,
+        backend: 'local' as const,
+        sizeBytes: 13,
+        sha256: 'b'.repeat(64),
+        mediaType: 'video/mp4',
+      },
+      link: { workId: 'work-1', role: 'clip' },
+    }),
+  };
+  const materializer = {
+    materialize: async () => sourcePath,
+  } as ObjectMaterializer;
+  const previews = {
+    thumbnails: async () => {
+      previewCalls += 1;
+      throw new Error('clip role must use FFmpeg directly');
+    },
+  } as unknown as SourcePreviewService;
+  const ffmpeg = {
+    run: async (args: readonly string[], options: Record<string, unknown>) => {
+      argumentsUsed = args;
+      ffmpegOptions = options;
+      await writeFile(args.at(-1) as string, Buffer.from('small-jpeg'));
+      return {};
+    },
+  } as unknown as FfmpegExecutor;
+  const service = new MediaThumbnailService(
+    catalog as unknown as MediaCatalogService,
+    materializer,
+    previews,
+    ffmpeg,
+  );
+  try {
+    const result = await service.get('operator-1', 'clip-artifact');
+    assert.equal(result.width, 216);
+    assert.equal(result.height, 384);
+    assert.equal(result.mediaType, 'image/jpeg');
+    assert.equal(previewCalls, 0);
+    assert.equal(ffmpegOptions?.timeoutMs, 30_000);
+    assert.ok(argumentsUsed.includes('0.5'));
+    assert.ok(
+      argumentsUsed.some((argument) => argument.includes('scale=216:384')),
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

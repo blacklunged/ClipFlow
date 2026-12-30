@@ -8,6 +8,8 @@ import type { FfmpegExecutor } from './ffmpeg-executor.js';
 
 const THUMBNAIL_WIDTH = 384;
 const THUMBNAIL_HEIGHT = 216;
+const CLIP_THUMBNAIL_WIDTH = 216;
+const CLIP_THUMBNAIL_HEIGHT = 384;
 const MAX_THUMBNAIL_BYTES = 512 * 1024;
 
 export interface MediaThumbnailResult {
@@ -35,7 +37,10 @@ export class MediaThumbnailService {
   ): Promise<MediaThumbnailResult> {
     const media = await this.catalog.getStoredMedia(actorId, artifactId);
     if (!media) throw new MediaThumbnailError('MEDIA_NOT_FOUND');
-    if (media.artifact.mediaType?.startsWith('video/')) {
+    const isClip = media.link.role === 'clip';
+    const isVideo = media.artifact.mediaType?.startsWith('video/') ?? false;
+    const isImage = media.artifact.mediaType?.startsWith('image/') ?? false;
+    if (isVideo && media.link.role === 'video') {
       const [thumbnail] = await this.previews.thumbnails({
         workId: media.link.workId,
         actorId,
@@ -54,9 +59,11 @@ export class MediaThumbnailService {
         height: thumbnail.height,
       };
     }
-    if (!media.artifact.mediaType?.startsWith('image/'))
+    if (!isImage && !(isVideo && isClip))
       throw new MediaThumbnailError('THUMBNAIL_UNAVAILABLE');
-    const cacheKey = `${media.artifact.sha256}:${THUMBNAIL_WIDTH}x${THUMBNAIL_HEIGHT}`;
+    const width = isClip ? CLIP_THUMBNAIL_WIDTH : THUMBNAIL_WIDTH;
+    const height = isClip ? CLIP_THUMBNAIL_HEIGHT : THUMBNAIL_HEIGHT;
+    const cacheKey = `${media.artifact.sha256}:${width}x${height}`;
     const cached = this.cache.get(cacheKey);
     if (cached) return cached;
     const inputPath = await this.materializer.materialize(
@@ -76,12 +83,13 @@ export class MediaThumbnailService {
           '1',
           '-filter_threads',
           '1',
+          ...(isClip ? ['-ss', '0.5'] : []),
           '-i',
           inputPath,
           '-map',
           '0:v:0',
           '-vf',
-          `scale=${THUMBNAIL_WIDTH}:${THUMBNAIL_HEIGHT}:force_original_aspect_ratio=decrease,pad=${THUMBNAIL_WIDTH}:${THUMBNAIL_HEIGHT}:(ow-iw)/2:(oh-ih)/2:color=black,format=yuvj420p`,
+          `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black,format=yuvj420p`,
           '-frames:v',
           '1',
           '-q:v',
@@ -104,9 +112,9 @@ export class MediaThumbnailService {
       const result: MediaThumbnailResult = {
         bytes: await readFile(outputPath),
         mediaType: 'image/jpeg',
-        etag: `"${media.artifact.sha256}-${THUMBNAIL_WIDTH}x${THUMBNAIL_HEIGHT}"`,
-        width: THUMBNAIL_WIDTH,
-        height: THUMBNAIL_HEIGHT,
+        etag: `"${media.artifact.sha256}-${width}x${height}"`,
+        width,
+        height,
       };
       this.cache.set(cacheKey, result);
       while (this.cache.size > 128) {

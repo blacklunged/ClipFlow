@@ -10,6 +10,7 @@ import type { ClipFlowApi } from './api.js';
 import {
   clipVersionContentUrl,
   clipVersionDownloadUrl,
+  clipVersionThumbnailUrl,
   createChannel,
   createManualPublication,
   decideClipReview,
@@ -113,79 +114,21 @@ function NativeDialog({
   );
 }
 
-function ClipPoster({
-  api,
-  csrfToken,
-  item,
-}: {
-  api: ClipFlowApi;
-  csrfToken: string;
-  item: WorkspaceClipVersion;
-}) {
-  const posterRef = useRef<HTMLDivElement>(null);
-  const loadedRef = useRef(false);
-  const [imageUrl, setImageUrl] = useState('');
+function ClipPoster({ item }: { item: WorkspaceClipVersion }) {
   const [failed, setFailed] = useState(false);
-  const version = item.version;
-
-  useEffect(() => {
-    if (item.mediaRemoved || loadedRef.current) return;
-    let cancelled = false;
-    let createdUrl = '';
-    const controller = new AbortController();
-    async function load() {
-      try {
-        const duration = version.quality.observed.durationMs;
-        const frame = await api.previewClipVersion(item.workId, version.id, {
-          csrfToken,
-          expectedSha256: version.sha256,
-          positionMs:
-            typeof duration === 'number' ? Math.floor(duration / 2) : 0,
-          signal: controller.signal,
-        });
-        if (cancelled) return;
-        createdUrl = URL.createObjectURL(frame.blob);
-        loadedRef.current = true;
-        setImageUrl(createdUrl);
-      } catch {
-        if (!cancelled) setFailed(true);
-      }
-    }
-    const element = posterRef.current;
-    if (!element || typeof IntersectionObserver === 'undefined') {
-      void load();
-      return () => {
-        cancelled = true;
-        controller.abort();
-        if (createdUrl) URL.revokeObjectURL(createdUrl);
-      };
-    }
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) {
-          observer.disconnect();
-          void load();
-        }
-      },
-      { rootMargin: '120px' },
-    );
-    observer.observe(element);
-    return () => {
-      cancelled = true;
-      controller.abort();
-      observer.disconnect();
-      if (createdUrl) URL.revokeObjectURL(createdUrl);
-    };
-  }, [api, csrfToken, item.mediaRemoved, item.workId, version]);
 
   return (
-    <div ref={posterRef} className="workspace-poster">
-      {imageUrl ? (
-        <img src={imageUrl} alt="" loading="lazy" />
+    <div className="workspace-poster">
+      {!failed && !item.mediaRemoved ? (
+        <img
+          src={clipVersionThumbnailUrl(item.version.id)}
+          alt=""
+          loading="lazy"
+          decoding="async"
+          onError={() => setFailed(true)}
+        />
       ) : (
-        <span aria-hidden="true">
-          {failed || item.mediaRemoved ? '▧' : '▶'}
-        </span>
+        <span aria-hidden="true">▧</span>
       )}
     </div>
   );
@@ -487,10 +430,7 @@ function ReviewDetail({
   );
 }
 
-function ReviewList({
-  api,
-  csrfToken,
-}: Pick<PublishingPageProps, 'api' | 'csrfToken'>) {
+function ReviewList({ api }: Pick<PublishingPageProps, 'api'>) {
   const [state, setState] = useState<ReviewState>('pending');
   const [search, setSearch] = useState('');
   const [appliedSearch, setAppliedSearch] = useState('');
@@ -589,7 +529,7 @@ function ReviewList({
                 href={`/review/${encodeURIComponent(item.version.id)}`}
                 className="workspace-card-link"
               >
-                <ClipPoster api={api} csrfToken={csrfToken} item={item} />
+                <ClipPoster item={item} />
                 <h2>{item.version.filename}</h2>
                 <p>
                   {durationText(item.version)} · версия {item.version.revision}
@@ -845,7 +785,7 @@ function PublicationsPage({
                 className="workspace-card workspace-publication-card"
                 key={item.version.id}
               >
-                <ClipPoster api={api} csrfToken={csrfToken} item={item} />
+                <ClipPoster item={item} />
                 <h2>{item.version.filename}</h2>
                 <p>
                   {durationText(item.version)} · версия {item.version.revision}
@@ -1325,7 +1265,7 @@ export function PublishingPage({
     return id ? (
       <ReviewDetail api={api} csrfToken={csrfToken} id={id} />
     ) : (
-      <ReviewList api={api} csrfToken={csrfToken} />
+      <ReviewList api={api} />
     );
   if (page === 'publications')
     return <PublicationsPage api={api} csrfToken={csrfToken} />;

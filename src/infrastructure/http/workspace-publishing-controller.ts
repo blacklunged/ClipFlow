@@ -19,6 +19,10 @@ import {
 import type { Sql } from 'postgres';
 import type { OperatorSession } from '../../modules/access/session.js';
 import type { ClipLibrary } from '../../modules/clips/library/library.js';
+import {
+  MediaThumbnailError,
+  type MediaThumbnailService,
+} from '../media/media-thumbnail.js';
 import type { ArtifactContentReader } from '../storage/artifact-content-reader.js';
 import type { SqlArtifactRegistry } from '../storage/sql-artifact-registry.js';
 import {
@@ -65,6 +69,8 @@ export class WorkspacePublishingController {
     @Inject('ARTIFACTS') private readonly artifacts: SqlArtifactRegistry,
     @Inject('ARTIFACT_CONTENT')
     private readonly contentReader: ArtifactContentReader,
+    @Inject('MEDIA_THUMBNAILS')
+    private readonly thumbnails: MediaThumbnailService,
   ) {}
 
   @Get('review')
@@ -212,6 +218,50 @@ export class WorkspacePublishingController {
       `${download ? 'attachment' : 'inline'}; filename*=UTF-8''${encoded}`,
     );
     await sendArtifactBytes(req, res, artifact, this.contentReader);
+  }
+
+  @Get('clip-versions/:id/thumbnail')
+  async thumbnailVersion(
+    @Req() req: IncomingMessage,
+    @Param('id') id: string,
+    @Res() res: ServerResponse,
+  ): Promise<void> {
+    const { actorId } = this.session.require(req);
+    const [row] = await this.db<{ artifactId: string }[]>`
+      select v.artifact_id as "artifactId"
+      from clip_versions v
+      join works w on w.id = v.work_id and w.owner_id = ${actorId}
+      left join clip_version_media_removals m on m.version_id = v.id
+      where v.id = ${id} and m.version_id is null`;
+    if (!row) throw new NotFoundException('CLIP_MEDIA_REMOVED');
+
+    const abort = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) abort.abort();
+    };
+    res.once('close', onClose);
+    try {
+      const thumbnail = await this.thumbnails.get(
+        actorId,
+        row.artifactId,
+        abort.signal,
+      );
+      res.setHeader('Content-Type', thumbnail.mediaType);
+      res.setHeader('Content-Length', thumbnail.bytes.byteLength);
+      res.setHeader(
+        'Content-Disposition',
+        'inline; filename="clip-thumbnail.jpg"',
+      );
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.end(thumbnail.bytes);
+    } catch (error) {
+      if (error instanceof MediaThumbnailError)
+        throw new NotFoundException(error.code);
+      throw error;
+    } finally {
+      res.off('close', onClose);
+    }
   }
 
   @Post('clip-versions/:id/review')

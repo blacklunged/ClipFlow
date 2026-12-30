@@ -218,3 +218,7 @@ export function clipVersionContentUrl(versionId: string): string {
 export function clipVersionDownloadUrl(versionId: string): string {
   return `${clipVersionContentUrl(versionId)}?download=1`;
 }
+
+export function clipVersionThumbnailUrl(versionId: string): string {
+  return `/api/v1/publishing/clip-versions/${encodeURIComponent(versionId)}/thumbnail`;
+}
