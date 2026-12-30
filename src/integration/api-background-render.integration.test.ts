@@ -67,7 +67,7 @@ async function upload(
   workId: string,
   bytes: Buffer,
   filename = 'vertical.mp4',
-  role: 'video' | 'image' = 'video',
+  role: 'video' | 'image' | 'audio' = 'video',
 ): Promise<string> {
   const create = await fetch(`${base}/api/v1/works/${workId}/uploads`, {
     method: 'POST',
@@ -2163,9 +2163,41 @@ test('workspace keeps a preset, renders two scenes, and retains publication hist
       [120000, 128000],
     ],
   );
+  const sound = await readFile(process.env.TEST_WORKSPACE_AUDIO as string);
+  const soundId = await upload(
+    session,
+    materialsWork.id,
+    sound,
+    'music.wav',
+    'audio',
+  );
   const next = await api<SavedPreset>('/workspace/presets', 'POST', {
     workId: first.workId,
-    preset: { ...draft, workspace: { ...draft.workspace, autoRender: true } },
+    preset: {
+      ...draft,
+      processingPresetId:
+        process.env.TEST_ASR_MODE === 'fake'
+          ? 'standup-highlights-v1'
+          : draft.processingPresetId,
+      workspace: { ...draft.workspace, autoRender: true },
+      audioMix: {
+        source: {
+          gainDb: -3,
+          normalize: false,
+          levelChanges: [],
+          muteIntervals: [],
+          fades: [],
+        },
+        music: {
+          artifactId: soundId,
+          sha256: createHash('sha256').update(sound).digest('hex'),
+          offsetMs: 0,
+          loop: true,
+          gainDb: -18,
+          ducking: null,
+        },
+      },
+    },
   });
   assert.equal(next.snapshot.version, first.snapshot.version + 1);
   const reopened = await api<WorkspaceRun>(runUrl);
@@ -2224,6 +2256,34 @@ test('workspace keeps a preset, renders two scenes, and retains publication hist
   await expectStatus(previewFile, 206, 'preview partial playback');
   assert.equal((await previewFile.arrayBuffer()).byteLength, 64);
 
+  await api(`${runUrl}/scenes`, 'PATCH', {
+    scenes: [
+      {
+        id: secondScene.id,
+        overrides: {
+          settings: { insertAtMs: 9000 },
+          layers: [...draft.layers, insertion],
+        },
+      },
+    ],
+  });
+  await api(`${runUrl}/renders`, 'POST', {
+    sceneIds: [firstScene.id, secondScene.id],
+  });
+  const firstAttempt = await waitForWorkspace(runUrl, 'failed', true);
+  assert.ok(firstAttempt.scenes[0].versionId);
+  assert.equal(firstAttempt.scenes[1].status, 'failed');
+  await api(`${runUrl}/scenes`, 'PATCH', {
+    scenes: [
+      {
+        id: secondScene.id,
+        overrides: {
+          settings: { insertAtMs: 3000 },
+          layers: [...draft.layers, insertion],
+        },
+      },
+    ],
+  });
   await api(`${runUrl}/renders`, 'POST', {
     sceneIds: [firstScene.id, secondScene.id],
   });
@@ -2233,6 +2293,7 @@ test('workspace keeps a preset, renders two scenes, and retains publication hist
       ({ versionId, artifactId }) => versionId && artifactId,
     ),
   );
+  assert.equal(complete.scenes[0].versionId, firstAttempt.scenes[0].versionId);
   const [clip] = complete.scenes;
   assert.ok(clip.versionId && clip.artifactId);
   const versionPath = `/publishing/clip-versions/${clip.versionId}`;
@@ -2329,10 +2390,13 @@ test('workspace keeps a preset, renders two scenes, and retains publication hist
     'removed unused source is inaccessible',
   );
 
+  const { transcript: _transcript, ...freshInput } = input;
   const automatic = await api<WorkspaceRun>('/workspace/runs', 'POST', {
-    ...input,
+    ...(process.env.TEST_ASR_MODE === 'fake' ? freshInput : input),
     presetVersion: next.snapshot.version,
   });
+  if (process.env.TEST_ASR_MODE === 'fake')
+    assert.equal(automatic.run.status, 'recognizing');
   const autoComplete = await waitForWorkspace(
     `/workspace/runs/${automatic.run.id}`,
     'completed',

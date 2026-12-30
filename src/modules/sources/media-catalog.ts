@@ -221,6 +221,8 @@ export class MediaCatalogService {
       join works w on w.id = wa.work_id
       join artifacts a on a.id = wa.artifact_id
       where wa.artifact_id = ${artifactId} and w.owner_id = ${actorId}
+        and a.validation_status = 'accepted'
+        and not exists (select 1 from final_artifact_removals m where m.artifact_id = a.id)
       order by wa.created_at desc, wa.id desc limit 1
     `;
     const row = rows[0];
@@ -257,24 +259,25 @@ export class MediaCatalogService {
   }
 
   async linkToWork(input: LinkMediaInput): Promise<ArtifactWithLink> {
-    const source = await this.sql<
-      {
-        id: string;
-        filename: string;
-        role: MediaRole;
-        origin: ArtifactWithLink['link']['origin'];
-        originRef: string | null;
-        metadata: Record<string, unknown>;
-        storageKey: string;
-        backend: 'local' | 's3';
-        versionId: string | null;
-        etag: string | null;
-        sizeBytes: number;
-        sha256: string;
-        kind: string;
-        mediaType: string;
-      }[]
-    >`
+    return this.sql.begin(async (tx) => {
+      const source = await tx<
+        {
+          id: string;
+          filename: string;
+          role: MediaRole;
+          origin: ArtifactWithLink['link']['origin'];
+          originRef: string | null;
+          metadata: Record<string, unknown>;
+          storageKey: string;
+          backend: 'local' | 's3';
+          versionId: string | null;
+          etag: string | null;
+          sizeBytes: number;
+          sha256: string;
+          kind: string;
+          mediaType: string;
+        }[]
+      >`
       select wa.id, wa.filename, wa.role, wa.origin, wa.origin_ref as "originRef",
         wa.metadata, a.storage_key as "storageKey", a.storage_backend as backend,
         a.storage_version as "versionId", a.storage_etag as etag,
@@ -282,80 +285,97 @@ export class MediaCatalogService {
       from work_artifacts wa join works w on w.id = wa.work_id
       join artifacts a on a.id = wa.artifact_id
       where wa.artifact_id = ${input.artifactId} and w.owner_id = ${input.actorId}
+        and a.validation_status = 'accepted'
         and not exists (select 1 from final_artifact_removals m where m.artifact_id = a.id)
-      order by wa.created_at desc, wa.id desc limit 1
+      order by wa.created_at desc, wa.id desc limit 1 for key share of a
     `;
-    if (!source[0]) throw new MediaCatalogError('MEDIA_NOT_FOUND');
-    const [target] = await this.sql<{ id: string }[]>`
+      if (!source[0]) throw new MediaCatalogError('MEDIA_NOT_FOUND');
+      const [target] = await tx<{ id: string }[]>`
       select id from works where id = ${input.workId} and owner_id = ${input.actorId}
     `;
-    if (!target) throw new MediaCatalogError('WORK_NOT_FOUND');
-    const role = input.role ?? source[0].role;
-    const [existing] = await this.sql<
-      {
-        id: string;
-        workId: string;
-        actorId: string;
-        createdAt: Date | string;
-      }[]
-    >`
-      select id, work_id as "workId", actor_id as "actorId", created_at as "createdAt"
+      if (!target) throw new MediaCatalogError('WORK_NOT_FOUND');
+      const role = input.role ?? source[0].role;
+      if (
+        role !== source[0].role &&
+        (role === 'clip' || !source[0].mediaType.startsWith(`${role}/`))
+      )
+        throw new MediaCatalogError('INVALID_MEDIA_ROLE');
+      await tx`select pg_advisory_xact_lock(hashtextextended(
+      ${JSON.stringify([input.workId, input.artifactId, role])}, 0
+    ))`;
+      const [existing] = await tx<
+        {
+          id: string;
+          workId: string;
+          actorId: string;
+          createdAt: Date | string;
+          origin: ArtifactWithLink['link']['origin'];
+          originRef: string | null;
+          metadata: Record<string, unknown>;
+          filename: string;
+        }[]
+      >`
+      select id, work_id as "workId", actor_id as "actorId", created_at as "createdAt",
+        origin, origin_ref as "originRef", metadata, filename
       from work_artifacts where work_id = ${input.workId} and artifact_id = ${input.artifactId} and role = ${role}
       order by created_at desc limit 1
     `;
-    const id = existing?.id ?? randomUUID();
-    const metadata = {
-      ...source[0].metadata,
-      ...(input.catalogKind ? { catalogKind: input.catalogKind } : {}),
-      ...(input.materialRole ? { materialRole: input.materialRole } : {}),
-    };
-    if (!existing) {
-      await this.sql`
+      const id = existing?.id ?? randomUUID();
+      const metadata = {
+        ...(existing?.metadata ?? source[0].metadata),
+        ...(input.catalogKind ? { catalogKind: input.catalogKind } : {}),
+        ...(input.materialRole ? { materialRole: input.materialRole } : {}),
+      };
+      if (!existing) {
+        await tx`
         insert into work_artifacts (id, work_id, artifact_id, role, origin, origin_ref,
           filename, actor_id, metadata)
         values (${id}, ${input.workId}, ${input.artifactId}, ${role}, 'upload', null,
-          ${input.filename ?? source[0].filename}, ${input.actorId}, ${this.sql.json(metadata)})
+          ${input.filename ?? source[0].filename}, ${input.actorId}, ${tx.json(metadata)})
       `;
-    } else if (input.catalogKind || input.materialRole) {
-      await this.sql`
-        update work_artifacts set metadata = ${this.sql.json(metadata)}
+      } else if (input.catalogKind || input.materialRole) {
+        await tx`
+        update work_artifacts set metadata = ${tx.json(metadata)}
         where id = ${id} and work_id = ${input.workId}
       `;
-    }
-    return {
-      artifact: {
-        id: input.artifactId,
-        storageKey: source[0].storageKey,
-        backend: source[0].backend,
-        versionId: source[0].versionId,
-        etag: source[0].etag,
-        sizeBytes: Number(source[0].sizeBytes),
-        sha256: source[0].sha256,
-        kind: source[0].kind,
-        mediaType: source[0].mediaType,
-      },
-      link: {
-        id,
-        workId: input.workId,
-        artifactId: input.artifactId,
-        role,
-        origin: existing ? source[0].origin : 'upload',
-        originRef: existing ? source[0].originRef : null,
-        filename: input.filename ?? source[0].filename,
-        actorId: input.actorId,
-        metadata,
-        createdAt: existing
-          ? existing.createdAt instanceof Date
-            ? existing.createdAt.toISOString()
-            : new Date(existing.createdAt).toISOString()
-          : new Date().toISOString(),
-      },
-    };
+      }
+      return {
+        artifact: {
+          id: input.artifactId,
+          storageKey: source[0].storageKey,
+          backend: source[0].backend,
+          versionId: source[0].versionId,
+          etag: source[0].etag,
+          sizeBytes: Number(source[0].sizeBytes),
+          sha256: source[0].sha256,
+          kind: source[0].kind,
+          mediaType: source[0].mediaType,
+        },
+        link: {
+          id,
+          workId: input.workId,
+          artifactId: input.artifactId,
+          role,
+          origin: existing?.origin ?? 'upload',
+          originRef: existing?.originRef ?? null,
+          filename: existing?.filename ?? input.filename ?? source[0].filename,
+          actorId: input.actorId,
+          metadata,
+          createdAt: existing
+            ? existing.createdAt instanceof Date
+              ? existing.createdAt.toISOString()
+              : new Date(existing.createdAt).toISOString()
+            : new Date().toISOString(),
+        },
+      };
+    });
   }
 }
 
 export class MediaCatalogError extends Error {
-  constructor(readonly code: 'MEDIA_NOT_FOUND' | 'WORK_NOT_FOUND') {
+  constructor(
+    readonly code: 'MEDIA_NOT_FOUND' | 'WORK_NOT_FOUND' | 'INVALID_MEDIA_ROLE',
+  ) {
     super(code);
   }
 }

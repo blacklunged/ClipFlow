@@ -56,7 +56,7 @@ export interface EpisodeSelectionCompletion {
     workId: string,
     actorId: string,
     selected: readonly HighlightScene[],
-  ): Promise<void>;
+  ): Promise<boolean>;
 }
 
 export class EpisodeSelectionError extends Error {
@@ -264,13 +264,28 @@ export class BackgroundEpisodeSelectionHandler {
         candidates,
         run.id,
       );
-      await this.completion?.selectionCompleted(
-        run.id,
-        run.work_id,
-        run.initiator_id,
-        selected.accepted,
+      const reusedIds = new Set(
+        selected.duplicates.map(({ matchedHighlightId }) => matchedHighlightId),
       );
-      const first = selected.accepted[0];
+      const reused =
+        this.completion && reusedIds.size
+          ? (await this.highlights.list(run.work_id, run.initiator_id)).filter(
+              ({ id }) =>
+                reusedIds.has(id) &&
+                !selected.accepted.some((scene) => scene.id === id),
+            )
+          : [];
+      const scenes = [...selected.accepted, ...reused];
+      const associated =
+        scenes.length > 0 &&
+        (await this.completion?.selectionCompleted(
+          run.id,
+          run.work_id,
+          run.initiator_id,
+          scenes,
+        ));
+      const first =
+        selected.accepted[0] ?? (associated ? reused[0] : undefined);
       if (!first)
         throw new EpisodeSelectionError(
           selected.duplicates.length

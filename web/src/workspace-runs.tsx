@@ -1,4 +1,4 @@
-import { type FormEvent, useEffect, useState } from 'react';
+import { type FormEvent, useEffect, useRef, useState } from 'react';
 import { DEFAULT_WORKSPACE_SETTINGS } from '../../src/modules/catalog/workspace-preset-settings.js';
 import type { ClipFlowApi } from './api.js';
 import {
@@ -82,14 +82,14 @@ function RunStatus({ status }: { status: WorkspaceRunStatus }) {
 const runUrl = (id: string) => `/queue/${encodeURIComponent(id)}`;
 
 function QueueList({ api }: { api: ClipFlowApi }) {
-  const resource = useWorkspaceData(
-    (signal) => listWorkspaceRuns(api, signal),
-    4000,
-  );
-  const [filter, setFilter] = useState(0);
   const sourceArtifactId = new URLSearchParams(location.search).get(
     'sourceArtifactId',
   );
+  const resource = useWorkspaceData(
+    (signal) => listWorkspaceRuns(api, signal, sourceArtifactId),
+    4000,
+  );
+  const [filter, setFilter] = useState(0);
   const matches: readonly string[] = filters[filter].values;
   const runs = (resource.data?.items ?? []).filter(
     (run) =>
@@ -464,6 +464,82 @@ type ScenePatch = Partial<
   Pick<WorkspaceRunScene, 'selected' | 'startMs' | 'endMs' | 'overrides'>
 >;
 
+function SceneThumbnail({
+  api,
+  csrfToken,
+  source,
+  startMs,
+}: {
+  api: ClipFlowApi;
+  csrfToken: string;
+  source: MediaCatalogEntry;
+  startMs: number;
+}) {
+  const root = useRef<HTMLDivElement>(null);
+  const [data, setData] = useState<{ url: string; time: number }>();
+  const url = data?.time === startMs ? data.url : undefined;
+  useEffect(() => {
+    const node = root.current;
+    if (!node || !Number.isSafeInteger(startMs) || startMs < 0) return;
+    const controller = new AbortController();
+    const observer = new IntersectionObserver(
+      (records) => {
+        if (!records.some(({ isIntersecting }) => isIntersecting)) return;
+        observer.disconnect();
+        void api
+          .createPreviewThumbnails(
+            source.link.workId,
+            {
+              sourceArtifactId: source.artifact.id,
+              positionsMs: [startMs],
+            },
+            csrfToken,
+            controller.signal,
+          )
+          .then(([entry]) => {
+            if (entry && !controller.signal.aborted)
+              setData({ url: entry.contentUrl, time: startMs });
+          })
+          .catch(() => undefined);
+      },
+      { rootMargin: '80px' },
+    );
+    observer.observe(node);
+    return () => {
+      observer.disconnect();
+      controller.abort();
+    };
+  }, [api, csrfToken, source.artifact.id, source.link.workId, startMs]);
+  return (
+    <div className="workspace-poster" ref={root}>
+      {url ? (
+        <img alt="" loading="lazy" src={url} />
+      ) : (
+        <WorkspaceIcon name="play" />
+      )}
+    </div>
+  );
+}
+
+function operationError(code: string) {
+  const labels: Record<string, string> = {
+    'CATALOG_INVALID_INPUT: workspace.insertAtMs':
+      'Точка мидролла должна находиться внутри сцены.',
+    DISK_SPACE_INSUFFICIENT:
+      'Не хватает места для обработки. Освободите диск и повторите операцию.',
+    EPISODE_PROVIDER_PAYMENT_REQUIRED:
+      'Провайдер приостановил отбор из-за оплаты.',
+    EPISODE_PROVIDER_RATE_LIMITED:
+      'Лимит запросов к провайдеру отбора. Повторите позже.',
+    EPISODE_PROVIDER_ACCESS_DENIED:
+      'Провайдер отклонил доступ к модели отбора.',
+    EPISODE_PROVIDER_CONNECTION_FAILED: 'Нет связи с провайдером отбора.',
+    EPISODE_MODEL_UNAVAILABLE: 'Модель отбора недоступна.',
+    WORKSPACE_RECOGNITION_EMPTY: 'Речь для разметки не найдена.',
+  };
+  return labels[code] ?? code;
+}
+
 function ScenePlayer({
   api,
   csrfToken,
@@ -547,7 +623,7 @@ function ScenePlayer({
             type="number"
             min={0}
             step={0.001}
-            value={scene.startMs / 1000}
+            value={Number.isFinite(scene.startMs) ? scene.startMs / 1000 : ''}
             onChange={(event) =>
               onChange({
                 startMs: Math.round(event.target.valueAsNumber * 1000),
@@ -561,7 +637,7 @@ function ScenePlayer({
             type="number"
             min={0.001}
             step={0.001}
-            value={scene.endMs / 1000}
+            value={Number.isFinite(scene.endMs) ? scene.endMs / 1000 : ''}
             onChange={(event) =>
               onChange({ endMs: Math.round(event.target.valueAsNumber * 1000) })
             }
@@ -740,7 +816,7 @@ function RunDetail({
   }
 
   const canRender = selected.some(({ status }) =>
-    ['selected', 'failed', 'stopped', 'completed'].includes(status),
+    ['selected', 'failed', 'stopped'].includes(status),
   );
 
   return (
@@ -758,7 +834,7 @@ function RunDetail({
       </p>
       {data.errorCode && (
         <p className="workspace-error" role="alert">
-          {data.errorCode}
+          {operationError(data.errorCode)}
         </p>
       )}
       {active && sceneDraft && batchDraft ? (
@@ -767,6 +843,14 @@ function RunDetail({
             <section className="workspace-stack" aria-label="Сцены">
               {scenes.map((scene) => (
                 <article className="workspace-card" key={scene.id}>
+                  {source && (
+                    <SceneThumbnail
+                      api={api}
+                      csrfToken={csrfToken}
+                      source={source}
+                      startMs={scene.startMs}
+                    />
+                  )}
                   <button
                     type="button"
                     aria-pressed={active.id === scene.id}
@@ -792,7 +876,9 @@ function RunDetail({
                     {sceneLabels[scene.status] ?? scene.status}
                   </span>
                   {scene.errorCode && (
-                    <p className="workspace-error">{scene.errorCode}</p>
+                    <p className="workspace-error">
+                      {operationError(scene.errorCode)}
+                    </p>
                   )}
                   {scene.versionId && (
                     <a href={`/review/${encodeURIComponent(scene.versionId)}`}>

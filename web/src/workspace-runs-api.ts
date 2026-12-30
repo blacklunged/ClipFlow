@@ -87,9 +87,15 @@ export interface WorkspaceRunInput extends WorkspaceRunOverrides {
 const pathFor = (id: string, suffix = '') =>
   `/workspace/runs/${encodeURIComponent(id)}${suffix}`;
 
-export function listWorkspaceRuns(api: ClipFlowApi, signal?: AbortSignal) {
+export function listWorkspaceRuns(
+  api: ClipFlowApi,
+  signal?: AbortSignal,
+  sourceArtifactId?: string | null,
+) {
+  const query = new URLSearchParams({ limit: '100' });
+  if (sourceArtifactId) query.set('sourceArtifactId', sourceArtifactId);
   return api.json<{ items: WorkspaceRunSummary[] }>(
-    '/workspace/runs?limit=100',
+    `/workspace/runs?${query}`,
     'GET',
     undefined,
     undefined,

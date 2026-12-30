@@ -171,11 +171,21 @@ export class WorkMediaLinkController {
           kind: linked.artifact.kind,
           mediaType: linked.artifact.mediaType,
         },
-        link: linked.link,
+        link: {
+          id: linked.link.id,
+          workId: linked.link.workId,
+          artifactId: linked.link.artifactId,
+          role: linked.link.role,
+          filename: linked.link.filename,
+          createdAt: linked.link.createdAt,
+        },
       };
     } catch (error) {
-      if (error instanceof MediaCatalogError)
+      if (error instanceof MediaCatalogError) {
+        if (error.code === 'INVALID_MEDIA_ROLE')
+          throw new BadRequestException(error.code);
         throw new NotFoundException(error.code);
+      }
       throw error;
     }
   }

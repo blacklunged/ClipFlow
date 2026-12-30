@@ -53,13 +53,25 @@ export class WorkspaceRunsController {
   ) {}
 
   @Get()
-  async list(@Req() request: IncomingMessage, @Query('limit') limit?: string) {
+  async list(
+    @Req() request: IncomingMessage,
+    @Query('limit') limit?: string,
+    @Query('sourceArtifactId') sourceArtifactId?: unknown,
+  ) {
     const { actorId } = this.session.require(request);
     const count = limit === undefined ? 50 : Number(limit);
     if (!Number.isSafeInteger(count) || count < 1 || count > 100)
       throw new BadRequestException('limit must be an integer from 1 to 100');
     try {
-      return { items: await this.runs.list(actorId, count) };
+      return {
+        items: await this.runs.list(
+          actorId,
+          count,
+          typeof sourceArtifactId === 'string'
+            ? sourceArtifactId.trim() || undefined
+            : undefined,
+        ),
+      };
     } catch (error) {
       mapWorkspaceError(error);
     }

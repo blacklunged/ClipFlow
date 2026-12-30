@@ -246,9 +246,9 @@ export class WorkspaceRunsService {
     this.repository = new SqlWorkspaceRunRepository(db);
   }
 
-  async list(actorId: string, limit = 50) {
-    return (await this.repository.list(actorId, limit)).map((run) =>
-      this.summary(run),
+  async list(actorId: string, limit = 50, sourceArtifactId?: string) {
+    return (await this.repository.list(actorId, limit, sourceArtifactId)).map(
+      (run) => this.summary(run),
     );
   }
 
@@ -259,12 +259,29 @@ export class WorkspaceRunsService {
     const refreshed = await this.repository.detail(runId, actorId);
     const run = refreshed?.run ?? detail.run;
     const scenes = refreshed?.scenes ?? detail.scenes;
+    const [recognition, selection] = await Promise.all([
+      run.recognitionRunId
+        ? this.repository.pipelineStatus(run.recognitionRunId, actorId)
+        : undefined,
+      run.selectionRunId
+        ? this.repository.pipelineStatus(run.selectionRunId, actorId)
+        : undefined,
+    ]);
+    const operationStatus = (status: string | undefined, fallback: string) => {
+      if (status === 'succeeded') return 'completed';
+      if (status === 'cancelled')
+        return run.status === 'stopped' ? 'stopped' : 'failed';
+      return status ?? fallback;
+    };
     return {
       run: this.summary(run),
       presetSnapshot: run.presetSnapshot,
       settings: run.settings,
       errorCode:
-        scenes.find((scene) => scene.status === 'failed')?.errorCode ?? null,
+        scenes.find((scene) => scene.status === 'failed')?.errorCode ??
+        run.recognitionErrorCode ??
+        selection?.errorCode ??
+        null,
       scenes: scenes.map((scene) => this.sceneView(scene)),
       operations: [
         ...(run.recognitionRunId ||
@@ -277,10 +294,12 @@ export class WorkspaceRunsService {
                 runId: run.recognitionRunId,
                 status: run.recognitionErrorCode
                   ? 'failed'
-                  : run.status === 'recognizing'
-                    ? 'running'
-                    : 'completed',
-                errorCode: run.recognitionErrorCode,
+                  : operationStatus(
+                      recognition?.status,
+                      run.status === 'recognizing' ? 'queued' : 'completed',
+                    ),
+                errorCode:
+                  run.recognitionErrorCode ?? recognition?.errorCode ?? null,
               },
             ]
           : []),
@@ -290,13 +309,11 @@ export class WorkspaceRunsService {
                 operationId: 'selection',
                 kind: 'selection',
                 runId: run.selectionRunId,
-                status:
-                  run.status === 'failed'
-                    ? 'failed'
-                    : run.status === 'selecting'
-                      ? 'running'
-                      : 'completed',
-                errorCode: null,
+                status: operationStatus(
+                  selection?.status,
+                  run.status === 'selecting' ? 'queued' : 'completed',
+                ),
+                errorCode: selection?.errorCode ?? null,
               },
             ]
           : []),
@@ -761,7 +778,9 @@ export class WorkspaceRunsService {
     if (!scene) throw new WorkspaceRunError('SCENE_NOT_FOUND');
     if (scene.status !== 'failed')
       throw new WorkspaceRunError('SCENE_NOT_FAILED');
-    return this.enqueueScene(actorId, detail.run, scene, true);
+    return detail.run.processingSnapshot.mode === 'direct'
+      ? this.registerDirectScene(actorId, detail.run, scene, true)
+      : this.enqueueScene(actorId, detail.run, scene, true);
   }
 
   async retryOperation(actorId: string, runId: string, operationId: string) {
@@ -905,18 +924,18 @@ export class WorkspaceRunsService {
     _workId: string,
     actorId: string,
     selected: readonly HighlightScene[],
-  ): Promise<void> {
+  ): Promise<boolean> {
     const owner = await this.repository.selectionOwner(pipelineRunId);
-    if (!owner || owner.actorId !== actorId) return;
+    if (!owner || owner.actorId !== actorId) return false;
     const autoRender = await this.repository.addSelectionScenes(
       owner.id,
       actorId,
       pipelineRunId,
       selected.map(sceneInput),
     );
-    if (!autoRender) return;
+    if (!autoRender) return true;
     const detail = await this.repository.detail(owner.id, actorId);
-    if (!detail) return;
+    if (!detail) return false;
     for (const scene of detail.scenes.filter((item) => item.selected)) {
       try {
         await this.enqueueScene(actorId, detail.run, scene, false);
@@ -928,6 +947,7 @@ export class WorkspaceRunsService {
         await this.repository.failScene(owner.id, scene.id, code);
       }
     }
+    return true;
   }
 
   async renderAcceptedInTransaction(

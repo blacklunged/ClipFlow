@@ -256,16 +256,25 @@ export class SqlWorkspaceRunRepository {
     return run;
   }
 
-  async list(actorId: string, limit = 50): Promise<WorkspaceRunRow[]> {
-    const current = await this.sql<{ id: string }[]>`
-      SELECT id FROM workspace_runs WHERE actor_id = ${actorId}`;
-    for (const row of current) await this.refreshStatus(row.id);
-    const rows = await this.sql<RunDbRow[]>`
+  async list(
+    actorId: string,
+    limit = 50,
+    sourceArtifactId?: string,
+  ): Promise<WorkspaceRunRow[]> {
+    const count = Math.max(1, Math.min(100, limit));
+    const query = () => this.sql<RunDbRow[]>`
       ${runSelect(this.sql)}
-      WHERE actor_id = ${actorId}
-      ORDER BY created_at DESC, id DESC
-      LIMIT ${Math.max(1, Math.min(100, limit))}`;
-    return rows.map(toRun);
+      WHERE r.actor_id = ${actorId}
+        AND (${sourceArtifactId ?? null}::text IS NULL OR r.source_artifact_id = ${sourceArtifactId ?? null})
+      ORDER BY r.created_at DESC, r.id DESC
+      LIMIT ${count}`;
+    const rows = await query();
+    const active = rows.filter(
+      ({ status }) => status === 'selecting' || status === 'rendering',
+    );
+    if (!active.length) return rows.map(toRun);
+    for (const row of active) await this.refreshStatus(row.id);
+    return (await query()).map(toRun);
   }
 
   async get(id: string, actorId: string): Promise<WorkspaceRunRow | undefined> {
@@ -657,8 +666,16 @@ export class SqlWorkspaceRunRepository {
         UPDATE workspace_runs r
         SET status = CASE WHEN r.status = 'stopped' THEN 'stopped'
           WHEN EXISTS (SELECT 1 FROM workspace_run_scenes s
+            WHERE s.run_id = r.id AND s.selected AND s.status IN ('queued', 'rendering'))
+            THEN 'rendering'
+          WHEN EXISTS (SELECT 1 FROM workspace_run_scenes s
+            WHERE s.run_id = r.id AND s.selected AND (s.status = 'failed' OR EXISTS (
+              SELECT 1 FROM pipeline_steps ps WHERE ps.run_id = s.render_run_id
+                AND ps.status IN ('failed', 'cancelled')
+            ))) THEN 'failed'
+          WHEN EXISTS (SELECT 1 FROM workspace_run_scenes s
             WHERE s.run_id = r.id AND s.selected AND s.status <> 'completed')
-            THEN 'rendering' ELSE 'completed' END,
+            THEN 'ready' ELSE 'completed' END,
             updated_at = now()
         WHERE r.id = ${runId}`;
     });
@@ -682,6 +699,9 @@ export class SqlWorkspaceRunRepository {
       SET status = CASE
         WHEN r.status = 'stopped' THEN 'stopped'
         WHEN r.status = 'recognizing' THEN 'recognizing'
+        WHEN r.status = 'failed' AND NOT EXISTS (
+          SELECT 1 FROM workspace_run_scenes s WHERE s.run_id = r.id
+        ) THEN 'failed'
         WHEN r.status = 'selecting' AND EXISTS (
           SELECT 1 FROM pipeline_runs pr
           JOIN pipeline_steps ps ON ps.run_id = pr.id
@@ -691,16 +711,16 @@ export class SqlWorkspaceRunRepository {
         ) THEN 'failed'
         WHEN r.status = 'selecting' THEN 'selecting'
         WHEN EXISTS (SELECT 1 FROM workspace_run_scenes s
-          WHERE s.run_id = r.id AND s.selected AND (s.status = 'failed' OR EXISTS (
-            SELECT 1 FROM pipeline_steps ps WHERE ps.run_id = s.render_run_id
-              AND ps.status IN ('failed', 'cancelled')
-          ))) THEN 'failed'
-        WHEN EXISTS (SELECT 1 FROM workspace_run_scenes s
           WHERE s.run_id = r.id AND s.selected
             AND (s.status IN ('queued', 'rendering') OR EXISTS (
               SELECT 1 FROM pipeline_steps ps WHERE ps.run_id = s.render_run_id
                 AND ps.status IN ('pending', 'queued', 'running')
             ))) THEN 'rendering'
+        WHEN EXISTS (SELECT 1 FROM workspace_run_scenes s
+          WHERE s.run_id = r.id AND s.selected AND (s.status = 'failed' OR EXISTS (
+            SELECT 1 FROM pipeline_steps ps WHERE ps.run_id = s.render_run_id
+              AND ps.status IN ('failed', 'cancelled')
+          ))) THEN 'failed'
         WHEN EXISTS (SELECT 1 FROM workspace_run_scenes s
           WHERE s.run_id = r.id AND s.selected)
           AND NOT EXISTS (SELECT 1 FROM workspace_run_scenes s
