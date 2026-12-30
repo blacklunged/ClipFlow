@@ -896,11 +896,11 @@ function PresetEditor({
                     />
                   </div>
                   <p className="workspace-muted">
-                    Паузы:{' '}
+                    Паузы при отборе ·{' '}
                     {recipe?.pausePolicy === 'preserve-comedic'
                       ? 'комедийный ритм'
                       : recipe?.pausePolicy === 'trim-service-pauses'
-                        ? 'сократить технические паузы'
+                        ? 'избегать длинных служебных пауз'
                         : 'естественный темп'}
                   </p>
                   <label>
