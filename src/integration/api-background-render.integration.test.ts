@@ -2325,6 +2325,12 @@ test('workspace keeps a preset, renders two scenes, and retains publication hist
   const version = await api<{ version: { id: string; sha256: string } }>(
     versionPath,
   );
+  const poster = await fetch(`${base}/api/v1${versionPath}/thumbnail`, {
+    headers: session.cookieHeaders,
+  });
+  await expectStatus(poster, 200, 'version poster');
+  assert.equal(poster.headers.get('Content-Type'), 'image/jpeg');
+  assert.ok((await poster.arrayBuffer()).byteLength < 512 * 1024);
   const approved = await api<{ sha256: string }>(
     `${versionPath}/review`,
     'POST',
@@ -2371,6 +2377,13 @@ test('workspace keeps a preset, renders two scenes, and retains publication hist
     }),
     404,
     'removed version cannot be downloaded',
+  );
+  await expectStatus(
+    await fetch(`${base}/api/v1${versionPath}/thumbnail`, {
+      headers: session.cookieHeaders,
+    }),
+    404,
+    'removed version poster is inaccessible',
   );
   const history = await api<
     Array<{
@@ -2428,4 +2441,41 @@ test('workspace keeps a preset, renders two scenes, and retains publication hist
   );
   assert.equal(autoComplete.scenes.length, 2);
   assert.ok(autoComplete.scenes.every(({ versionId }) => versionId));
+
+  const wholeWork = await api<{ id: string }>('/works', 'POST', {
+    title: 'Готовое смешное видео',
+  });
+  const wholeSource = await upload(
+    session,
+    wholeWork.id,
+    await readFile(fixture as string),
+    'whole.mp4',
+  );
+  const wholePreset = await api<SavedPreset>('/workspace/presets', 'POST', {
+    preset: {
+      ...draft,
+      id: 'workspace-whole-test',
+      processingPresetId: 'funny-direct-v1',
+      workspace: { ...draft.workspace, title: 'Круг для готового ролика' },
+    },
+  });
+  const whole = await api<WorkspaceRun>('/workspace/runs', 'POST', {
+    sourceWorkId: wholeWork.id,
+    sourceArtifactId: wholeSource,
+    presetWorkId: wholePreset.workId,
+    presetId: wholePreset.snapshot.id,
+    presetVersion: wholePreset.snapshot.version,
+  });
+  const wholePath = `/workspace/runs/${whole.run.id}`;
+  assert.equal(whole.run.status, 'ready');
+  assert.equal(whole.scenes.length, 1);
+  assert.equal(whole.scenes[0].startMs, 0);
+  await api(`${wholePath}/renders`, 'POST', { sceneIds: [whole.scenes[0].id] });
+  const wholeResult = await waitForWorkspace(wholePath, 'completed');
+  assert.ok(wholeResult.scenes[0].artifactId);
+  assert.notEqual(wholeResult.scenes[0].artifactId, wholeSource);
+  const wholeComposition = await readComposition(
+    wholeResult.scenes[0].artifactId as string,
+  );
+  assert.equal(wholeComposition.layout.kind, 'circle');
 });

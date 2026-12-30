@@ -11,6 +11,7 @@ import {
   sortClipVersionsNewestFirst,
   verifiedReviewPreviewId,
 } from './clip-library.js';
+import { clipVersionDownloadUrl } from './workspace-publishing-api.js';
 
 interface ClipLibraryPanelProps {
   api: ClipFlowApi;
@@ -522,7 +523,7 @@ export function ClipLibraryPanel({
                   </div>
                   <a
                     className="button-link"
-                    href={api.artifactContentUrl(selected.artifactId, true)}
+                    href={clipVersionDownloadUrl(selected.id)}
                     download
                   >
                     Скачать MP4
