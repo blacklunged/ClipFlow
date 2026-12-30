@@ -717,6 +717,13 @@ export class SqlWorkspaceRunRepository {
     });
   }
 
+  async sourceLinkHasDifferentClip(linkId: string, clipId: string) {
+    const [existing] = await this.sql<{ id: string }[]>`
+      SELECT id FROM clip_versions
+      WHERE link_id = ${linkId} AND clip_id <> ${clipId}`;
+    return Boolean(existing);
+  }
+
   async failScene(
     runId: string,
     sceneId: string,

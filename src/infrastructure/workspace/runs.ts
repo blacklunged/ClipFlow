@@ -1177,17 +1177,19 @@ export class WorkspaceRunsService {
     );
     const durationMs = source ? parseProbe(source)?.durationMs : null;
     if (
+      !source ||
       typeof durationMs !== 'number' ||
       reservation.startMs !== 0 ||
       reservation.endMs !== durationMs
     )
       return this.enqueueReservedScene(actorId, run, reservation);
+    const clipId = `workspace-${run.id}-${scene.id}`;
     try {
       const result = await this.directClips.register({
         workId: run.sourceWorkId,
         actorId,
         artifactId: run.sourceArtifactId,
-        clipId: `workspace-${run.id}-${scene.id}`,
+        clipId,
       });
       await this.repository.directRenderAccepted(
         run.id,
@@ -1204,7 +1206,12 @@ export class WorkspaceRunsService {
     } catch (error) {
       if (
         error instanceof DirectClipError &&
-        error.code === 'INCOMPATIBLE_SOURCE'
+        (error.code === 'INCOMPATIBLE_SOURCE' ||
+          (error.code === 'REGISTRATION_CONFLICT' &&
+            (await this.repository.sourceLinkHasDifferentClip(
+              source.link.id,
+              clipId,
+            ))))
       )
         return this.enqueueReservedScene(actorId, run, reservation);
       const code =

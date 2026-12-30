@@ -14,6 +14,7 @@ import {
   type CompositionLayout,
   createDefaultLayout,
 } from '../modules/clips/composition/layout.js';
+import { DIRECT_PASS_THROUGH_PROFILE_ID } from '../modules/clips/direct/pass-through.js';
 
 const base = process.env.TEST_API_URL;
 const token = process.env.TEST_OPERATOR_TOKEN;
@@ -2517,4 +2518,38 @@ test('workspace keeps a preset, renders two scenes, and retains publication hist
       [wholeVersionId, 1, 'approved'],
     ],
   );
+
+  const passThroughPreset = await api<SavedPreset>(
+    '/workspace/presets',
+    'POST',
+    {
+      preset: {
+        ...draft,
+        id: 'workspace-pass-through-test',
+        processingPresetId: 'funny-direct-v1',
+        renderProfile: DIRECT_PASS_THROUGH_PROFILE_ID,
+        layers: [],
+        workspace: DEFAULT_WORKSPACE_SETTINGS,
+      },
+    },
+  );
+  const runPassThrough = async () => {
+    const attempt = await api<WorkspaceRun>('/workspace/runs', 'POST', {
+      sourceWorkId: wholeWork.id,
+      sourceArtifactId: wholeSource,
+      presetWorkId: passThroughPreset.workId,
+      presetId: passThroughPreset.snapshot.id,
+      presetVersion: passThroughPreset.snapshot.version,
+    });
+    const path = `/workspace/runs/${attempt.run.id}`;
+    await api(`${path}/renders`, 'POST', { sceneIds: [attempt.scenes[0].id] });
+    const { scenes } = await waitForWorkspace(path, 'completed');
+    assert.ok(scenes[0].versionId);
+    return scenes[0];
+  };
+  const passThrough = await runPassThrough();
+  assert.equal(passThrough.artifactId, wholeSource);
+  const repeated = await runPassThrough();
+  assert.notEqual(repeated.versionId, passThrough.versionId);
+  assert.notEqual(repeated.artifactId, wholeSource);
 });
