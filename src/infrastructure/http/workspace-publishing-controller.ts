@@ -102,6 +102,7 @@ export class WorkspacePublishingController {
             search && !work.title.toLowerCase().includes(search.toLowerCase())
               ? search
               : undefined,
+            { searchSourceFilename: true },
           )
         ).map((version) => ({
           workId: work.id,

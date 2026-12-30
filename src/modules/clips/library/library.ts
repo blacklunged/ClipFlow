@@ -995,6 +995,7 @@ export class ClipLibrary {
     workId: string,
     actorId: string,
     rawQuery: unknown,
+    options?: { searchSourceFilename?: boolean },
   ): Promise<ClipVersion[]> {
     const query = parseClipVersionQuery(rawQuery);
     const [work] = await this.db<{ id: string }[]>`
@@ -1014,12 +1015,12 @@ export class ClipLibrary {
                 strpos(lower(v.filename), lower(${query})) > 0 or
                 strpos(lower(coalesce(v.provenance->>'author', '')), lower(${query})) > 0 or
                 strpos(lower(coalesce(v.provenance->>'source', '')), lower(${query})) > 0 or
-                exists (
+                (${options?.searchSourceFilename === true} and exists (
                   select 1 from work_artifacts source
                   where source.work_id = v.work_id
-                    and source.artifact_id::text = v.snapshot #>> '{render,sourceArtifactId}'
+                    and source.artifact_id = v.snapshot #>> '{render,sourceArtifactId}'
                     and strpos(lower(source.filename), lower(${query})) > 0
-                ) or
+                )) or
                 strpos(v.revision::text, ${query}) > 0
               )
             order by v.created_at desc, v.id desc`;
