@@ -109,7 +109,9 @@ test('final clip media removal records a pending tombstone then completes byte r
   );
   const referenceCheck = db.calls.find((call) => call.text.includes('as used'));
   assert.match(referenceCheck?.text ?? '', /render_presets/);
-  assert.match(referenceCheck?.text ?? '', /audioMix/);
+  assert.match(referenceCheck?.text ?? '', /preset\.snapshot/);
+  assert.doesNotMatch(referenceCheck?.text ?? '', /jsonb_build_object/);
+  assert.match(JSON.stringify(referenceCheck?.values), /audioMix/);
   assert.match(referenceCheck?.text ?? '', /workspace_runs/);
   assert.match(referenceCheck?.text ?? '', /workspace_run_scenes/);
   assert.doesNotMatch(referenceCheck?.text ?? '', /clip_version_id/);
@@ -213,7 +215,7 @@ test('channel setup persists explicit YouTube identity without requiring a work'
 
 test('manual publication retries return the existing version, account, and URL record', async () => {
   let inserts = 0;
-  let conflictSafeInsert = false;
+  let idempotentLookup = false;
   const fake = async (strings: TemplateStringsArray) => {
     const text = strings.join('?');
     if (text.includes('select 1 from social_accounts'))
@@ -225,14 +227,18 @@ test('manual publication retries return the existing version, account, and URL r
           title: 'clip.mp4',
           campaign: 'Winter',
           approved: true,
-          removed: false,
+          removed: true,
         },
       ];
+    if (
+      text.includes('from manual_publications') &&
+      text.includes('where clip_version_id')
+    ) {
+      idempotentLookup = true;
+      return [{ id: 'publication-existing' }];
+    }
     if (text.includes('insert into manual_publications')) {
       inserts += 1;
-      conflictSafeInsert = text.includes(
-        'on conflict (clip_version_id, account_id, published_url) do nothing',
-      );
       return [];
     }
     if (text.includes('from manual_publications mp'))
@@ -248,7 +254,7 @@ test('manual publication retries return the existing version, account, and URL r
           publishedAt: new Date('2026-12-29T10:00:00Z'),
           title: 'clip.mp4',
           campaign: 'Winter',
-          mediaRemoved: false,
+          mediaRemoved: true,
           origin: 'manual',
         },
       ];
@@ -269,8 +275,8 @@ test('manual publication retries return the existing version, account, and URL r
   const first = await service.createManualPublication('owner-1', input);
   const retry = await service.createManualPublication('owner-1', input);
 
-  assert.equal(inserts, 2);
-  assert.equal(conflictSafeInsert, true);
+  assert.equal(inserts, 0);
+  assert.equal(idempotentLookup, true);
   assert.equal(first.id, 'publication-existing');
   assert.equal(retry.id, first.id);
 });
