@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -17,8 +17,8 @@ import {
   UploadError,
 } from '../modules/sources/chunked-upload.js';
 import {
-  MediaIntake,
   type MediaDescriptor,
+  MediaIntake,
 } from '../modules/sources/media-intake.js';
 import { RoleMediaValidator } from '../modules/sources/media-validator.js';
 
@@ -33,22 +33,11 @@ async function* slice(
 }
 
 async function applyMigrations(db: ReturnType<typeof postgres>): Promise<void> {
-  for (const file of [
-    'migrations/0001_works_artifacts.sql',
-    'migrations/0002_manual_results.sql',
-    'migrations/0003_work_artifacts.sql',
-    'migrations/0004_upload_sessions.sql',
-    'migrations/0005_render_origin.sql',
-    'migrations/0022_object_ref_columns.sql',
-  ]) {
-    const migration = await readFile(file, 'utf8');
-    for (const statement of migration
-      .split(';')
-      .map((part) => part.trim())
-      .filter(Boolean)) {
-      await db.unsafe(statement);
-    }
-  }
+  const files = (await readdir('migrations'))
+    .filter((file) => /^\d{4}_.*\.sql$/.test(file))
+    .sort();
+  for (const file of files)
+    await db.unsafe(await readFile(join('migrations', file), 'utf8'));
 }
 
 describe('SQL media intake', { skip: !databaseUrl }, () => {
@@ -103,7 +92,7 @@ describe('SQL media intake', { skip: !databaseUrl }, () => {
         );
       const bytes = fixturePath
         ? await readFile(fixturePath)
-        : Buffer.alloc(200, 7);
+        : Buffer.alloc(chunkSizeBytes * 2 + 200, 7);
       assert.ok(bytes.length > chunkSizeBytes);
 
       const first = makeService();

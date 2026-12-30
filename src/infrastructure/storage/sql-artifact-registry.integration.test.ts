@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import type { createReadStream } from 'node:fs';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import postgres from 'postgres';
-import { SqlArtifactRegistry } from './sql-artifact-registry.js';
 import { LocalAcceptedObjects } from '../../modules/sources/accepted-object.js';
 import { stageObject } from '../../modules/sources/stage-object.js';
+import { SqlArtifactRegistry } from './sql-artifact-registry.js';
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
 
@@ -32,26 +32,11 @@ describe('SQL backed accepted objects', { skip: !databaseUrl }, () => {
     try {
       await admin`create database ${admin(name)}`;
       db = postgres(testUrl.toString());
-      const migration = await readFile(
-        'migrations/0001_works_artifacts.sql',
-        'utf8',
-      );
-      for (const statement of migration
-        .split(';')
-        .map((part) => part.trim())
-        .filter(Boolean)) {
-        await db.unsafe(statement);
-      }
-      const objectMigration = await readFile(
-        'migrations/0022_object_ref_columns.sql',
-        'utf8',
-      );
-      for (const statement of objectMigration
-        .split(';')
-        .map((part) => part.trim())
-        .filter(Boolean)) {
-        await db.unsafe(statement);
-      }
+      const migrations = (await readdir('migrations'))
+        .filter((file) => /^\d{4}_.*\.sql$/.test(file))
+        .sort();
+      for (const migration of migrations)
+        await db.unsafe(await readFile(join('migrations', migration), 'utf8'));
       const staged = await stageObject(
         (async function* () {
           yield Buffer.from('persistent object');
@@ -65,8 +50,14 @@ describe('SQL backed accepted objects', { skip: !databaseUrl }, () => {
         registry,
         () => now,
       );
-      const accepted = await store.commit(staged);
-      assert.deepEqual(await store.commit(staged), accepted);
+      const accepted = await store.commit(staged, {
+        kind: 'video',
+        mediaType: 'video/mp4',
+      });
+      assert.deepEqual(
+        await store.commit(staged, { kind: 'video', mediaType: 'video/mp4' }),
+        accepted,
+      );
       await db.end();
       db = postgres(testUrl.toString());
       const reopened = new LocalAcceptedObjects(

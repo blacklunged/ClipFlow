@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -30,20 +30,11 @@ async function listFiles(directory: string): Promise<string[]> {
 }
 
 async function applyMigrations(db: ReturnType<typeof postgres>): Promise<void> {
-  for (const file of [
-    'migrations/0001_works_artifacts.sql',
-    'migrations/0003_work_artifacts.sql',
-    'migrations/0011_media_previews.sql',
-    'migrations/0022_object_ref_columns.sql',
-  ]) {
-    const migration = await readFile(file, 'utf8');
-    for (const statement of migration
-      .split(';')
-      .map((part) => part.trim())
-      .filter(Boolean)) {
-      await db.unsafe(statement);
-    }
-  }
+  const files = (await readdir('migrations'))
+    .filter((file) => /^\d{4}_.*\.sql$/.test(file))
+    .sort();
+  for (const file of files)
+    await db.unsafe(await readFile(join('migrations', file), 'utf8'));
 }
 
 class FakeFrameMedia implements SourceFrameMedia {
