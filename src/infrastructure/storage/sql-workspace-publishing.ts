@@ -390,6 +390,24 @@ export class SqlWorkspacePublishing {
               select 1 from publications p
               where p.clip_version_id = ${versionId}
                 and p.state in ('scheduled', 'uploading', 'processing', 'reconcile_required')
+            ) or exists(
+              select 1 from workspace_runs r
+              where r.status in ('recognizing', 'selecting', 'ready', 'rendering')
+                and (
+                  r.source_artifact_id = ${version.artifactId}
+                  or r.preset_snapshot @> ${tx.json({ preset: { layers: [{ artifactId: version.artifactId }] } })}
+                  or r.preset_snapshot @> ${tx.json({ preset: { audioMix: { music: { artifactId: version.artifactId } } } })}
+                  or r.settings @> ${tx.json({ layers: [{ artifactId: version.artifactId }] })}
+                )
+            ) or exists(
+              select 1 from workspace_run_scenes s
+              join workspace_runs r on r.id = s.run_id
+              where s.status in ('queued', 'rendering')
+                and (
+                  s.artifact_id = ${version.artifactId}
+                  or s.overrides @> ${tx.json({ layers: [{ artifactId: version.artifactId }] })}
+                  or s.overrides @> ${tx.json({ audioMix: { music: { artifactId: version.artifactId } } })}
+                )
             )
           ) as active`;
         if (activeReferences?.active)
@@ -408,6 +426,19 @@ export class SqlWorkspacePublishing {
                     jsonb_build_array(jsonb_build_object('artifactId', ${version.artifactId}))
                 or coalesce(preset.snapshot->'audioMix'->'music', 'null'::jsonb) @>
                     jsonb_build_object('artifactId', ${version.artifactId})
+            ) or
+            exists(
+              select 1 from workspace_runs r
+              where r.source_artifact_id = ${version.artifactId}
+                or r.preset_snapshot @> ${tx.json({ preset: { layers: [{ artifactId: version.artifactId }] } })}
+                or r.preset_snapshot @> ${tx.json({ preset: { audioMix: { music: { artifactId: version.artifactId } } } })}
+                or r.settings @> ${tx.json({ layers: [{ artifactId: version.artifactId }] })}
+                or r.settings @> ${tx.json({ audioMix: { music: { artifactId: version.artifactId } } })}
+            ) or
+            exists(
+              select 1 from workspace_run_scenes s
+              where s.overrides @> ${tx.json({ layers: [{ artifactId: version.artifactId }] })}
+                or s.overrides @> ${tx.json({ audioMix: { music: { artifactId: version.artifactId } } })}
             ) or
             exists(select 1 from clip_versions where artifact_id = ${version.artifactId} and id <> ${versionId}) or
             exists(select 1 from manual_results where input_refs @> ${tx.json([{ kind: 'artifact', id: version.artifactId }])})

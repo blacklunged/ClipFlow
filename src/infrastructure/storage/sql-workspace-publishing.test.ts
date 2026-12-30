@@ -110,6 +110,12 @@ test('final clip media removal records a pending tombstone then completes byte r
   const referenceCheck = db.calls.find((call) => call.text.includes('as used'));
   assert.match(referenceCheck?.text ?? '', /render_presets/);
   assert.match(referenceCheck?.text ?? '', /audioMix/);
+  assert.match(referenceCheck?.text ?? '', /workspace_runs/);
+  assert.match(referenceCheck?.text ?? '', /workspace_run_scenes/);
+  assert.doesNotMatch(referenceCheck?.text ?? '', /clip_version_id/);
+  const activeCheck = db.calls.find((call) => call.text.includes('as active'));
+  assert.match(activeCheck?.text ?? '', /workspace_runs/);
+  assert.match(activeCheck?.text ?? '', /workspace_run_scenes/);
 });
 
 test('shared object removal detaches one version and keeps bytes', async () => {
