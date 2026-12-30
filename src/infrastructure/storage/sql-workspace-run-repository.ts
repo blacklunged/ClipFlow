@@ -353,6 +353,42 @@ export class SqlWorkspaceRunRepository {
     });
   }
 
+  async setDirectTranscript(
+    id: string,
+    actorId: string,
+    transcript: { transcriptId: string; revision: number },
+  ): Promise<boolean> {
+    const rows = await this.sql`
+      UPDATE workspace_runs
+      SET processing_snapshot = jsonb_set(
+            processing_snapshot, '{transcript}', ${this.sql.json(transcript)}, true
+          ),
+          status = 'ready', recognition_error_code = NULL,
+          updated_at = now()
+      WHERE id = ${id} AND actor_id = ${actorId}
+        AND status = 'recognizing'
+        AND processing_snapshot->>'mode' = 'direct'
+      RETURNING id`;
+    return rows.length > 0;
+  }
+
+  async requireDirectRecognition(
+    id: string,
+    actorId: string,
+  ): Promise<boolean> {
+    const rows = await this.sql`
+      UPDATE workspace_runs
+      SET status = 'recognizing', recognition_run_id = NULL,
+          recognition_generation = recognition_generation + 1,
+          recognition_error_code = NULL, updated_at = now()
+      WHERE id = ${id} AND actor_id = ${actorId}
+        AND status IN ('ready', 'completed', 'failed')
+        AND processing_snapshot->>'mode' = 'direct'
+        AND coalesce(processing_snapshot->'transcript', 'null'::jsonb) = 'null'::jsonb
+      RETURNING id`;
+    return rows.length > 0;
+  }
+
   async selectionOwner(
     selectionRunId: string,
   ): Promise<{ id: string; actorId: string; autoRender: boolean } | undefined> {

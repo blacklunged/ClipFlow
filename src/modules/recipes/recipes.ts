@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { ProcessingPresetId } from '../catalog/index.js';
 import { UnknownRecipeError } from './errors.js';
 import type { PausePolicy, PausePolicyThresholds } from './pause-policy.js';
@@ -142,4 +143,10 @@ export function getRecipe(recipeId: unknown): RecipeDefinition {
   const recipe = RECIPE_REGISTRY.find((item) => item.recipeId === recipeId);
   if (!recipe) throw new UnknownRecipeError(recipeId);
   return recipe;
+}
+
+export function recipePromptFingerprint(recipe: RecipeDefinition): string {
+  return createHash('sha256')
+    .update(JSON.stringify(recipe.prompt))
+    .digest('hex');
 }

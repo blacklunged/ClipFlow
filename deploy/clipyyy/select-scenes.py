@@ -86,11 +86,14 @@ def main():
         return 79
 
     segments = request["segments"]
+    instructions = request.get("recipePrompt", INSTRUCTIONS[request["genre"]])
+    if not isinstance(instructions, str) or not instructions.strip():
+        return 79
     options = {
         "clip_count": request["count"],
         "min_seconds": request["minSeconds"],
         "max_seconds": request["maxSeconds"],
-        "instructions": INSTRUCTIONS[request["genre"]],
+        "instructions": instructions,
     }
     result = select_clips(
         OpenAICompatibleLLM(provider, token, request["model"]),

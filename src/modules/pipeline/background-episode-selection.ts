@@ -2,6 +2,12 @@ import { createHash } from 'node:crypto';
 import type { Sql } from 'postgres';
 import type { HighlightScene } from '../highlights/repository.js';
 import type { HighlightService } from '../highlights/service.js';
+import {
+  getRecipe,
+  isRecipeId,
+  type RecipeId,
+  recipePromptFingerprint,
+} from '../recipes/recipes.js';
 import type { ClipCandidate } from '../sources/clip-production.js';
 import {
   displayVideoGeometry,
@@ -24,6 +30,8 @@ interface EpisodeSelection {
   transcriptId: string;
   revision: number;
   genre: 'series' | 'standup';
+  recipeId?: RecipeId;
+  recipePromptFingerprint?: string;
   framing?: 'center' | 'face';
   count: number;
   minSeconds: number;
@@ -45,7 +53,10 @@ export interface EpisodeSceneEngine {
       Pick<
         EpisodeSelection,
         'genre' | 'framing' | 'count' | 'minSeconds' | 'maxSeconds'
-      >,
+      > & {
+        recipeId?: RecipeId;
+        recipePromptFingerprint?: string;
+      },
     signal: AbortSignal,
   ): Promise<ClipCandidate[]>;
 }
@@ -73,6 +84,8 @@ function parse(value: unknown): EpisodeSelection {
     transcriptId,
     revision,
     genre,
+    recipeId,
+    recipePromptFingerprint,
     framing,
     count,
     minSeconds,
@@ -87,6 +100,12 @@ function parse(value: unknown): EpisodeSelection {
     !Number.isSafeInteger(revision) ||
     revision < 1 ||
     (genre !== 'series' && genre !== 'standup') ||
+    (recipeId !== undefined && !isRecipeId(recipeId)) ||
+    (recipePromptFingerprint !== undefined &&
+      (typeof recipePromptFingerprint !== 'string' ||
+        !/^[a-f0-9]{64}$/.test(recipePromptFingerprint))) ||
+    (recipeId !== undefined && recipePromptFingerprint === undefined) ||
+    (recipeId === undefined && recipePromptFingerprint !== undefined) ||
     (framing !== undefined && framing !== 'center' && framing !== 'face') ||
     typeof count !== 'number' ||
     !Number.isSafeInteger(count) ||
@@ -107,6 +126,8 @@ function parse(value: unknown): EpisodeSelection {
     transcriptId,
     revision,
     genre,
+    ...(recipeId ? { recipeId } : {}),
+    ...(recipePromptFingerprint ? { recipePromptFingerprint } : {}),
     ...(framing ? { framing } : {}),
     count,
     minSeconds,
@@ -232,6 +253,12 @@ export class BackgroundEpisodeSelectionHandler {
       });
     try {
       const request = parse(run.request_payload);
+      if (
+        request.recipeId &&
+        request.recipePromptFingerprint !==
+          recipePromptFingerprint(getRecipe(request.recipeId))
+      )
+        throw new EpisodeSelectionError('EPISODE_RECIPE_VERSION_MISMATCH');
       const media = await this.inputs.load(
         run.work_id,
         run.initiator_id,

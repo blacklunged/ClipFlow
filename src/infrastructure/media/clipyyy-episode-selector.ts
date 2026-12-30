@@ -4,6 +4,7 @@ import {
   type EpisodeSceneEngine,
   EpisodeSelectionError,
 } from '../../modules/pipeline/background-episode-selection.js';
+import { getRecipe } from '../../modules/recipes/recipes.js';
 import {
   type ClipCandidate,
   PRIMARY_CLIP_MODEL,
@@ -45,6 +46,9 @@ export class ClipyyyEpisodeSelector implements EpisodeSceneEngine {
         manifest,
         JSON.stringify({
           ...input,
+          ...(input.recipeId
+            ? { recipePrompt: getRecipe(input.recipeId).prompt }
+            : {}),
           sourcePath: resolve(input.sourcePath),
           faceModel: resolve(
             this.env.CLIPFLOW_MODEL_CACHE_DIR ?? './.clipflow/models',
