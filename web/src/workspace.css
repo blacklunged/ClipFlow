@@ -565,6 +565,10 @@
 }
 
 @media (max-width: 799px) {
+  .workspace .workspace-designer {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
   .workspace-sidebar {
     position: sticky;
     top: 0;
@@ -609,6 +613,19 @@
 
   .workspace .workspace-preview-panel {
     position: static;
+  }
+
+  .workspace .workspace-designer-nav {
+    grid-column: auto;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    padding: 2px 2px 8px;
+    scroll-snap-type: x proximity;
+  }
+
+  .workspace .workspace-designer-nav button {
+    flex: 0 0 auto;
+    scroll-snap-align: start;
   }
 }
 
@@ -789,6 +806,15 @@
   clip-path: inset(50%);
 }
 
+.workspace .visually-hidden:focus-visible {
+  position: static;
+  width: auto;
+  height: auto;
+  padding: 0;
+  overflow: visible;
+  clip-path: none;
+}
+
 .workspace-search {
   display: flex;
   align-items: center;
@@ -865,6 +891,7 @@
   position: relative;
   aspect-ratio: 16 / 9;
   width: 100%;
+  min-height: 8rem;
   border-radius: 8px;
   overflow: hidden;
   background: #211a2d;
@@ -874,6 +901,40 @@
   height: 100%;
   width: 100%;
   object-fit: cover;
+}
+
+.workspace-media-card-link {
+  display: grid;
+  gap: 10px;
+  color: var(--workspace-text);
+  text-decoration: none;
+}
+
+.workspace-media-card-link h2 {
+  overflow-wrap: anywhere;
+}
+
+.workspace .workspace-upload-dialog {
+  width: min(calc(100% - 28px), 620px);
+  max-width: 620px;
+  max-height: min(90dvh, 760px);
+  overflow-y: auto;
+  color: var(--workspace-text);
+  background: #171220;
+  border: 1px solid var(--workspace-border);
+  border-radius: 14px;
+  padding: clamp(14px, 3vw, 24px);
+  box-shadow: 0 24px 90px #0009;
+}
+
+.workspace-upload-dialog .workspace-actions h2 {
+  margin-bottom: 0;
+}
+
+.workspace-upload-dialog > button.workspace-card {
+  width: 100%;
+  min-height: 100px;
+  border-style: dashed;
 }
 
 .workspace-media-duration {

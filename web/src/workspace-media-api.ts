@@ -181,10 +181,17 @@ export function getMediaCatalogEntry(
 
 export async function listWorkspaceRuns(
   signal?: AbortSignal,
+  sourceArtifactId?: string,
 ): Promise<WorkspaceRunSummary[]> {
-  const value = await requestJson<{ items?: unknown }>('/workspace/runs', {
-    signal,
-  });
+  const query = sourceArtifactId
+    ? `?sourceArtifactId=${encodeURIComponent(sourceArtifactId)}`
+    : '';
+  const value = await requestJson<{ items?: unknown }>(
+    `/workspace/runs${query}`,
+    {
+      signal,
+    },
+  );
   if (!Array.isArray(value.items))
     throw new Error('Сервер не вернул историю запусков.');
   return value.items.filter(
