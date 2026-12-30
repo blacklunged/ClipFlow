@@ -4,6 +4,7 @@ export type ReviewState = 'pending' | 'rejected' | 'approved' | 'all';
 
 export interface WorkspaceClipVersion {
   workId: string;
+  sourceTitle?: string;
   version: ClipVersionView & {
     snapshot?: {
       render?: Record<string, unknown>;
@@ -108,9 +109,11 @@ export function listReviewQueue(
   _api: ClipFlowApi,
   state: ReviewState,
   query = '',
+  runId?: string,
 ): Promise<WorkspaceClipVersion[]> {
   const params = new URLSearchParams({ state });
   if (query.trim()) params.set('query', query.trim());
+  if (runId) params.set('runId', runId);
   return request(`/review?${params.toString()}`, 'GET');
 }
 

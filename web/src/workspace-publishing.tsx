@@ -465,6 +465,7 @@ function ReviewDetail({
 }
 
 function ReviewList({ api }: Pick<PublishingPageProps, 'api'>) {
+  const runId = new URLSearchParams(window.location.search).get('runId');
   const [state, setState] = useState<ReviewState>('pending');
   const [search, setSearch] = useState('');
   const [appliedSearch, setAppliedSearch] = useState('');
@@ -476,7 +477,7 @@ function ReviewList({ api }: Pick<PublishingPageProps, 'api'>) {
     const controller = new AbortController();
     setBusy(true);
     setError('');
-    void listReviewQueue(api, state, appliedSearch)
+    void listReviewQueue(api, state, appliedSearch, runId ?? undefined)
       .then((next) => {
         if (!controller.signal.aborted) setItems(next);
       })
@@ -487,7 +488,7 @@ function ReviewList({ api }: Pick<PublishingPageProps, 'api'>) {
         if (!controller.signal.aborted) setBusy(false);
       });
     return () => controller.abort();
-  }, [api, state, appliedSearch]);
+  }, [api, state, appliedSearch, runId]);
 
   function searchSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -500,6 +501,7 @@ function ReviewList({ api }: Pick<PublishingPageProps, 'api'>) {
         <div>
           <p className="workspace-eyebrow">Этап контроля</p>
           <h1>Проверка</h1>
+          {runId && <a href="/review">Показать клипы всех запусков</a>}
         </div>
         <a className="workspace-primary-link" href="/publications">
           К публикациям
@@ -565,6 +567,7 @@ function ReviewList({ api }: Pick<PublishingPageProps, 'api'>) {
               >
                 <ClipPoster item={item} />
                 <h2>{item.version.filename}</h2>
+                {item.sourceTitle && <p>{item.sourceTitle}</p>}
                 <p>
                   {durationText(item.version)} · версия {item.version.revision}
                 </p>

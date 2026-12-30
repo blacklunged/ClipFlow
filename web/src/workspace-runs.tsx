@@ -824,6 +824,14 @@ function RunDetail({
       <WorkspaceHeading
         title={run.sourceTitle ?? source?.link.filename ?? run.title}
       >
+        {run.completedSceneCount > 0 && (
+          <a
+            className="workspace-button"
+            href={`/review?runId=${encodeURIComponent(run.id)}`}
+          >
+            Клипы запуска
+          </a>
+        )}
         <RunStatus status={run.status} />
       </WorkspaceHeading>
       <p className="workspace-muted">

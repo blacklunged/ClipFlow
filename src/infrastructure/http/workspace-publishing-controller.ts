@@ -78,18 +78,36 @@ export class WorkspacePublishingController {
     @Req() req: IncomingMessage,
     @Query('state') state: string | undefined,
     @Query('query') query: string | undefined,
+    @Query('runId') runId: string | undefined,
   ) {
     const { actorId } = this.session.require(req);
     const normalizedState = state ?? 'pending';
     if (!['pending', 'rejected', 'approved', 'all'].includes(normalizedState))
       throw new BadRequestException('INVALID_REVIEW_FILTER');
-    const workRows = await this.db<{ id: string }[]>`
-      select id from works where owner_id = ${actorId} order by created_at desc, id`;
+    const batch = runId?.trim() || null;
+    const workRows = await this.db<{ id: string; title: string }[]>`
+      select w.id, w.title from works w where w.owner_id = ${actorId}
+        and (${batch}::text is null or exists (
+          select 1 from workspace_runs r where r.id = ${batch}
+            and r.actor_id = ${actorId} and r.source_work_id = w.id
+        ))
+      order by w.created_at desc, w.id`;
+    const search = query?.trim();
     const perWork = await Promise.all(
       workRows.map(async (work) =>
         (
-          await this.library.list(work.id, actorId, query?.trim() || undefined)
-        ).map((version) => ({ workId: work.id, version })),
+          await this.library.list(
+            work.id,
+            actorId,
+            search && !work.title.toLowerCase().includes(search.toLowerCase())
+              ? search
+              : undefined,
+          )
+        ).map((version) => ({
+          workId: work.id,
+          sourceTitle: work.title,
+          version,
+        })),
       ),
     );
     const items = perWork.flat();
@@ -104,6 +122,8 @@ export class WorkspacePublishingController {
     );
     return items
       .filter(({ version }) => {
+        if (batch && !version.clipId.startsWith(`workspace-${batch}-`))
+          return false;
         if (normalizedState === 'all') return true;
         if (normalizedState === 'pending') return version.review === null;
         return version.review?.decision === normalizedState;
