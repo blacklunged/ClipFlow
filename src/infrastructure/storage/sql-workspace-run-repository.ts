@@ -280,7 +280,7 @@ export class SqlWorkspaceRunRepository {
   async get(id: string, actorId: string): Promise<WorkspaceRunRow | undefined> {
     const rows = await this.sql<RunDbRow[]>`
       ${runSelect(this.sql)}
-      WHERE id = ${id} AND actor_id = ${actorId}`;
+      WHERE r.id = ${id} AND r.actor_id = ${actorId}`;
     return rows[0] ? toRun(rows[0]) : undefined;
   }
 

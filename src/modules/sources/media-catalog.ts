@@ -176,7 +176,7 @@ export class MediaCatalogService {
         and wa.role in ('video', 'image', 'audio') and a.validation_status = 'accepted'
         and not exists (select 1 from final_artifact_removals m where m.artifact_id = a.id and m.status = 'deleted')
       group by a.id, wa.id
-      order by wa.created_at desc, wa.id desc
+      order by a.id, wa.created_at desc, wa.id desc
       limit 1
     `;
     return rows[0] ? fromRow(rows[0]) : null;

@@ -31,3 +31,35 @@ $$;
 CREATE TRIGGER workspace_runs_live_media
   BEFORE INSERT OR UPDATE OF source_artifact_id ON workspace_runs
   FOR EACH ROW EXECUTE FUNCTION guard_live_artifact_column('source_artifact_id');
+
+CREATE FUNCTION guard_workspace_media_configuration() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+  configuration jsonb;
+  artifact text;
+BEGIN
+  configuration := to_jsonb(NEW)->TG_ARGV[0];
+  configuration := coalesce(configuration->'preset', configuration);
+  FOR artifact IN
+    SELECT DISTINCT ref->>'artifactId'
+    FROM jsonb_array_elements(coalesce(configuration->'layers', '[]'::jsonb)) AS ref
+    ORDER BY 1
+  LOOP
+    PERFORM require_live_artifact(artifact);
+  END LOOP;
+  PERFORM require_live_artifact(configuration->'audioMix'->'music'->>'artifactId');
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER workspace_run_settings_live_media
+  BEFORE INSERT OR UPDATE OF settings ON workspace_runs
+  FOR EACH ROW EXECUTE FUNCTION guard_workspace_media_configuration('settings');
+
+CREATE TRIGGER workspace_run_preset_live_media
+  BEFORE INSERT OR UPDATE OF preset_snapshot ON workspace_runs
+  FOR EACH ROW EXECUTE FUNCTION guard_workspace_media_configuration('preset_snapshot');
+
+CREATE TRIGGER workspace_scene_overrides_live_media
+  BEFORE INSERT OR UPDATE OF overrides ON workspace_run_scenes
+  FOR EACH ROW EXECUTE FUNCTION guard_workspace_media_configuration('overrides');
