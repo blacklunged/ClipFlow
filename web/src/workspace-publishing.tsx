@@ -1,4 +1,11 @@
-import { type FormEvent, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  type FormEvent,
+  type ReactNode,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import type { ClipFlowApi } from './api.js';
 import {
   clipVersionContentUrl,
@@ -38,6 +45,12 @@ function dateText(value: string): string {
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString('ru-RU');
 }
 
+function dateTimeInputValue(date = new Date()): string {
+  const local = new Date(date);
+  local.setMinutes(local.getMinutes() - local.getTimezoneOffset());
+  return local.toISOString().slice(0, 16);
+}
+
 function durationText(version: WorkspaceClipVersion['version']): string {
   const duration = version.quality.observed.durationMs;
   if (typeof duration !== 'number') return 'Длительность не указана';
@@ -49,6 +62,55 @@ function errorMessage(error: unknown): string {
   return error instanceof Error
     ? error.message
     : 'Операция не выполнена. Повторите попытку.';
+}
+
+function NativeDialog({
+  titleId,
+  onClose,
+  children,
+}: {
+  titleId: string;
+  onClose(): void;
+  children: ReactNode;
+}) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    const returnFocus =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    if (!dialog) return;
+    if (!dialog.open) dialog.showModal();
+    queueMicrotask(() => {
+      dialog
+        .querySelector<HTMLElement>('[autofocus], input, select, button')
+        ?.focus();
+    });
+    return () => {
+      if (dialog.open) dialog.close();
+      if (returnFocus?.isConnected) returnFocus.focus();
+      else
+        document
+          .querySelector<HTMLElement>('[data-dialog-focus-return]')
+          ?.focus();
+    };
+  }, []);
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className="workspace-dialog"
+      aria-labelledby={titleId}
+      onCancel={(event) => {
+        event.preventDefault();
+        onClose();
+      }}
+    >
+      {children}
+    </dialog>
+  );
 }
 
 function ClipPoster({
@@ -558,9 +620,7 @@ function PublicationForm({
 }) {
   const [accountId, setAccountId] = useState(channels[0]?.id ?? '');
   const [publishedUrl, setPublishedUrl] = useState('');
-  const [publishedAt, setPublishedAt] = useState(() =>
-    new Date().toISOString().slice(0, 16),
-  );
+  const [publishedAt, setPublishedAt] = useState(() => dateTimeInputValue());
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
@@ -587,79 +647,72 @@ function PublicationForm({
   }
 
   return (
-    <div className="workspace-dialog-backdrop" role="presentation">
-      <section
-        className="workspace-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="publication-dialog-title"
-      >
-        <div className="workspace-actions">
-          <h2 id="publication-dialog-title">Отметить опубликованным</h2>
-          <button type="button" onClick={onClose} aria-label="Закрыть">
-            ×
-          </button>
-        </div>
-        <p>
-          {item.version.filename} · версия {item.version.revision}
+    <NativeDialog titleId="publication-dialog-title" onClose={onClose}>
+      <div className="workspace-actions">
+        <h2 id="publication-dialog-title">Отметить опубликованным</h2>
+        <button type="button" onClick={onClose} aria-label="Закрыть">
+          ×
+        </button>
+      </div>
+      <p>
+        {item.version.filename} · версия {item.version.revision}
+      </p>
+      {channels.length === 0 ? (
+        <p className="workspace-hint">
+          Сначала подключите или добавьте канал в контур публикаций.
         </p>
-        {channels.length === 0 ? (
-          <p className="workspace-hint">
-            Сначала подключите или добавьте канал в контур публикаций.
-          </p>
-        ) : (
-          <form onSubmit={(event) => void submit(event)}>
-            <label htmlFor="publication-channel">Канал</label>
-            <select
-              id="publication-channel"
-              value={accountId}
-              onChange={(event) => setAccountId(event.target.value)}
-              required
+      ) : (
+        <form onSubmit={(event) => void submit(event)}>
+          <label htmlFor="publication-channel">Канал</label>
+          <select
+            id="publication-channel"
+            value={accountId}
+            onChange={(event) => setAccountId(event.target.value)}
+            required
+          >
+            {channels.map((channel) => (
+              <option key={channel.id} value={channel.id}>
+                {channel.displayName} · {channel.platform}
+              </option>
+            ))}
+          </select>
+          <label htmlFor="publication-url">Ссылка на ролик</label>
+          <input
+            id="publication-url"
+            type="url"
+            required
+            value={publishedUrl}
+            onChange={(event) => setPublishedUrl(event.target.value)}
+            placeholder="https://…"
+          />
+          <label htmlFor="publication-date">Дата публикации</label>
+          <input
+            id="publication-date"
+            type="datetime-local"
+            required
+            value={publishedAt}
+            onChange={(event) => setPublishedAt(event.target.value)}
+          />
+          {error && (
+            <p className="workspace-error" role="alert">
+              {error}
+            </p>
+          )}
+          <div className="workspace-actions">
+            <button type="button" onClick={onClose}>
+              Отмена
+            </button>
+            <button
+              type="submit"
+              className="workspace-primary"
+              disabled={busy || channels.length === 0}
             >
-              {channels.map((channel) => (
-                <option key={channel.id} value={channel.id}>
-                  {channel.displayName} · {channel.platform}
-                </option>
-              ))}
-            </select>
-            <label htmlFor="publication-url">Ссылка на ролик</label>
-            <input
-              id="publication-url"
-              type="url"
-              required
-              value={publishedUrl}
-              onChange={(event) => setPublishedUrl(event.target.value)}
-              placeholder="https://…"
-            />
-            <label htmlFor="publication-date">Дата публикации</label>
-            <input
-              id="publication-date"
-              type="datetime-local"
-              required
-              value={publishedAt}
-              onChange={(event) => setPublishedAt(event.target.value)}
-            />
-            {error && (
-              <p className="workspace-error" role="alert">
-                {error}
-              </p>
-            )}
-            <div className="workspace-actions">
-              <button type="button" onClick={onClose}>
-                Отмена
-              </button>
-              <button
-                type="submit"
-                className="workspace-primary"
-                disabled={busy || channels.length === 0}
-              >
-                {busy ? 'Сохраняю…' : 'Сохранить запись'}
-              </button>
-            </div>
-          </form>
-        )}
-      </section>
-    </div>
+              {busy ? 'Сохраняю…' : 'Сохранить запись'}
+            </button>
+          </div>
+        </form>
+      )}
+    </NativeDialog>
   );
 }
 
@@ -736,6 +789,7 @@ function PublicationsPage({
           : 'MP4 удалён. История публикаций сохранена.',
       );
     } catch (failure) {
+      await refresh();
       setError(errorMessage(failure));
     }
   }
@@ -763,6 +817,7 @@ function PublicationsPage({
         <button
           type="button"
           role="tab"
+          data-dialog-focus-return
           aria-selected={tab === 'history'}
           className={tab === 'history' ? 'is-active' : ''}
           onClick={() => setTab('history')}
@@ -942,65 +997,58 @@ function ChannelCreateDialog({
   }
 
   return (
-    <div className="workspace-dialog-backdrop" role="presentation">
-      <section
-        className="workspace-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="channel-create-title"
-      >
+    <NativeDialog titleId="channel-create-title" onClose={onClose}>
+      <div className="workspace-actions">
+        <h2 id="channel-create-title">Добавить YouTube-канал</h2>
+        <button type="button" onClick={onClose} aria-label="Закрыть">
+          ×
+        </button>
+      </div>
+      <p>
+        Сохранится только ID и введённые данные. Авторизация и запросы к YouTube
+        здесь не выполняются.
+      </p>
+      <form onSubmit={(event) => void submit(event)}>
+        <label htmlFor="channel-external-id">ID канала YouTube</label>
+        <input
+          id="channel-external-id"
+          required
+          maxLength={128}
+          value={externalChannelId}
+          onChange={(event) => setExternalChannelId(event.target.value)}
+          placeholder="UC…"
+        />
+        <label htmlFor="channel-display-name">Название</label>
+        <input
+          id="channel-display-name"
+          required
+          maxLength={200}
+          value={displayName}
+          onChange={(event) => setDisplayName(event.target.value)}
+        />
+        <label htmlFor="channel-create-url">Ссылка (необязательно)</label>
+        <input
+          id="channel-create-url"
+          type="url"
+          value={channelUrl}
+          onChange={(event) => setChannelUrl(event.target.value)}
+          placeholder="https://www.youtube.com/channel/UC…"
+        />
+        {error && (
+          <p className="workspace-error" role="alert">
+            {error}
+          </p>
+        )}
         <div className="workspace-actions">
-          <h2 id="channel-create-title">Добавить YouTube-канал</h2>
-          <button type="button" onClick={onClose} aria-label="Закрыть">
-            ×
+          <button type="button" onClick={onClose}>
+            Отмена
+          </button>
+          <button type="submit" className="workspace-primary" disabled={busy}>
+            {busy ? 'Сохраняю…' : 'Добавить канал'}
           </button>
         </div>
-        <p>
-          Сохранится только ID и введённые данные. Авторизация и запросы к
-          YouTube здесь не выполняются.
-        </p>
-        <form onSubmit={(event) => void submit(event)}>
-          <label htmlFor="channel-external-id">ID канала YouTube</label>
-          <input
-            id="channel-external-id"
-            required
-            maxLength={128}
-            value={externalChannelId}
-            onChange={(event) => setExternalChannelId(event.target.value)}
-            placeholder="UC…"
-          />
-          <label htmlFor="channel-display-name">Название</label>
-          <input
-            id="channel-display-name"
-            required
-            maxLength={200}
-            value={displayName}
-            onChange={(event) => setDisplayName(event.target.value)}
-          />
-          <label htmlFor="channel-create-url">Ссылка (необязательно)</label>
-          <input
-            id="channel-create-url"
-            type="url"
-            value={channelUrl}
-            onChange={(event) => setChannelUrl(event.target.value)}
-            placeholder="https://www.youtube.com/channel/UC…"
-          />
-          {error && (
-            <p className="workspace-error" role="alert">
-              {error}
-            </p>
-          )}
-          <div className="workspace-actions">
-            <button type="button" onClick={onClose}>
-              Отмена
-            </button>
-            <button type="submit" className="workspace-primary" disabled={busy}>
-              {busy ? 'Сохраняю…' : 'Добавить канал'}
-            </button>
-          </div>
-        </form>
-      </section>
-    </div>
+      </form>
+    </NativeDialog>
   );
 }
 
