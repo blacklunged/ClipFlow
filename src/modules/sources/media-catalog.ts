@@ -111,6 +111,12 @@ function fromRow(row: CatalogRow): MediaCatalogEntry {
   };
 }
 
+const catalogKind = (sql: Sql) => sql`
+  case when wa.role = 'video' and wa.metadata->>'catalogKind' is distinct from 'material'
+       then 'source' else 'material' end`;
+const catalogMaterialRole = (sql: Sql) => sql`
+  coalesce(wa.metadata->>'materialRole', case when wa.role = 'audio' then 'audio' end)`;
+
 const selectCatalog = (sql: Sql) => sql`
   select distinct on (a.id)
     wa.id, wa.work_id as "workId", wa.artifact_id as "artifactId",
@@ -120,8 +126,8 @@ const selectCatalog = (sql: Sql) => sql`
     a.storage_version as "versionId", a.storage_etag as etag,
     a.size_bytes as "sizeBytes", a.sha256, a.kind as "artifactKind",
     a.media_type as "mediaType",
-    coalesce(wa.metadata->>'catalogKind', 'source') as "catalogKind",
-    wa.metadata->>'materialRole' as "materialRole",
+    ${catalogKind(sql)} as "catalogKind",
+    ${catalogMaterialRole(sql)} as "materialRole",
     exists(select 1 from catalog_media_removals m where m.artifact_id = a.id and m.status = 'pending') as "removalPending",
     case when coalesce(wa.metadata->>'durationMs', wa.metadata #>> '{probe,durationMs}') ~ '^[0-9]+$'
       then coalesce(wa.metadata->>'durationMs', wa.metadata #>> '{probe,durationMs}')::integer end as "durationMs",
@@ -147,8 +153,8 @@ export class MediaCatalogService {
       where w.owner_id = ${input.actorId}
         and wa.role in ('video', 'image', 'audio') and a.validation_status = 'accepted'
         and not exists (select 1 from final_artifact_removals m where m.artifact_id = a.id and m.status = 'deleted')
-        and (${input.kind ?? null}::text is null or coalesce(wa.metadata->>'catalogKind', 'source') = ${input.kind ?? null})
-        and (${input.role ?? null}::text is null or wa.metadata->>'materialRole' = ${input.role ?? null})
+        and (${input.kind ?? null}::text is null or ${catalogKind(this.sql)} = ${input.kind ?? null})
+        and (${input.role ?? null}::text is null or ${catalogMaterialRole(this.sql)} = ${input.role ?? null})
         and (${query}::text is null or wa.filename ilike ${query ? `%${query}%` : null})
         and (${tag}::text is null or exists (
           select 1 from artifact_tags at

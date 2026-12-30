@@ -2294,7 +2294,32 @@ test('workspace keeps a preset, renders two scenes, and retains publication hist
     ),
   );
   assert.equal(complete.scenes[0].versionId, firstAttempt.scenes[0].versionId);
-  const [clip] = complete.scenes;
+  const [clip, editedClip] = complete.scenes;
+
+  const readComposition = async (artifactId: string) => {
+    const detail = await api<{
+      link: {
+        metadata: {
+          layout: { kind: string };
+          insertion?: { punchlineMs: number };
+        };
+      };
+    }>(`/artifacts/${artifactId}`);
+    return detail.link.metadata;
+  };
+  const firstComposition = await readComposition(clip.artifactId as string);
+  const secondComposition = await readComposition(
+    editedClip.artifactId as string,
+  );
+  const previewComposition = await readComposition(previewArtifactId);
+  assert.equal(firstComposition.layout.kind, 'circle');
+  assert.deepEqual(secondComposition.layout, firstComposition.layout);
+  assert.equal(firstComposition.insertion, undefined);
+  assert.deepEqual(secondComposition.insertion, previewComposition.insertion);
+  assert.equal(
+    secondComposition.insertion?.punchlineMs,
+    secondScene.startMs + 3000,
+  );
   assert.ok(clip.versionId && clip.artifactId);
   const versionPath = `/publishing/clip-versions/${clip.versionId}`;
   const version = await api<{ version: { id: string; sha256: string } }>(

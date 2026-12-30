@@ -229,8 +229,12 @@ export function linkMediaToWork(
 
 export async function loadMediaThumbnail(
   entry: MediaCatalogEntry,
+  signal?: AbortSignal,
 ): Promise<string> {
-  const response = await fetch(entry.thumbnailUrl, { credentials: 'include' });
+  const response = await fetch(entry.thumbnailUrl, {
+    credentials: 'include',
+    signal,
+  });
   if (!response.ok) throw new Error('Миниатюра недоступна.');
   return URL.createObjectURL(await response.blob());
 }

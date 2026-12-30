@@ -1,4 +1,4 @@
-import { type FormEvent, useEffect, useState } from 'react';
+import { type FormEvent, useEffect, useRef, useState } from 'react';
 import { ApiError, ClipFlowApi, type SessionView } from './api.js';
 import {
   WorkspaceIcon,
@@ -23,6 +23,7 @@ export function Workspace({
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [menu, setMenu] = useState(false);
+  const menuButton = useRef<HTMLButtonElement>(null);
   const [page, ...rest] = window.location.pathname.slice(1).split('/');
   const path = rest.filter(Boolean).map((part) => {
     try {
@@ -83,6 +84,7 @@ export function Workspace({
             <button
               type="button"
               className="workspace-menu"
+              ref={menuButton}
               aria-label="Меню"
               aria-expanded={menu}
               aria-controls="workspace-nav"
@@ -95,7 +97,10 @@ export function Workspace({
               className={menu ? 'workspace-nav is-open' : 'workspace-nav'}
               aria-label="Рабочие разделы"
               onKeyDown={(event) => {
-                if (event.key === 'Escape') setMenu(false);
+                if (event.key === 'Escape' && menu) {
+                  setMenu(false);
+                  menuButton.current?.focus();
+                }
               }}
             >
               {workspaceSections.map(({ path, label, icon }) => (

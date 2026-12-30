@@ -98,16 +98,18 @@ function Thumbnail({ entry }: { entry: MediaCatalogEntry }) {
   const element = useRef<HTMLDivElement>(null);
   const [url, setUrl] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
+  const isAudio = entry.link.role === 'audio';
   useEffect(() => {
     const node = element.current;
-    if (!node) return;
+    if (!node || isAudio || entry.removalPending) return;
+    const controller = new AbortController();
     let active = true;
     let objectUrl: string | null = null;
     const observer = new IntersectionObserver(
       (records) => {
         if (!records.some((record) => record.isIntersecting)) return;
         observer.disconnect();
-        void loadMediaThumbnail(entry)
+        void loadMediaThumbnail(entry, controller.signal)
           .then((value) => {
             objectUrl = value;
             if (active) setUrl(value);
@@ -122,17 +124,22 @@ function Thumbnail({ entry }: { entry: MediaCatalogEntry }) {
     observer.observe(node);
     return () => {
       active = false;
+      controller.abort();
       observer.disconnect();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [entry]);
+  }, [entry, isAudio]);
   return (
     <div ref={element} className="workspace-media-thumb">
       {url ? (
         <img src={url} alt="" loading="lazy" />
       ) : (
         <span aria-hidden="true">
-          {failed ? 'Миниатюра недоступна' : 'Загрузка миниатюры'}
+          {isAudio
+            ? 'Звуковая дорожка'
+            : failed || entry.removalPending
+              ? 'Миниатюра недоступна'
+              : 'Загрузка миниатюры'}
         </span>
       )}
       {entry.link.role === 'video' && (

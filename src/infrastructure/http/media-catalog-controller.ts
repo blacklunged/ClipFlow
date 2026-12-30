@@ -228,6 +228,7 @@ export class MediaThumbnailController {
       response.setHeader('ETag', thumbnail.etag);
       response.end(thumbnail.bytes);
     } catch (error) {
+      if (abort.signal.aborted) return;
       if (
         error instanceof MediaThumbnailError &&
         error.code === 'MEDIA_NOT_FOUND'
