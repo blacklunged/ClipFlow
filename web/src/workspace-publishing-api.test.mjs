@@ -3,6 +3,7 @@ import test from 'node:test';
 
 import {
   clipVersionDownloadUrl,
+  clipVersionThumbnailUrl,
   createChannel,
   createManualPublication,
   listReviewQueue,
@@ -95,6 +96,10 @@ test('channel changes and media removal use authenticated mutations', async () =
   assert.equal(
     clipVersionDownloadUrl('version/1'),
     '/api/v1/publishing/clip-versions/version%2F1/content?download=1',
+  );
+  assert.equal(
+    clipVersionThumbnailUrl('version/1'),
+    '/api/v1/publishing/clip-versions/version%2F1/thumbnail',
   );
 });
 
