@@ -1585,3 +1585,107 @@ test('burns Cyrillic ASS only inside its interval and leaves disabled render cle
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test('keeps pitch and speed independent and reuses the saved picture variation', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'clipflow-render-variation-'));
+  const source = join(directory, 'source.mp4');
+  const executor = new FfmpegExecutor();
+  const probe = new FfprobeMediaProbe();
+  const renderer = new FfmpegClipRenderer(executor, probe);
+  try {
+    await executor.run([
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'testsrc2=size=480x270:rate=30',
+      '-f',
+      'lavfi',
+      '-i',
+      'sine=frequency=440:sample_rate=48000',
+      '-t',
+      '3',
+      '-c:v',
+      'libx264',
+      '-pix_fmt',
+      'yuv420p',
+      '-c:a',
+      'aac',
+      source,
+    ]);
+    const results: Buffer[] = [];
+    for (const [index, speed, pitchSemitones, seed] of [
+      [0, 1, 0, 42],
+      [1, 1, 0, 42],
+      [2, 1, 0, 43],
+      [3, 0.95, 1, 42],
+      [4, 1.05, -1, 42],
+    ] as const) {
+      const outputPath = join(directory, `output-${index}.mp4`);
+      await renderer.render({
+        inputPath: source,
+        outputPath,
+        startMs: 200,
+        endMs: 2600,
+        profile: 'vertical-360-preview',
+        ...(index >= 3 ? { playback: { speed, pitchSemitones } } : {}),
+        videoVariation: {
+          seed,
+          brightness: 0.008,
+          contrast: 1,
+          saturation: 1,
+          noise: 2,
+        },
+      });
+      const observed = await probe.probe(outputPath);
+      const duration = 2400 / speed;
+      const video = observed.streams.find((stream) => stream.kind === 'video');
+      const audio = observed.streams.find((stream) => stream.kind === 'audio');
+      assert.ok(Math.abs((video?.durationMs ?? 0) - duration) <= 35);
+      assert.ok(Math.abs((audio?.durationMs ?? 0) - duration) <= 35);
+      if (index < 3) {
+        results.push(await grayFrame(outputPath, 20, 360, 640));
+        continue;
+      }
+      const pcm = await runBoundedProcess(
+        'ffmpeg',
+        [
+          '-v',
+          'error',
+          '-i',
+          outputPath,
+          '-ss',
+          '0.5',
+          '-t',
+          '1',
+          '-map',
+          '0:a:0',
+          '-ac',
+          '1',
+          '-ar',
+          '48000',
+          '-f',
+          's16le',
+          'pipe:1',
+        ],
+        { maxStdoutBytes: 100_000, maxStderrBytes: 4096 },
+      );
+      assert.equal(pcm.code, 0, pcm.stderr);
+      let risingCrossings = 0;
+      for (let offset = 2; offset < pcm.stdout.length; offset += 2)
+        if (
+          pcm.stdout.readInt16LE(offset - 2) <= 0 &&
+          pcm.stdout.readInt16LE(offset) > 0
+        )
+          risingCrossings++;
+      assert.ok(
+        Math.abs(risingCrossings - 440 * 2 ** (pitchSemitones / 12)) <= 3,
+        `observed ${risingCrossings} Hz at speed ${speed}`,
+      );
+    }
+    assert.deepEqual(results[0], results[1]);
+    assert.notDeepEqual(results[1], results[2]);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});

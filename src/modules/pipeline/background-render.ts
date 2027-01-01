@@ -11,6 +11,7 @@ import {
   BannerSettingsError,
   parseBannerSettings,
 } from '../clips/composition/banner-settings.js';
+import { EditSpecValidationError } from '../clips/composition/edit-spec-error.js';
 import {
   FramingMapError,
   parseFramingMap,
@@ -20,7 +21,6 @@ import {
   InsertSettingsError,
   parseInsertSettings,
 } from '../clips/composition/insert-settings.js';
-import { EditSpecValidationError } from '../clips/composition/edit-spec-error.js';
 import { layoutBackgroundArtifactId } from '../clips/composition/layout.js';
 import {
   parseRenderPlayback,
@@ -267,6 +267,11 @@ function classifyRenderFailure(error: unknown): PipelineFailureReport {
     )
       return { category: 'validation', code: `RENDER_${current.code}` };
     if (current instanceof WorkRenderError) {
+      if (current.code === 'PLAYBACK_FILTER_UNAVAILABLE')
+        return {
+          category: 'permanent',
+          code: 'RENDER_PLAYBACK_FILTER_UNAVAILABLE',
+        };
       if (current.code === 'NOT_FOUND')
         return { category: 'permanent', code: 'RENDER_NOT_FOUND' };
       if (current.code === 'IDEMPOTENCY_CONFLICT')

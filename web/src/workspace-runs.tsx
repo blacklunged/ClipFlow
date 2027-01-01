@@ -652,6 +652,8 @@ function operationError(code: string) {
     CAPTION_INSERT_BOUNDARY: insertCaptionBoundaryMessage,
     INSERT_CAPTION_GAP_NOT_FOUND: insertCaptionGapMessage,
     CAPTION_TOO_WIDE: captionTooWideMessage,
+    RENDER_PLAYBACK_FILTER_UNAVAILABLE:
+      'В установленной версии FFmpeg нет фильтра скорости или высоты голоса.',
     'CATALOG_INVALID_INPUT: workspace.insertAtMs':
       'Точка мидролла должна находиться внутри сцены.',
     DISK_SPACE_INSUFFICIENT:

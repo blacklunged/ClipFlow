@@ -8,6 +8,7 @@ import {
   type BackgroundRenderLayer,
   buildAudioFilter,
   buildVideoFilter,
+  buildVideoPlaybackFpsFilter,
   buildVideoPrefixFilter,
   type InsertRenderTiming,
   RENDER_PROFILES,
@@ -40,6 +41,7 @@ import {
   buildCanvasSegmentFilters,
 } from './ffmpeg-composition.js';
 import {
+  FfmpegExecutionError,
   type FfmpegExecutionOptions,
   FfmpegExecutor,
 } from './ffmpeg-executor.js';
@@ -157,7 +159,7 @@ function noInsertionVideoComplex(
   }
 
   filters.push(
-    `[0:${video.index}]${buildVideoPrefixFilter(request.startMs, request.endMs, video, request.playback)}${variation ? `,${variation}` : ''},fps=30[mainNormalized]`,
+    `[0:${video.index}]${buildVideoPrefixFilter(request.startMs, request.endMs, video, request.playback)}${variation ? `,${variation}` : ''},${buildVideoPlaybackFpsFilter(request.startMs, request.endMs, request.playback)}[mainNormalized]`,
     ...buildCanvasSegmentFilters({
       contentLabel: 'mainNormalized',
       stream: { ...video, rotationDegrees: null, sampleAspectRatio: '1:1' },
@@ -434,6 +436,16 @@ export class FfmpegClipRenderer {
               outputFrames: insertPlan.outputFrames,
             };
           return undefined;
+        } catch (error) {
+          if (
+            request.playback &&
+            error instanceof FfmpegExecutionError &&
+            /No such filter: ['"]?(?:rubberband|atempo)\b/i.test(
+              error.result?.stderr ?? error.message,
+            )
+          )
+            throw new Error('PLAYBACK_FILTER_UNAVAILABLE', { cause: error });
+          throw error;
         } finally {
           releaseActive();
           await rm(outputDirectory, { recursive: true, force: true });
