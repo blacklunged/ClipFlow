@@ -13,6 +13,7 @@ import {
   RENDER_PROFILES,
   type RenderProfile,
   type RenderRequest,
+  scenePlaybackDurationMs,
   validateRenderRequest,
 } from '../../modules/clips/render/clip-renderer.js';
 import {
@@ -43,6 +44,7 @@ import {
   FfmpegExecutor,
 } from './ffmpeg-executor.js';
 import { buildInsertJoinPlan } from './ffmpeg-insert-join.js';
+import { buildVideoVariationFilter } from './ffmpeg-video-variation.js';
 import { FfprobeMediaProbe } from './ffprobe-media-probe.js';
 
 export interface FfmpegRunner {
@@ -104,12 +106,16 @@ function noInsertionVideoComplex(
   backgroundStream: MediaStreamSummary | undefined,
   subtitleFilename: string | undefined,
 ): string {
+  const variation = buildVideoVariationFilter(request.videoVariation);
   if (!request.layout && !request.framing) {
     const baseVideoFilter = buildVideoFilter(
       profile,
       request.startMs,
       request.endMs,
       video,
+      undefined,
+      request.playback,
+      variation,
     );
     if (request.banner)
       return buildBannerOverlay(
@@ -121,7 +127,11 @@ function noInsertionVideoComplex(
     return `[0:${video.index}]${baseVideoFilter}${subtitleFilename ? `,ass=${subtitleFilename}` : ''}[v]`;
   }
 
-  const durationMs = request.endMs - request.startMs;
+  const durationMs = scenePlaybackDurationMs(
+    request.startMs,
+    request.endMs,
+    request.playback,
+  );
   const outputFrames = Math.max(1, Math.ceil((durationMs * 30) / 1000));
   const filters: string[] = [];
   let backgroundLabel: string | undefined;
@@ -147,7 +157,7 @@ function noInsertionVideoComplex(
   }
 
   filters.push(
-    `[0:${video.index}]${buildVideoPrefixFilter(request.startMs, request.endMs, video)},fps=30[mainNormalized]`,
+    `[0:${video.index}]${buildVideoPrefixFilter(request.startMs, request.endMs, video, request.playback)}${variation ? `,${variation}` : ''},fps=30[mainNormalized]`,
     ...buildCanvasSegmentFilters({
       contentLabel: 'mainNormalized',
       stream: { ...video, rotationDegrees: null, sampleAspectRatio: '1:1' },
@@ -157,6 +167,7 @@ function noInsertionVideoComplex(
       backgroundLabel,
       ...(request.framing ? { framing: request.framing } : {}),
       framingStartMs: request.startMs,
+      framingSpeed: request.playback?.speed,
     }),
   );
   if (request.banner) {
@@ -188,12 +199,16 @@ export class FfmpegClipRenderer {
     request: RenderRequest,
   ): Promise<InsertRenderTiming | undefined> {
     validateRenderRequest(request);
+    const durationMs = scenePlaybackDurationMs(
+      request.startMs,
+      request.endMs,
+      request.playback,
+    );
     if (request.banner) {
       validateBannerLayer(request.banner);
       if (
         request.banner.interval.endMs >
-        (request.insertion?.map.outputDurationMs ??
-          request.endMs - request.startMs)
+        (request.insertion?.map.outputDurationMs ?? durationMs)
       )
         throw new Error('INVALID_BANNER: interval');
     }
@@ -246,8 +261,7 @@ export class FfmpegClipRenderer {
           validateBackgroundDuration(
             request.background,
             backgroundStream,
-            request.insertion?.map.outputDurationMs ??
-              request.endMs - request.startMs,
+            request.insertion?.map.outputDurationMs ?? durationMs,
           );
         }
         let insertionProbe = inputProbe;
@@ -352,7 +366,7 @@ export class FfmpegClipRenderer {
             : [];
           const filterComplex = request.insertion
             ? outputVideoFilter
-            : `${outputVideoFilter};${hasAudio ? `[0:a:0]${buildAudioFilter(request.startMs, request.endMs)}[a]` : `${buildAudioFilter(request.startMs, request.endMs, false)}[a]`}`;
+            : `${outputVideoFilter};${hasAudio ? '[0:a:0]' : ''}${buildAudioFilter(request.startMs, request.endMs, hasAudio, request.playback)}[a]`;
           await this.executor.run(
             [
               '-hide_banner',
