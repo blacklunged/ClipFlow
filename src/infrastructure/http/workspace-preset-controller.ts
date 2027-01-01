@@ -39,6 +39,8 @@ import type { TranscriptionService } from '../../modules/transcription/service.j
 import type { SqlRenderPresetRepository } from '../storage/sql-render-preset-repository.js';
 import type { SqlWorkArtifactRepository } from '../storage/sql-work-artifact-repository.js';
 
+import { playbackFilters } from '../workspace/render-effects.js';
+
 type MaterialRow = {
   artifactId: string;
   sha256: string;
@@ -202,6 +204,7 @@ export class WorkspacePresetController {
           artifactId: ref.artifactId,
         });
       }
+      const previewId = randomUUID();
       return await this.renders.enqueue(
         workId,
         actorId,
@@ -211,6 +214,7 @@ export class WorkspacePresetController {
           endMs,
           profile: 'vertical-360-preview',
           ...options,
+          ...playbackFilters(preset.workspace, previewId, 1),
           ...(transcript
             ? {
                 captions: {
@@ -219,7 +223,7 @@ export class WorkspacePresetController {
                 },
               }
             : {}),
-          idempotencyKey: `preset-preview-${randomUUID()}`,
+          idempotencyKey: `preset-preview-${previewId}`,
         },
         { workspacePreview: true },
       );
