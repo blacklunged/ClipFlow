@@ -330,7 +330,7 @@ async function dispatchDirectRun(
         throw new Error('unexpected direct registration');
       },
     } as never,
-    { list: async () => [] },
+    { list: async () => [], hasUntimedWords: async () => false },
   );
   (service as unknown as { repository: typeof repository }).repository =
     repository;

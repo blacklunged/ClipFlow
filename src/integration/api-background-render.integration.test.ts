@@ -2206,6 +2206,18 @@ test('workspace keeps a preset, renders two scenes, and retains publication hist
   assert.equal(reopened.settings.workspace.autoRender, false);
 
   const [firstScene, secondScene] = marked.scenes;
+  const effects = {
+    varyVideo: true,
+    playback: { speed: 0.95, pitchSemitones: 1 },
+    captionStyle: {
+      fontId: 'dejavu-sans',
+      fontSize: 64,
+      wordHighlight: false,
+      anchorX: 0.35,
+      anchorY: 0.6,
+      singleWord: true,
+    },
+  };
   const insertion = {
     role: 'insert',
     artifactId: insertId,
@@ -2218,17 +2230,19 @@ test('workspace keeps a preset, renders two scenes, and retains publication hist
       {
         id: secondScene.id,
         overrides: {
-          settings: { insertAtMs: 3000 },
+          settings: { insertAtMs: 3000, ...effects },
+          captions: { enabled: true, styleId: null },
           layers: [...draft.layers, insertion],
         },
       },
     ],
   });
-  const preview = await api<{ runId: string; stepId: string }>(
-    `${runUrl}/previews`,
-    'POST',
-    { sceneId: secondScene.id },
-  );
+  const preview = await api<{
+    runId: string;
+    stepId: string;
+    untimedCaptionCues?: boolean;
+  }>(`${runUrl}/previews`, 'POST', { sceneId: secondScene.id });
+  assert.equal(preview.untimedCaptionCues, true);
   let previewArtifactId: string | undefined;
   for (let attempt = 0; attempt < 120; attempt += 1) {
     const render = await api<{
@@ -2279,7 +2293,8 @@ test('workspace keeps a preset, renders two scenes, and retains publication hist
       {
         id: secondScene.id,
         overrides: {
-          settings: { insertAtMs: 3000 },
+          settings: { insertAtMs: 3000, ...effects },
+          captions: { enabled: true, styleId: null },
           layers: [...draft.layers, insertion],
         },
       },
@@ -2310,6 +2325,9 @@ test('workspace keeps a preset, renders two scenes, and retains publication hist
         metadata: {
           layout: { kind: string };
           insertion?: { punchlineMs: number };
+          playback?: typeof effects.playback;
+          videoVariation?: { seed: number };
+          captionStyle?: Partial<typeof effects.captionStyle>;
         };
       };
     }>(`/artifacts/${artifactId}`);
@@ -2324,6 +2342,13 @@ test('workspace keeps a preset, renders two scenes, and retains publication hist
   assert.deepEqual(secondComposition.layout, firstComposition.layout);
   assert.equal(firstComposition.insertion, undefined);
   assert.deepEqual(secondComposition.insertion, previewComposition.insertion);
+  assert.deepEqual(previewComposition.playback, effects.playback);
+  assert.deepEqual(secondComposition.playback, effects.playback);
+  assert.ok(Number.isInteger(previewComposition.videoVariation?.seed));
+  assert.ok(Number.isInteger(secondComposition.videoVariation?.seed));
+  assert.equal(secondComposition.captionStyle?.anchorX, 0.35);
+  assert.equal(secondComposition.captionStyle?.anchorY, 0.6);
+  assert.equal(secondComposition.captionStyle?.singleWord, true);
   assert.equal(
     secondComposition.insertion?.punchlineMs,
     secondScene.startMs + 3000,

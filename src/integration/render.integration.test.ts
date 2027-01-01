@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -1696,6 +1696,8 @@ test('keeps pitch and speed independent and reuses the saved picture variation',
     const map = retimeInsertMap(sourceMap, playback.speed);
     const insert = map.spans[1];
     assert.equal(insert.outputEndMs - insert.outputStartMs, 700);
+    const insertFile = join(directory, 'insert.mp4');
+    await copyFile(source, insertFile);
     const styled = join(directory, 'retimed-insert.mp4');
     const subtitles = join(directory, 'retimed-insert.ass');
     const cueStart = map.spans[2].outputStartMs + 100;
@@ -1729,7 +1731,7 @@ test('keeps pitch and speed independent and reuses the saved picture variation',
         noise: 2,
       },
       insertion: {
-        inputPath: source,
+        inputPath: insertFile,
         streamIndex: 0,
         audio: 'source',
         map,
