@@ -4,6 +4,11 @@ import {
   DEFAULT_WORKSPACE_SETTINGS,
   type WorkspacePresetSettings,
 } from '../../src/modules/catalog/workspace-preset-settings.js';
+import { DEFAULT_CAPTION_ANCHOR } from '../../src/modules/clips/captions/caption-fonts.js';
+import {
+  CAPTION_LAYOUT,
+  positionCaptionLines,
+} from '../../src/modules/clips/captions/layout.js';
 import {
   DEFAULT_INSERT_FREEZE_BLUR,
   MAX_INSERT_FREEZE_BLUR,
@@ -643,9 +648,44 @@ export function WorkspaceStyleFields({
                 update({ captionStyle: { ...style, fontSize: value ?? 64 } })
               }
             />
+            <div className="workspace-field-grid">
+              {(['anchorX', 'anchorY'] as const).map((field) => {
+                const axis = field === 'anchorX' ? 'x' : 'y';
+                const defaultValue = DEFAULT_CAPTION_ANCHOR[axis];
+                return (
+                  <NumberField
+                    key={field}
+                    label={`Якорь ${axis.toUpperCase()}, %`}
+                    value={
+                      style[field] === undefined
+                        ? Math.round(defaultValue * 10000) / 100
+                        : style[field] * 100
+                    }
+                    min={0}
+                    max={100}
+                    step={0.01}
+                    onChange={(value) => {
+                      if (
+                        value !== null &&
+                        (!Number.isFinite(value) || value < 0 || value > 100)
+                      )
+                        return;
+                      const { [field]: previous, ...rest } = style;
+                      const selected =
+                        value === null ||
+                        value === Math.round(defaultValue * 10000) / 100
+                          ? rest
+                          : { ...rest, [field]: value / 100 };
+                      update({ captionStyle: selected });
+                    }}
+                  />
+                );
+              })}
+            </div>
             {(
               [
                 ['singleLine', 'Одна строка'],
+                ['singleWord', 'Одно слово'],
                 ['splitLongCues', 'Делить длинные реплики'],
                 ['wordHighlight', 'Подсветить произносимое слово'],
               ] as const
@@ -1233,7 +1273,11 @@ function PresetPreview({
   const [end, setEnd] = useState(12);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [result, setResult] = useState<{ url: string; fingerprint: string }>();
+  const [result, setResult] = useState<{
+    url: string;
+    fingerprint: string;
+    untimedCaptionCues?: boolean;
+  }>();
   const source = sources.data?.find((entry) => entry.artifact.id === sourceId);
   const backgroundId = draft.layers.find(
     ({ role }) => role === 'background',
@@ -1267,18 +1311,24 @@ function PresetPreview({
         }
       : undefined;
 
+  const captionStyle = settings.captionStyle ?? defaultCaptions;
+  const captionSample = captionStyle.singleWord
+    ? 'Субтитры'
+    : 'Пример субтитров';
+  const captionPosition = positionCaptionLines([captionSample], captionStyle);
+
   async function renderPreview() {
     if (!source) return;
     setBusy(true);
     setError('');
     try {
-      const url = await previewWorkspacePreset(api, csrfToken, draft, {
+      const preview = await previewWorkspacePreset(api, csrfToken, draft, {
         artifactId: source.artifact.id,
         workId: source.link.workId,
         startMs: Math.round(start * 1000),
         endMs: Math.round(end * 1000),
       });
-      setResult({ url, fingerprint });
+      setResult({ ...preview, fingerprint });
     } catch (reason) {
       setError(workspaceError(reason));
     } finally {
@@ -1354,20 +1404,24 @@ function PresetPreview({
             {draft.captions.enabled && (
               <span
                 className="workspace-caption-sample"
-                style={
-                  settings.captionStyle
-                    ? {
-                        fontSize: `${settings.captionStyle.fontSize / 56}em`,
-                        whiteSpace: settings.captionStyle.singleLine
-                          ? 'nowrap'
-                          : 'normal',
-                      }
-                    : undefined
-                }
+                style={{
+                  left: `${(captionPosition.x / CAPTION_LAYOUT.width) * 100}%`,
+                  top: `${(captionPosition.y / CAPTION_LAYOUT.height) * 100}%`,
+                  fontFamily:
+                    captionStyle.fontId === 'lato'
+                      ? 'Lato, sans-serif'
+                      : 'DejaVu Sans, sans-serif',
+                  fontSize: `${(captionStyle.fontSize / CAPTION_LAYOUT.width) * 100}cqw`,
+                  transform: `translate(-50%, -100%) scaleX(${captionPosition.scaleX / 100})`,
+                }}
               >
-                Пример{' '}
-                {settings.captionStyle?.wordHighlight ? (
-                  <strong>субтитров</strong>
+                {!captionStyle.singleWord && 'Пример '}
+                {captionStyle.wordHighlight ? (
+                  <strong>
+                    {captionStyle.singleWord ? captionSample : 'субтитров'}
+                  </strong>
+                ) : captionStyle.singleWord ? (
+                  captionSample
                 ) : (
                   'субтитров'
                 )}
@@ -1386,6 +1440,11 @@ function PresetPreview({
           {current
             ? `Серверное превью · ${source?.link.filename} · ${start}–${end} с`
             : 'Предпросмотр устарел. Обновите после правок.'}
+        </p>
+      )}
+      {current && result?.untimedCaptionCues && (
+        <p role="status" className="workspace-preview-note">
+          Реплики без полных меток слов показаны обычными субтитрами.
         </p>
       )}
       <label>

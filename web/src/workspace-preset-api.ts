@@ -69,7 +69,9 @@ export async function previewWorkspacePreset(
     endMs: number;
   },
 ) {
-  const accepted = await api.json<BackgroundRenderAcceptedView>(
+  const accepted = await api.json<
+    BackgroundRenderAcceptedView & { untimedCaptionCues?: boolean }
+  >(
     '/workspace/presets/preview',
     'POST',
     { preset: draft, ...source },
@@ -81,5 +83,8 @@ export async function previewWorkspacePreset(
     throw new Error(
       `Предпросмотр не собран. ${step?.latestAttempt?.failureCode ?? ''}`,
     );
-  return api.artifactContentUrl(step.acceptedResultRef.id);
+  return {
+    url: api.artifactContentUrl(step.acceptedResultRef.id),
+    untimedCaptionCues: accepted.untimedCaptionCues,
+  };
 }

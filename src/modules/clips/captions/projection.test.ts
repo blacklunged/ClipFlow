@@ -66,3 +66,30 @@ test('keeps trusted word times only for fully covered unedited cues', () => {
     { startMs: 9_500, endMs: 10_200, text: 'Середина' },
   ]);
 });
+
+test('projects only overlapping words in one word mode, clipping both scene edges', () => {
+  const projected = projectCaptionRangeWithWords(
+    [{ startMs: 10, endMs: 200, text: 'Раз два три' }],
+    { startMs: 60, endMs: 150 },
+    [
+      {
+        cueIndex: 0,
+        words: [
+          { startMs: 15, endMs: 40, text: 'Раз' },
+          { startMs: 45, endMs: 80, text: 'два' },
+          { startMs: 110, endMs: 190, text: 'три' },
+        ],
+      },
+    ],
+    true,
+  );
+  assert.deepEqual(projected.cues, [
+    { startMs: 0, endMs: 90, text: 'два три' },
+  ]);
+  assert.deepEqual(projected.cueWords, [
+    [
+      { startMs: 0, endMs: 20, text: 'два' },
+      { startMs: 50, endMs: 90, text: 'три' },
+    ],
+  ]);
+});

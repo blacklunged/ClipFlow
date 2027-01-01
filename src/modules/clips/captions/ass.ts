@@ -6,15 +6,11 @@ import {
   type ResolvedCaptionStyle,
   resolveCaptionStyle,
 } from './caption-fonts.js';
+import { CAPTION_LAYOUT, positionCaptionLines } from './layout.js';
+
+export { CAPTION_LAYOUT } from './layout.js';
 
 export const CAPTION_STYLE_REF = 'ru-default-v1';
-
-export const CAPTION_LAYOUT = Object.freeze({
-  width: 1080,
-  height: 1920,
-  maxCharsPerLine: 24,
-  maxLines: 2,
-});
 
 export const CAPTION_STYLE = Object.freeze({
   fontName: 'DejaVu Sans',
@@ -103,7 +99,14 @@ export function wrapCaptionTextForStyle(
   style: ResolvedCaptionStyle,
 ): WrappedCaption {
   const text = normalizeText(value);
-  if (style.singleLine && text && !text.includes(' '))
+  if (
+    (style.singleLine ||
+      style.singleWord ||
+      style.anchorX !== undefined ||
+      style.anchorY !== undefined) &&
+    text &&
+    !text.includes(' ')
+  )
     return { lines: [text], overflow: false };
   return wrapCaptionText(
     text,
@@ -180,6 +183,41 @@ function trustedCueWords(
   return words;
 }
 
+export function hasUntimedCaptionCues(
+  cues: readonly TranscriptSegment[],
+  cueWords: readonly (readonly TrustedCaptionWord[] | undefined)[],
+): boolean {
+  return cues.some((cue, index) => !trustedCueWords(cue, cueWords[index]));
+}
+
+export function singleWordCaptionCues(
+  cues: readonly TranscriptSegment[],
+  cueWords: readonly (readonly TrustedCaptionWord[] | undefined)[],
+): { cue: TranscriptSegment; cueIndex: number; isWord: boolean }[] {
+  const events = cues.flatMap((cue, cueIndex) => {
+    const words = trustedCueWords(cue, cueWords[cueIndex]);
+    const firstTick = Math.ceil(cue.startMs / 10) * 10;
+    const lastTick = Math.floor(cue.endMs / 10) * 10;
+    return (words ?? [cue]).map((event) => ({
+      cue: {
+        text: normalizeText(event.text),
+        startMs: Math.max(firstTick, Math.round(event.startMs / 10) * 10),
+        endMs: Math.min(lastTick, Math.round(event.endMs / 10) * 10),
+      },
+      cueIndex,
+      isWord: Boolean(words),
+    }));
+  });
+  events.sort((left, right) => left.cue.startMs - right.cue.startMs);
+  let previousEnd = 0;
+  return events.filter(({ cue }) => {
+    cue.startMs = Math.max(cue.startMs, previousEnd);
+    if (!cue.text || cue.startMs >= cue.endMs) return false;
+    previousEnd = cue.endMs;
+    return true;
+  });
+}
+
 export function prepareCaptionCues(
   cues: readonly TranscriptSegment[],
   cueWords: readonly (readonly TrustedCaptionWord[] | undefined)[],
@@ -190,6 +228,7 @@ export function prepareCaptionCues(
   for (const [index, cue] of cues.entries()) {
     if (
       !style.splitLongCues ||
+      (style.singleWord && trustedCueWords(cue, cueWords[index])) ||
       !wrapCaptionTextForStyle(cue.text, style).overflow
     ) {
       segments.push(cue);
@@ -292,16 +331,15 @@ export function generateAss(
     | ResolvedCaptionStyle = DEFAULT_CAPTION_STYLE,
   cueWords: readonly (readonly TrustedCaptionWord[] | undefined)[] = [],
 ): string {
-  const style = resolveCaptionStyle({
-    fontId: inputStyle.fontId,
-    fontSize: inputStyle.fontSize,
-    wordHighlight: inputStyle.wordHighlight,
-    splitLongCues: inputStyle.splitLongCues,
-    singleLine: inputStyle.singleLine,
-  });
+  const style = resolveCaptionStyle(inputStyle);
   const events: string[] = [];
-  for (const [index, segment] of segments.entries()) {
-    const wrapped = wrapCaptionTextForStyle(segment.text, style);
+  const displayCues = style.singleWord
+    ? singleWordCaptionCues(segments, cueWords)
+    : segments.map((cue, cueIndex) => ({ cue, cueIndex, isWord: false }));
+  for (const { cue: segment, cueIndex: index, isWord } of displayCues) {
+    const wrapped = isWord
+      ? { lines: [segment.text], overflow: false }
+      : wrapCaptionTextForStyle(segment.text, style);
     if (wrapped.overflow || wrapped.lines.length === 0)
       throw new CaptionLayoutError(index, segment.text, wrapped.lines);
     // Disable libass auto wrapping and fit an indivisible long word horizontally.
@@ -310,17 +348,33 @@ export function generateAss(
       1,
       Math.min(100, Math.floor((100 * styleLineCapacity(style)) / lineLength)),
     );
-    const lineOverride = style.singleLine ? `{\\q2\\fscx${scale}}` : '';
-    const words = style.wordHighlight
-      ? trustedCueWords(segment, cueWords[index])
+    const positioned =
+      style.singleWord ||
+      style.anchorX !== undefined ||
+      style.anchorY !== undefined;
+    const placement = positioned
+      ? positionCaptionLines(wrapped.lines, style)
       : undefined;
+    const lineOverride = placement
+      ? `{\\an2\\pos(${placement.x},${placement.y})\\q2\\fscx${placement.scaleX}}`
+      : style.singleLine
+        ? `{\\q2\\fscx${scale}}`
+        : '';
+    const words =
+      style.wordHighlight && !style.singleWord
+        ? trustedCueWords(segment, cueWords[index])
+        : undefined;
     if (!words) {
       const { startMs, endMs } = assCueTiming(segment);
       events.push(
         dialogueEvent(
           startMs,
           endMs,
-          lineOverride + wrapped.lines.map(escapeAssText).join('\\N'),
+          lineOverride +
+            (isWord && style.wordHighlight
+              ? `{\\c${CAPTION_STYLE.secondaryColour}&}`
+              : '') +
+            wrapped.lines.map(escapeAssText).join('\\N'),
         ),
       );
       continue;
@@ -351,7 +405,7 @@ export function generateAss(
   }
   const styleRef = isDefaultCaptionStyle(style)
     ? CAPTION_STYLE_REF
-    : `${style.fontId}-${style.fontSize}-${style.wordHighlight ? 'words' : 'plain'}${style.splitLongCues ? '-split' : ''}${style.singleLine ? '-line' : ''}`;
+    : `${style.fontId}-${style.fontSize}-${style.wordHighlight ? 'words' : 'plain'}${style.splitLongCues ? '-split' : ''}${style.singleLine ? '-line' : ''}${style.singleWord ? '-single-word-v1' : ''}${style.anchorX !== undefined || style.anchorY !== undefined ? `-anchor-v1-${style.anchorX ?? 'default'}-${style.anchorY ?? 'default'}` : ''}`;
   return [
     '[Script Info]',
     `; Generated by ClipFlow ${styleRef}`,

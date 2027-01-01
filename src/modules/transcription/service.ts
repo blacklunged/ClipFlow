@@ -3,6 +3,7 @@ import { type ContractError, parseTranscript } from '../../contracts/index.js';
 import {
   CaptionLayoutError,
   generateAss,
+  hasUntimedCaptionCues,
   prepareCaptionCues,
 } from '../clips/captions/ass.js';
 import {
@@ -16,6 +17,7 @@ import {
   projectCaptionRange,
   projectCaptionRangeWithWords,
 } from '../clips/captions/projection.js';
+import { scalePlaybackTimeMs } from '../clips/composition/playback.js';
 import type {
   ManualResult,
   WorkRepository,
@@ -61,6 +63,7 @@ export interface TranscriptExportOptions {
   startMs?: number;
   endMs?: number;
   style?: Partial<CaptionStyleSettings>;
+  playbackSpeed?: number;
 }
 
 export interface TranscriptExport {
@@ -69,6 +72,8 @@ export interface TranscriptExport {
   content: string;
   cues: TranscriptSegment[];
   style?: ResolvedCaptionStyle;
+  untimedCues?: boolean;
+  cueWords?: readonly (readonly TrustedCaptionWord[] | undefined)[];
 }
 
 function parseStoredTranscript(result: ManualResult): TranscriptView {
@@ -220,7 +225,7 @@ export class TranscriptionService {
         endMs: options.endMs as number,
       };
       try {
-        if (style?.wordHighlight || style?.splitLongCues) {
+        if (style?.wordHighlight || style?.splitLongCues || style?.singleWord) {
           const source = await this.loadInsertCaptionSource(
             workId,
             actorId,
@@ -231,6 +236,7 @@ export class TranscriptionService {
             transcript.segments,
             range,
             source.trustedWords,
+            style.singleWord,
           );
           cues = projected.cues;
           cueWords = projected.cueWords;
@@ -242,7 +248,11 @@ export class TranscriptionService {
           cause: error,
         });
       }
-    } else if (style?.wordHighlight || style?.splitLongCues) {
+    } else if (
+      style?.wordHighlight ||
+      style?.splitLongCues ||
+      style?.singleWord
+    ) {
       const source = await this.loadInsertCaptionSource(
         workId,
         actorId,
@@ -255,6 +265,20 @@ export class TranscriptionService {
             ?.words,
       );
     }
+    const speed = options.playbackSpeed ?? 1;
+    if (format === 'ass' && speed !== 1) {
+      function retime(cue: TranscriptSegment): TranscriptSegment {
+        return {
+          ...cue,
+          startMs: scalePlaybackTimeMs(cue.startMs, speed),
+          endMs: scalePlaybackTimeMs(cue.endMs, speed),
+        };
+      }
+      cues = cues.map(retime);
+      cueWords = cueWords.map((words) => words?.map(retime));
+    }
+    const untimedCues =
+      style?.singleWord && hasUntimedCaptionCues(cues, cueWords);
     let content: string;
     if (format === 'srt') content = formatSrt(cues);
     else {
@@ -282,6 +306,8 @@ export class TranscriptionService {
       content,
       cues,
       ...(style ? { style } : {}),
+      ...(untimedCues ? { untimedCues } : {}),
+      ...(style?.singleWord ? { cueWords } : {}),
     };
   }
 

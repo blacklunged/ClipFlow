@@ -20,6 +20,9 @@ export interface CaptionStyleSettings {
   wordHighlight: boolean;
   splitLongCues?: boolean;
   singleLine?: boolean;
+  singleWord?: boolean;
+  anchorX?: number;
+  anchorY?: number;
 }
 
 export interface ResolvedCaptionStyle extends CaptionStyleSettings {
@@ -80,6 +83,35 @@ export function captionFontDescriptor(fontId: string): CaptionFontDescriptor {
   return font;
 }
 
+export const DEFAULT_CAPTION_ANCHOR = Object.freeze({ x: 0.5, y: 1700 / 1920 });
+
+function parseCaptionAnchor(
+  value: unknown,
+  field: 'anchorX' | 'anchorY',
+): number | undefined {
+  if (value === undefined) return undefined;
+  if (
+    typeof value !== 'number' ||
+    !Number.isFinite(value) ||
+    value < 0 ||
+    value > 1
+  )
+    throw new CaptionFontError('CAPTION_FONT_UNKNOWN', field);
+  return value === DEFAULT_CAPTION_ANCHOR[field === 'anchorX' ? 'x' : 'y']
+    ? undefined
+    : value;
+}
+
+function parseCaptionPlacement(input: Record<string, unknown>) {
+  if (input.singleWord !== undefined && typeof input.singleWord !== 'boolean')
+    throw new CaptionFontError('CAPTION_FONT_UNKNOWN', 'singleWord');
+  return {
+    singleWord: input.singleWord,
+    anchorX: parseCaptionAnchor(input.anchorX, 'anchorX'),
+    anchorY: parseCaptionAnchor(input.anchorY, 'anchorY'),
+  };
+}
+
 export function resolveCaptionStyle(
   input?: Partial<CaptionStyleSettings>,
 ): ResolvedCaptionStyle {
@@ -97,6 +129,10 @@ export function resolveCaptionStyle(
     throw new CaptionFontError('CAPTION_FONT_UNKNOWN', 'splitLongCues');
   if (input?.singleLine !== undefined && typeof input.singleLine !== 'boolean')
     throw new CaptionFontError('CAPTION_FONT_UNKNOWN', 'singleLine');
+  if (input?.singleWord !== undefined && typeof input.singleWord !== 'boolean')
+    throw new CaptionFontError('CAPTION_FONT_UNKNOWN', 'singleWord');
+  const anchorX = parseCaptionAnchor(input?.anchorX, 'anchorX');
+  const anchorY = parseCaptionAnchor(input?.anchorY, 'anchorY');
   const fontId = input?.fontId ?? DEFAULT_CAPTION_STYLE.fontId;
   const fontSize = input?.fontSize ?? DEFAULT_CAPTION_STYLE.fontSize;
   const wordHighlight =
@@ -110,6 +146,9 @@ export function resolveCaptionStyle(
     wordHighlight,
     ...(input?.splitLongCues ? { splitLongCues: true } : {}),
     ...(input?.singleLine ? { singleLine: true } : {}),
+    ...(input?.singleWord ? { singleWord: true } : {}),
+    ...(anchorX === undefined ? {} : { anchorX }),
+    ...(anchorY === undefined ? {} : { anchorY }),
     family: font.family,
     version: font.version,
     sha256: font.sha256,
@@ -130,6 +169,9 @@ export function parseCaptionStyle(value: unknown): ResolvedCaptionStyle {
           'wordHighlight',
           'splitLongCues',
           'singleLine',
+          'singleWord',
+          'anchorX',
+          'anchorY',
         ].includes(key),
     )
   )
@@ -155,6 +197,7 @@ export function parseCaptionStyle(value: unknown): ResolvedCaptionStyle {
   if (input.singleLine !== undefined && typeof input.singleLine !== 'boolean')
     throw new CaptionFontError('CAPTION_FONT_UNKNOWN', 'singleLine');
   return resolveCaptionStyle({
+    ...parseCaptionPlacement(input),
     splitLongCues: input.splitLongCues,
     singleLine: input.singleLine,
     fontId: input.fontId,
@@ -179,6 +222,7 @@ export function parseResolvedCaptionStyle(
   if (input.singleLine !== undefined && typeof input.singleLine !== 'boolean')
     throw new CaptionFontError('CAPTION_FONT_UNKNOWN', 'singleLine');
   const style = resolveCaptionStyle({
+    ...parseCaptionPlacement(input),
     splitLongCues: input.splitLongCues,
     singleLine: input.singleLine,
     fontId: typeof input.fontId === 'string' ? input.fontId : undefined,
@@ -205,6 +249,9 @@ export function isDefaultCaptionStyle(style: ResolvedCaptionStyle): boolean {
     style.fontSize === DEFAULT_CAPTION_STYLE.fontSize &&
     !style.wordHighlight &&
     !style.splitLongCues &&
-    !style.singleLine
+    !style.singleLine &&
+    !style.singleWord &&
+    style.anchorX === undefined &&
+    style.anchorY === undefined
   );
 }

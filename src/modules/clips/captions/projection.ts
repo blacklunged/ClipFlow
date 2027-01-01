@@ -64,6 +64,7 @@ export function projectCaptionRangeWithWords(
   segments: readonly TranscriptSegment[],
   range: CaptionRange,
   trusted: readonly TrustedCaptionCueWords[] = [],
+  clipKnownWords = false,
 ): {
   cues: TranscriptSegment[];
   cueWords: Array<readonly TrustedCaptionWord[] | undefined>;
@@ -77,30 +78,34 @@ export function projectCaptionRangeWithWords(
     const startMs = Math.max(segment.startMs, range.startMs);
     const endMs = Math.min(segment.endMs, range.endMs);
     if (startMs >= endMs) continue;
-    cues.push({
-      startMs: startMs - range.startMs,
-      endMs: endMs - range.startMs,
-      text,
-    });
+
     const trustedWords = trusted.find(
       (entry) => entry.cueIndex === index,
     )?.words;
     const completeWords =
       trustedWords &&
       trustedWords.length > 0 &&
-      trustedWords.every(
-        (word) => word.startMs >= range.startMs && word.endMs <= range.endMs,
-      ) &&
+      (clipKnownWords ||
+        trustedWords.every(
+          (word) => word.startMs >= range.startMs && word.endMs <= range.endMs,
+        )) &&
       joinWordText(trustedWords) === text.replace(/\s+/g, ' ').trim();
-    cueWords.push(
-      completeWords
-        ? trustedWords.map((word) => ({
-            startMs: word.startMs - range.startMs,
-            endMs: word.endMs - range.startMs,
+    const words = completeWords
+      ? trustedWords
+          .filter((word) => word.startMs < endMs && word.endMs > startMs)
+          .map((word) => ({
+            startMs: Math.max(startMs, word.startMs) - range.startMs,
+            endMs: Math.min(endMs, word.endMs) - range.startMs,
             text: word.text,
           }))
-        : undefined,
-    );
+      : undefined;
+    if (clipKnownWords && words?.length === 0) continue;
+    cues.push({
+      startMs: startMs - range.startMs,
+      endMs: endMs - range.startMs,
+      text: clipKnownWords && words ? joinWordText(words) : text,
+    });
+    cueWords.push(words);
   }
   return { cues, cueWords };
 }
