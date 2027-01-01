@@ -1,4 +1,5 @@
 import { EditSpecValidationError } from './edit-spec-error.js';
+import { scalePlaybackTimeMs } from './playback.js';
 
 export interface InsertSpan {
   occurrence: number;
@@ -15,6 +16,7 @@ export interface InsertMap {
   cutSourceMs: number;
   punchlineOutputMs: number;
   outputDurationMs: number;
+  playbackSpeed?: number;
 }
 
 export function buildInsertMap(
@@ -93,6 +95,47 @@ export function buildInsertMap(
   };
 }
 
+export function retimeInsertMap(map: InsertMap, speed: number): InsertMap {
+  if (speed === 1) return map;
+  const [before, inserted, after] = map.spans;
+  const insertionDurationMs = inserted.sourceEndMs - inserted.sourceStartMs;
+  const mainOffset = (sourceMs: number) =>
+    scalePlaybackTimeMs(sourceMs - before.sourceStartMs, speed);
+  const entryMs = mainOffset(map.cutSourceMs);
+  const exitMs = entryMs + insertionDurationMs;
+  const outputDurationMs = mainOffset(after.sourceEndMs) + insertionDurationMs;
+  return {
+    ...map,
+    playbackSpeed: speed,
+    punchlineOutputMs:
+      scalePlaybackTimeMs(map.punchlineOutputMs - insertionDurationMs, speed) +
+      insertionDurationMs,
+    outputDurationMs,
+    spans: [
+      { ...before, outputEndMs: entryMs },
+      { ...inserted, outputStartMs: entryMs, outputEndMs: exitMs },
+      { ...after, outputStartMs: exitMs, outputEndMs: outputDurationMs },
+    ],
+  };
+}
+
+export function projectInsertSpanTime(
+  map: InsertMap,
+  span: InsertSpan,
+  sourceMs: number,
+  speed = map.playbackSpeed ?? 1,
+): number {
+  if (span.role === 'insert')
+    return span.outputStartMs + sourceMs - span.sourceStartMs;
+  const offset = scalePlaybackTimeMs(
+    sourceMs - map.spans[0].sourceStartMs,
+    speed,
+  );
+  return span.occurrence === 0
+    ? offset
+    : offset + map.spans[1].sourceEndMs - map.spans[1].sourceStartMs;
+}
+
 export function locateInsertSource(
   map: InsertMap,
   artifactId: string,
@@ -108,7 +151,7 @@ export function locateInsertSource(
     .map((span) => ({
       occurrence: span.occurrence,
       role: span.role,
-      outputMs: span.outputStartMs + sourceMs - span.sourceStartMs,
+      outputMs: projectInsertSpanTime(map, span, sourceMs),
     }));
 }
 
@@ -116,12 +159,23 @@ export function locateInsertOutput(map: InsertMap, outputMs: number) {
   const span = map.spans.find(
     (item) => item.outputStartMs <= outputMs && outputMs < item.outputEndMs,
   );
-  return span
-    ? {
-        occurrence: span.occurrence,
-        role: span.role,
-        inputFileId: span.inputFileId,
-        sourceMs: span.sourceStartMs + outputMs - span.outputStartMs,
-      }
-    : undefined;
+  if (!span) return undefined;
+  const insertDurationMs =
+    map.spans[1].sourceEndMs - map.spans[1].sourceStartMs;
+  const mainOutputMs =
+    outputMs - (span.occurrence === 2 ? insertDurationMs : 0);
+  const sourceMs =
+    span.role === 'insert'
+      ? span.sourceStartMs + outputMs - span.outputStartMs
+      : map.spans[0].sourceStartMs +
+        Math.round(mainOutputMs * (map.playbackSpeed ?? 1));
+  return {
+    occurrence: span.occurrence,
+    role: span.role,
+    inputFileId: span.inputFileId,
+    sourceMs: Math.max(
+      span.sourceStartMs,
+      Math.min(sourceMs, span.sourceEndMs - 1),
+    ),
+  };
 }

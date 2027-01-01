@@ -3,7 +3,10 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { buildInsertMap } from '../../modules/clips/composition/insert-timing.js';
+import {
+  buildInsertMap,
+  retimeInsertMap,
+} from '../../modules/clips/composition/insert-timing.js';
 import {
   RENDER_PROFILES,
   type RenderRequest,
@@ -471,6 +474,71 @@ test('renders external source audio, pads its short tail, and preserves both mai
       'short insert audio is padded with silence',
     );
     assert.ok(Math.abs(resumedMain.frequency - 660) < 90);
+
+    for (const playback of [
+      { speed: 0.95, pitchSemitones: 1 },
+      { speed: 1.05, pitchSemitones: -1 },
+    ]) {
+      const retimedMap = retimeInsertMap(map, playback.speed);
+      const retimedOutput = join(directory, `retimed-${playback.speed}.mp4`);
+      const timing = await new FfmpegClipRenderer(
+        executor,
+        probeService,
+      ).render({
+        inputPath: mainPath,
+        outputPath: retimedOutput,
+        startMs: 0,
+        endMs: 4000,
+        profile: 'vertical-360-preview',
+        insertion: {
+          inputPath: insertPath,
+          streamIndex: insertVideo.index,
+          audio: 'source',
+          map: retimedMap,
+        },
+        playback,
+      });
+      const observed = await probeService.probe(retimedOutput);
+      const inserted = retimedMap.spans[1];
+      assert.ok(timing);
+      assert.equal(
+        timing.entryFrame,
+        Math.ceil((inserted.outputStartMs * 30) / 1000),
+      );
+      assert.equal(
+        timing.exitFrame,
+        Math.ceil((inserted.outputEndMs * 30) / 1000),
+      );
+      assert.equal(
+        timing.outputFrames,
+        Math.ceil((retimedMap.outputDurationMs * 30) / 1000),
+      );
+      assert.ok(
+        Math.abs((observed.durationMs ?? 0) - retimedMap.outputDurationMs) <=
+          34,
+      );
+      const before = await zeroCrossingFrequency(executor, retimedOutput, 0.5);
+      const ad = await zeroCrossingFrequency(
+        executor,
+        retimedOutput,
+        inserted.outputStartMs / 1000 + 0.4,
+      );
+      const after = await zeroCrossingFrequency(
+        executor,
+        retimedOutput,
+        inserted.outputEndMs / 1000 + 0.4,
+      );
+      const pitchRatio = 2 ** (playback.pitchSemitones / 12);
+      assert.ok(
+        Math.abs(before.frequency - 440 * pitchRatio) < 14,
+        JSON.stringify(before),
+      );
+      assert.ok(Math.abs(ad.frequency - 880) < 14, JSON.stringify(ad));
+      assert.ok(
+        Math.abs(after.frequency - 660 * pitchRatio) < 14,
+        JSON.stringify(after),
+      );
+    }
 
     const internalOutputPath = join(directory, 'internal-output.mp4');
     const internalMap = buildInsertMap(

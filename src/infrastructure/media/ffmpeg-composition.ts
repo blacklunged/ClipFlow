@@ -26,6 +26,7 @@ export interface CanvasSegmentOptions {
   backgroundLabel?: string;
   framing?: FramingMap;
   framingStartMs?: number;
+  framingSpeed?: number;
 }
 
 function validLabel(value: string): boolean {
@@ -125,6 +126,7 @@ export function buildCanvasSegmentFilters(
     backgroundLabel,
     framing,
     framingStartMs = 0,
+    framingSpeed = 1,
   } = options;
   if (!validLabel(contentLabel) || !validLabel(outputLabel))
     throw new Error('INVALID_COMPOSITION: label');
@@ -136,7 +138,13 @@ export function buildCanvasSegmentFilters(
     const framed = `${outputLabel}SourceFramed`;
     filters.push(normalizedContentFilter(contentLabel, stream, normalized));
     filters.push(
-      buildFramingFilter(normalized, framed, framing, framingStartMs),
+      buildFramingFilter(
+        normalized,
+        framed,
+        framing,
+        framingStartMs,
+        framingSpeed,
+      ),
     );
     sourceLabel = framed;
     sourceStream = {

@@ -3,7 +3,12 @@ import type {
   TrustedCaptionWord,
 } from '../../transcription/caption-words.js';
 import type { TranscriptSegment } from '../../transcription/importers.js';
-import type { InsertMap, InsertSpan } from '../composition/insert-timing.js';
+import {
+  type InsertMap,
+  type InsertSpan,
+  projectInsertSpanTime,
+  retimeInsertMap,
+} from '../composition/insert-timing.js';
 
 export interface InsertCaptionConflict {
   cueIndex: number;
@@ -48,6 +53,7 @@ function normalizeText(value: string): string {
 function projectIntoSpan(
   cue: TranscriptSegment,
   span: InsertSpan,
+  projectTime: (span: InsertSpan, ms: number) => number,
   text = cue.text,
 ): TranscriptSegment | undefined {
   const startMs = Math.max(cue.startMs, span.sourceStartMs);
@@ -55,8 +61,8 @@ function projectIntoSpan(
   const normalizedText = normalizeText(text);
   if (startMs >= endMs || !normalizedText) return undefined;
   return {
-    startMs: span.outputStartMs + startMs - span.sourceStartMs,
-    endMs: span.outputStartMs + endMs - span.sourceStartMs,
+    startMs: projectTime(span, startMs),
+    endMs: projectTime(span, endMs),
     text: normalizedText,
   };
 }
@@ -75,6 +81,7 @@ function joinWordText(words: readonly TrustedCaptionWord[]): string {
 function projectTrustedWords(
   words: readonly TrustedCaptionWord[],
   span: InsertSpan,
+  projectTime: (span: InsertSpan, ms: number) => number,
 ): TranscriptSegment | undefined {
   const contained = words
     .filter(
@@ -95,6 +102,7 @@ function projectTrustedWords(
           text,
         },
         span,
+        projectTime,
       )
     : undefined;
 }
@@ -109,6 +117,7 @@ function wordsForCue(
 function projectWordsIntoSpan(
   words: readonly TrustedCaptionWord[],
   span: InsertSpan,
+  projectTime: (span: InsertSpan, ms: number) => number,
 ): readonly TrustedCaptionWord[] | undefined {
   const contained = words
     .filter(
@@ -119,8 +128,8 @@ function projectWordsIntoSpan(
   if (contained.length !== words.length || contained.length === 0)
     return undefined;
   return contained.map((word) => ({
-    startMs: span.outputStartMs + word.startMs - span.sourceStartMs,
-    endMs: span.outputStartMs + word.endMs - span.sourceStartMs,
+    startMs: projectTime(span, word.startMs),
+    endMs: projectTime(span, word.endMs),
     text: word.text,
   }));
 }
@@ -143,10 +152,17 @@ function sourcePunchlineMs(map: InsertMap): number {
 /** Projects ready source cues onto the final timeline without inventing a cut inside a word. */
 export function projectInsertCaptions(
   cues: readonly TranscriptSegment[],
-  map: InsertMap,
+  sourceMap: InsertMap,
   insertCaptions: boolean,
   trustedWords: readonly TrustedCaptionCueWords[] = [],
+  {
+    speed = 1,
+    clipKnownWords = false,
+  }: { speed?: number; clipKnownWords?: boolean } = {},
 ): InsertCaptionProjection {
+  const map = retimeInsertMap(sourceMap, speed);
+  const projectTime = (span: InsertSpan, ms: number) =>
+    projectInsertSpanTime(map, span, ms, speed);
   const projected: Array<{
     cue: TranscriptSegment;
     words?: readonly TrustedCaptionWord[];
@@ -159,7 +175,7 @@ export function projectInsertCaptions(
     insertCaptions &&
     insertSpan !== undefined &&
     insertSpan.inputFileId === mainInputFileId;
-  const punchlineMs = sourcePunchlineMs(map);
+  const punchlineMs = sourcePunchlineMs(sourceMap);
 
   function append(
     cue: TranscriptSegment,
@@ -236,7 +252,7 @@ export function projectInsertCaptions(
 
       if (words?.length) {
         for (const span of mainSpans) {
-          const result = projectTrustedWords(words, span);
+          const result = projectTrustedWords(words, span, projectTime);
           if (result)
             append(
               result,
@@ -247,15 +263,35 @@ export function projectInsertCaptions(
                     word.endMs <= span.sourceEndMs,
                 ),
                 span,
+                projectTime,
               ),
             );
         }
       }
     } else {
       for (const span of mainSpans) {
-        const result = projectIntoSpan(cue, span, text);
-        if (result)
-          append(result, words ? projectWordsIntoSpan(words, span) : undefined);
+        const result = projectIntoSpan(cue, span, projectTime, text);
+        if (result) {
+          const selectedWords = clipKnownWords
+            ? words
+                ?.filter(
+                  (word) =>
+                    word.endMs > span.sourceStartMs &&
+                    word.startMs < span.sourceEndMs,
+                )
+                .map((word) => ({
+                  ...word,
+                  startMs: Math.max(word.startMs, span.sourceStartMs),
+                  endMs: Math.min(word.endMs, span.sourceEndMs),
+                }))
+            : words;
+          append(
+            result,
+            selectedWords
+              ? projectWordsIntoSpan(selectedWords, span, projectTime)
+              : undefined,
+          );
+        }
       }
     }
 
@@ -270,8 +306,14 @@ export function projectInsertCaptions(
       insertSpan.sourceEndMs,
     ].filter((boundary) => cue.startMs < boundary && boundary < cue.endMs);
     if (boundaries.length === 0) {
-      const result = projectIntoSpan(cue, insertSpan, text);
-      if (result) append(result, undefined);
+      const result = projectIntoSpan(cue, insertSpan, projectTime, text);
+      if (result)
+        append(
+          result,
+          clipKnownWords && words
+            ? projectWordsIntoSpan(words, insertSpan, projectTime)
+            : undefined,
+        );
       return;
     }
     if (!words?.length) {
@@ -304,7 +346,7 @@ export function projectInsertCaptions(
           affectedWord,
         });
     }
-    const result = projectTrustedWords(words, insertSpan);
+    const result = projectTrustedWords(words, insertSpan, projectTime);
     if (result)
       append(
         result,
@@ -315,6 +357,7 @@ export function projectInsertCaptions(
               word.endMs <= insertSpan.sourceEndMs,
           ),
           insertSpan,
+          projectTime,
         ),
       );
   });

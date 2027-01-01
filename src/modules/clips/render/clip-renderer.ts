@@ -14,6 +14,21 @@ import {
   validateCompositionLayout,
 } from '../composition/layout.js';
 
+import {
+  type RenderPlayback,
+  type RenderVideoVariation,
+  parseRenderPlayback,
+  parseRenderVideoVariation,
+  scenePlaybackDurationMs,
+} from '../composition/playback.js';
+import { EditSpecValidationError } from '../composition/edit-spec-error.js';
+
+export {
+  type RenderPlayback,
+  type RenderVideoVariation,
+  scenePlaybackDurationMs,
+};
+
 export interface InsertRenderLayer {
   inputPath: string;
   streamIndex: number;
@@ -57,6 +72,8 @@ export type RenderRequest = Readonly<{
   subtitlePath?: string;
   banner?: BannerRenderLayer;
   insertion?: InsertRenderLayer;
+  playback?: RenderPlayback;
+  videoVariation?: RenderVideoVariation;
   timeoutMs?: number;
   signal?: AbortSignal;
 }>;
@@ -106,6 +123,14 @@ export class RenderValidationError extends Error {
 }
 
 export function validateRenderRequest(request: RenderRequest): void {
+  try {
+    parseRenderPlayback(request.playback);
+    parseRenderVideoVariation(request.videoVariation);
+  } catch (error) {
+    if (error instanceof EditSpecValidationError)
+      throw new RenderValidationError(error.field);
+    throw error;
+  }
   if (!request.inputPath) throw new RenderValidationError('inputPath');
   if (!request.outputPath) throw new RenderValidationError('outputPath');
   if (!Number.isSafeInteger(request.startMs) || request.startMs < 0)
@@ -209,7 +234,11 @@ export function buildVideoFilter(
   endMs: number,
   video: RenderVideoMetadata,
   layout?: CompositionLayout,
+  playback?: RenderPlayback,
+  videoVariationFilter?: string,
 ): string {
+  const prefix = buildVideoPrefixFilter(startMs, endMs, video, playback);
+  const variation = videoVariationFilter ? [videoVariationFilter] : [];
   if (layout !== undefined) {
     let validated: CompositionLayout;
     try {
@@ -222,19 +251,21 @@ export function buildVideoFilter(
     if (validated.kind !== 'cover')
       throw new RenderValidationError('layout.kind');
     return [
-      buildVideoPrefixFilter(startMs, endMs, video),
+      prefix,
+      ...variation,
       buildFocusedVideoFilter(profile.width, profile.height, validated),
       'format=yuv420p',
-      'fps=30',
+      buildVideoPlaybackFpsFilter(startMs, endMs, playback),
     ].join(',');
   }
   return [
-    buildVideoPrefixFilter(startMs, endMs, video),
+    prefix,
+    ...variation,
     `scale=${profile.width}:${profile.height}:force_original_aspect_ratio=decrease`,
     `pad=${profile.width}:${profile.height}:(ow-iw)/2:(oh-ih)/2:color=black`,
     'setsar=1',
     'format=yuv420p',
-    'fps=30',
+    buildVideoPlaybackFpsFilter(startMs, endMs, playback),
   ].join(',');
 }
 
@@ -242,14 +273,29 @@ export function buildVideoPrefixFilter(
   startMs: number,
   endMs: number,
   video: RenderVideoMetadata,
+  playback?: RenderPlayback,
 ): string {
   return [
     `trim=start=${startMs / 1000}:end=${endMs / 1000}`,
-    'setpts=PTS-STARTPTS',
+    playback && playback.speed !== 1
+      ? `settb=AVTB,setpts=(PTS-STARTPTS)/${playback.speed}`
+      : 'setpts=PTS-STARTPTS',
     'scale=iw*sar:ih',
     'setsar=1',
     rotationFilter(video.rotationDegrees),
   ].join(',');
+}
+
+export function buildVideoPlaybackFpsFilter(
+  startMs: number,
+  endMs: number,
+  playback?: RenderPlayback,
+): string {
+  if (!playback || playback.speed === 1) return 'fps=30';
+  const frames = Math.ceil(
+    (scenePlaybackDurationMs(startMs, endMs, playback) * 30) / 1000,
+  );
+  return `fps=30,tpad=stop_mode=clone:stop=2,trim=end_frame=${frames}`;
 }
 
 export function buildFocusedVideoFilter(
@@ -273,8 +319,32 @@ export function buildAudioFilter(
   startMs: number,
   endMs: number,
   hasAudio = true,
+  playback?: RenderPlayback,
 ): string {
+  const durationMs = scenePlaybackDurationMs(startMs, endMs, playback);
   if (!hasAudio)
-    return `anullsrc=r=48000:cl=stereo,atrim=duration=${(endMs - startMs) / 1000},asetpts=PTS-STARTPTS`;
-  return `atrim=start=${startMs / 1000}:end=${endMs / 1000},asetpts=PTS-STARTPTS`;
+    return `anullsrc=r=48000:cl=stereo,atrim=duration=${durationMs / 1000},asetpts=PTS-STARTPTS`;
+  return `atrim=start=${startMs / 1000}:end=${endMs / 1000},asetpts=PTS-STARTPTS${buildAudioPlaybackSuffix(playback, durationMs)}`;
+}
+
+/** Applies playback to a zero-based source audio segment. */
+export function buildAudioPlaybackSuffix(
+  playback: RenderPlayback | undefined,
+  durationMs: number,
+): string {
+  if (!playback || (playback.speed === 1 && playback.pitchSemitones === 0))
+    return '';
+  const filters = ['aresample=48000'];
+  if (playback.speed !== 1) filters.push(`atempo=${playback.speed}`);
+  if (playback.pitchSemitones !== 0)
+    filters.push(
+      `rubberband=pitch=${2 ** (playback.pitchSemitones / 12)}:pitchq=quality`,
+    );
+  const samples = durationMs * 48;
+  filters.push(
+    `apad=whole_len=${samples}`,
+    `atrim=end_sample=${samples}`,
+    'asetpts=N/SR/TB',
+  );
+  return `,${filters.join(',')}`;
 }

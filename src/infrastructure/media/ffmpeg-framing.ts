@@ -21,6 +21,7 @@ export function buildFramingFilter(
   outputLabel: string,
   framing: FramingMap,
   sourceStartMs: number,
+  speed = 1,
 ): string {
   const reference = framing.boxes[0];
   if (!reference) throw new Error('INVALID_FRAMING: boxes');
@@ -32,8 +33,8 @@ export function buildFramingFilter(
   const centersY = framing.boxes.map(
     (box) => (box.y + box.height / 2) / framing.sourceHeight,
   );
-  const relativeStarts = framing.boxes.map((box) =>
-    Math.max(0, box.startMs - sourceStartMs),
+  const relativeStarts = framing.boxes.map(
+    (box) => Math.max(0, box.startMs - sourceStartMs) / speed,
   );
   const x = `max(0,min(iw-${cropWidth},${piecewise(centersX, relativeStarts)}*iw-${cropWidth}/2))`;
   const y = `max(0,min(ih-${cropHeight},${piecewise(centersY, relativeStarts)}*ih-${cropHeight}/2))`;

@@ -1,6 +1,7 @@
 import { resolve } from 'node:path';
 import { BANNER_CANVAS } from '../../modules/clips/composition/banner-settings.js';
 import type { FramingMap } from '../../modules/clips/composition/framing.js';
+import { scalePlaybackTimeMs } from '../../modules/clips/composition/playback.js';
 import type { CompositionLayout } from '../../modules/clips/composition/layout.js';
 import type {
   BackgroundRenderLayer,
@@ -8,7 +9,10 @@ import type {
   RenderProfile,
   RenderRequest,
 } from '../../modules/clips/render/clip-renderer.js';
-import { rotationFilter } from '../../modules/clips/render/clip-renderer.js';
+import {
+  buildAudioPlaybackSuffix,
+  rotationFilter,
+} from '../../modules/clips/render/clip-renderer.js';
 import type {
   MediaStreamSummary,
   NormalizedMediaProbe,
@@ -122,7 +126,13 @@ function validateMap(
     !inserted.inputFileId
   )
     invalid('map.inputFileId');
+  const speed = request.playback?.speed ?? 1;
   for (const span of map.spans) {
+    const expectedDuration =
+      span.role === 'insert'
+        ? span.sourceEndMs - span.sourceStartMs
+        : scalePlaybackTimeMs(span.sourceEndMs - before.sourceStartMs, speed) -
+          scalePlaybackTimeMs(span.sourceStartMs - before.sourceStartMs, speed);
     if (
       !integer(span.sourceStartMs) ||
       !integer(span.sourceEndMs, 1) ||
@@ -130,8 +140,7 @@ function validateMap(
       !integer(span.outputStartMs) ||
       !integer(span.outputEndMs, 1) ||
       span.outputEndMs <= span.outputStartMs ||
-      span.sourceEndMs - span.sourceStartMs !==
-        span.outputEndMs - span.outputStartMs
+      expectedDuration !== span.outputEndMs - span.outputStartMs
     )
       invalid('map.interval');
   }
@@ -187,8 +196,16 @@ function validateSourceRange(
   if (startMs < originMs || endMs > durationEndMs) invalid(field);
 }
 
-function videoTrim(label: string, frames: FrameRange, output: string): string {
-  return `[${label}]trim=start_frame=${frames.start}:end_frame=${frames.end},setpts=PTS-STARTPTS[${output}]`;
+function videoTrim(
+  label: string,
+  frames: FrameRange,
+  output: string,
+  speed = 1,
+  outputFrames = frames.count,
+): string {
+  const trim = `[${label}]trim=start_frame=${frames.start}:end_frame=${frames.end}`;
+  if (speed === 1) return `${trim},setpts=PTS-STARTPTS[${output}]`;
+  return `${trim},settb=AVTB,setpts=(PTS-STARTPTS)/${speed},fps=30,tpad=stop_mode=clone:stop=2,trim=end_frame=${outputFrames},setpts=N/(30*TB)[${output}]`;
 }
 
 function audioBase(
@@ -265,8 +282,18 @@ export function buildInsertJoinPlan(
   if (mainBefore.count < 1 || mainAfter.count < 1 || insertFrames.count < 1)
     invalid('tooShortFor30Fps');
   const outputFrames = frameAt(insertion.map.outputDurationMs, 0);
-  const insertOutputFrames = outputFrames - mainBefore.count - mainAfter.count;
+  const speed = request.playback?.speed ?? 1;
+  const beforeOutputFrames =
+    speed === 1 ? mainBefore.count : frameAt(before.outputEndMs, 0);
+  const insertOutputFrames =
+    speed === 1
+      ? outputFrames - mainBefore.count - mainAfter.count
+      : frameAt(inserted.outputEndMs, 0) - beforeOutputFrames;
+  const afterOutputFrames =
+    outputFrames - beforeOutputFrames - insertOutputFrames;
   if (
+    beforeOutputFrames < 1 ||
+    afterOutputFrames < 1 ||
     insertOutputFrames < 1 ||
     Math.abs(insertOutputFrames - insertFrames.count) > 2
   )
@@ -276,8 +303,8 @@ export function buildInsertJoinPlan(
 
   const outputBoundaries = [
     0,
-    mainBefore.count,
-    mainBefore.count + insertOutputFrames,
+    beforeOutputFrames,
+    beforeOutputFrames + insertOutputFrames,
     outputFrames,
   ] as const;
   const insertVideoAlignment =
@@ -312,10 +339,22 @@ export function buildInsertJoinPlan(
       : [buildInsertSegmentCfrFilter(0, mainVideo, 'mainNormalized')]),
     '[mainNormalized]split=2[mainBeforeSource][mainAfterSource]',
     buildInsertSegmentCfrFilter(1, insertVideo, 'insertSource'),
-    videoTrim('mainBeforeSource', mainBefore, 'mainBeforeCfr'),
+    videoTrim(
+      'mainBeforeSource',
+      mainBefore,
+      'mainBeforeCfr',
+      speed,
+      beforeOutputFrames,
+    ),
     videoTrim('insertSource', insertFrames, 'insertSourceCfr'),
     `[insertSourceCfr]${insertVideoAlignment},setpts=N/(30*TB)[insertCfr]`,
-    videoTrim('mainAfterSource', mainAfter, 'mainAfterCfr'),
+    videoTrim(
+      'mainAfterSource',
+      mainAfter,
+      'mainAfterCfr',
+      speed,
+      afterOutputFrames,
+    ),
   ];
 
   if (composition?.layout) {
@@ -341,7 +380,7 @@ export function buildInsertJoinPlan(
         composition.background,
         profile,
         insertion.map.outputDurationMs,
-        [mainBefore.count, insertOutputFrames, mainAfter.count],
+        [beforeOutputFrames, insertOutputFrames, afterOutputFrames],
       );
       graph.push(...prepared.filters);
       backgroundLabels = prepared.labels;
@@ -366,10 +405,11 @@ export function buildInsertJoinPlan(
           backgroundLabel: backgroundLabels[0],
           ...(composition.framing ? { framing: composition.framing } : {}),
           framingStartMs: before.sourceStartMs,
+          framingSpeed: speed,
         }),
       );
       graph.push(
-        `[mainBeforePauseSource]trim=start_frame=${mainBefore.count - 1}:end_frame=${mainBefore.count},setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop=${insertOutputFrames - 1},setpts=N/(30*TB)[pauseRaw]`,
+        `[mainBeforePauseSource]trim=start_frame=${beforeOutputFrames - 1}:end_frame=${beforeOutputFrames},setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop=${insertOutputFrames - 1},setpts=N/(30*TB)[pauseRaw]`,
         ...buildCanvasSegmentFilters({
           contentLabel: 'pauseRaw',
           stream: normalizedMain,
@@ -392,6 +432,7 @@ export function buildInsertJoinPlan(
           backgroundLabel: backgroundLabels[0],
           ...(composition.framing ? { framing: composition.framing } : {}),
           framingStartMs: before.sourceStartMs,
+          framingSpeed: speed,
         }),
         ...(insertion.fit === 'contain'
           ? [
@@ -425,6 +466,7 @@ export function buildInsertJoinPlan(
         backgroundLabel: backgroundLabels[2],
         ...(composition.framing ? { framing: composition.framing } : {}),
         framingStartMs: after.sourceStartMs,
+        framingSpeed: speed,
       }),
     );
     if (insertionOverlay) {
@@ -452,6 +494,7 @@ export function buildInsertJoinPlan(
               outputLabel: 'mainBefore',
               framing: composition.framing,
               framingStartMs: before.sourceStartMs,
+              framingSpeed: speed,
             }),
             ...buildCanvasSegmentFilters({
               contentLabel: 'mainAfterCfr',
@@ -460,6 +503,7 @@ export function buildInsertJoinPlan(
               outputLabel: 'mainAfter',
               framing: composition.framing,
               framingStartMs: after.sourceStartMs,
+              framingSpeed: speed,
             }),
           ]
         : [
@@ -480,7 +524,7 @@ export function buildInsertJoinPlan(
     if (insertionOverlay) {
       graph.push(
         '[mainBefore]split=2[mainBeforeConcat][pauseSource]',
-        `[pauseSource]trim=start_frame=${mainBefore.count - 1}:end_frame=${mainBefore.count},setpts=PTS-STARTPTS,${blur ? `${blur},` : ''}tpad=stop_mode=clone:stop=${insertOutputFrames - 1},setpts=N/(30*TB),format=yuv444p[pause]`,
+        `[pauseSource]trim=start_frame=${beforeOutputFrames - 1}:end_frame=${beforeOutputFrames},setpts=PTS-STARTPTS,${blur ? `${blur},` : ''}tpad=stop_mode=clone:stop=${insertOutputFrames - 1},setpts=N/(30*TB),format=yuv444p[pause]`,
         insertionOverlay.filter,
         `[pause][insertKey]overlay=x=${insertionOverlay.rect.x}:y=${insertionOverlay.rect.y}:format=yuv444:alpha=straight:shortest=1:eof_action=pass[insertComposite]`,
         '[mainBeforeConcat][insertComposite][mainAfter]concat=n=3:v=1:a=0[videoConcat]',
@@ -526,6 +570,8 @@ export function buildInsertJoinPlan(
   const insertOutputSamples =
     (inserted.outputEndMs - inserted.outputStartMs) * SAMPLES_PER_MS;
 
+  const beforeDurationMs = before.outputEndMs - before.outputStartMs;
+  const afterDurationMs = after.outputEndMs - after.outputStartMs;
   if (mainAudio) {
     graph.push(
       audioBase(
@@ -537,13 +583,13 @@ export function buildInsertJoinPlan(
         'mainAudioTimeline',
       ),
       '[mainAudioTimeline]asplit=2[mainBeforeAudioSource][mainAfterAudioSource]',
-      `[mainBeforeAudioSource]atrim=start_sample=${mainStartSample}:end_sample=${mainCutSample},asetpts=PTS-STARTPTS[mainBeforeAudio]`,
-      `[mainAfterAudioSource]atrim=start_sample=${mainCutSample}:end_sample=${mainEndSample},asetpts=PTS-STARTPTS[mainAfterAudio]`,
+      `[mainBeforeAudioSource]atrim=start_sample=${mainStartSample}:end_sample=${mainCutSample},asetpts=PTS-STARTPTS${buildAudioPlaybackSuffix(request.playback, beforeDurationMs)}[mainBeforeAudio]`,
+      `[mainAfterAudioSource]atrim=start_sample=${mainCutSample}:end_sample=${mainEndSample},asetpts=PTS-STARTPTS${buildAudioPlaybackSuffix(request.playback, afterDurationMs)}[mainAfterAudio]`,
     );
   } else {
     graph.push(
-      silence(mainCutSample - mainStartSample, 'mainBeforeAudio'),
-      silence(mainEndSample - mainCutSample, 'mainAfterAudio'),
+      silence(beforeDurationMs * SAMPLES_PER_MS, 'mainBeforeAudio'),
+      silence(afterDurationMs * SAMPLES_PER_MS, 'mainAfterAudio'),
     );
   }
 

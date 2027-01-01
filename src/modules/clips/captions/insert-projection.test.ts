@@ -196,3 +196,28 @@ test('does not show a whole cue on a partial insert overlap without trusted word
     },
   ]);
 });
+
+test('retimes cue and word boundaries while keeping insert captions at source speed', () => {
+  const cues = [
+    { startMs: 139_000, endMs: 140_000, text: 'Перед' },
+    { startMs: 140_000, endMs: 141_000, text: 'После' },
+    { startMs: 31_000, endMs: 32_000, text: 'Вставка' },
+  ];
+  const result = projectInsertCaptions(
+    cues,
+    map,
+    true,
+    cues.map((cue, cueIndex) => ({ cueIndex, words: [cue] })),
+    { speed: 1.05, clipKnownWords: true },
+  );
+  assert.deepEqual(result.cues, [
+    { startMs: 18_095, endMs: 19_048, text: 'Перед' },
+    { startMs: 20_048, endMs: 21_048, text: 'Вставка' },
+    { startMs: 24_048, endMs: 25_000, text: 'После' },
+  ]);
+  assert.deepEqual(
+    result.cueWords,
+    result.cues.map((cue) => [cue]),
+  );
+  assert.deepEqual(result.conflicts, []);
+});

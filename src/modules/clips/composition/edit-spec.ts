@@ -3,11 +3,22 @@ import {
   parseResolvedCaptionStyle,
 } from '../captions/caption-fonts.js';
 import { BannerSettingsError, parseBannerSettings } from './banner-settings.js';
-import { resolveBannerInterval } from './banner-timing.js';
+import { resolvePlaybackBannerInterval } from './banner-timing.js';
 import { EditSpecValidationError } from './edit-spec-error.js';
 import { FramingMapError, parseFramingMap } from './framing.js';
 import { InsertSettingsError, parseInsertSettings } from './insert-settings.js';
-import { buildInsertMap } from './insert-timing.js';
+import {
+  buildInsertMap,
+  type InsertMap,
+  retimeInsertMap,
+} from './insert-timing.js';
+import {
+  parseRenderPlayback,
+  parseRenderVideoVariation,
+  PLAYBACK_FILTER_VERSION,
+  VIDEO_VARIATION_FILTER_VERSION,
+  scalePlaybackTimeMs,
+} from './playback.js';
 import {
   type CompositionLayout,
   CompositionLayoutError,
@@ -59,6 +70,21 @@ function cloneAndFreeze(value: unknown): unknown {
 
 export function validateEditSpecSnapshot(value: unknown): EditSpecSnapshot {
   const spec = record(value, 'editSpec');
+  const playback = parseRenderPlayback(spec.playback);
+  const videoVariation = parseRenderVideoVariation(spec.videoVariation);
+  if (
+    playback
+      ? spec.playbackFilterVersion !== PLAYBACK_FILTER_VERSION
+      : spec.playbackFilterVersion !== undefined
+  )
+    return fail('editSpec.playbackFilterVersion');
+  if (
+    videoVariation
+      ? spec.videoVariationFilterVersion !== VIDEO_VARIATION_FILTER_VERSION
+      : spec.videoVariationFilterVersion !== undefined
+  )
+    return fail('editSpec.videoVariationFilterVersion');
+  const speed = playback?.speed ?? 1;
   let layout: CompositionLayout | undefined;
   if (Object.hasOwn(spec, 'layout')) {
     try {
@@ -122,6 +148,7 @@ export function validateEditSpecSnapshot(value: unknown): EditSpecSnapshot {
   const map = spec.timeMap;
   if (!Array.isArray(map) || map.length === 0) return fail('editSpec.timeMap');
   let output = 0;
+  let mainSourceStart = 0;
   for (const [index, item] of map.entries()) {
     const field = `editSpec.timeMap.${index}`;
     const segment = record(item, field);
@@ -134,12 +161,19 @@ export function validateEditSpecSnapshot(value: unknown): EditSpecSnapshot {
     if (sourceEnd <= sourceStart) return fail(field);
     if (outputStart !== output || outputEnd <= outputStart) return fail(field);
     if (outputEnd > duration) return fail(`${field}.outputEndMs`);
-    if (outputEnd - outputStart !== sourceEnd - sourceStart) return fail(field);
+    if (index === 0) mainSourceStart = sourceStart;
+    const expectedDuration =
+      segment.role === 'insert'
+        ? sourceEnd - sourceStart
+        : scalePlaybackTimeMs(sourceEnd - mainSourceStart, speed) -
+          scalePlaybackTimeMs(sourceStart - mainSourceStart, speed);
+    if (outputEnd - outputStart !== expectedDuration) return fail(field);
     output = outputEnd;
   }
   if (output !== duration) return fail('editSpec.timeMap');
   if (!Array.isArray(spec.effects)) return fail('editSpec.effects');
   let hasBanner = false;
+  let insertMap: InsertMap | undefined;
   let hasInsert = false;
   let hasCrop = false;
   let hasCaptions = false;
@@ -192,15 +226,19 @@ export function validateEditSpecSnapshot(value: unknown): EditSpecSnapshot {
           settings.artifactId !== spec.sourceArtifactId
         )
           return fail(`${field}.settings.captions`);
-        const expected = buildInsertMap(
-          {
-            artifactId: spec.sourceArtifactId,
-            startMs: first.sourceStartMs as number,
-            endMs: last.sourceEndMs as number,
-            punchlineMs: settings.punchlineMs,
-          },
-          settings,
+        const expected = retimeInsertMap(
+          buildInsertMap(
+            {
+              artifactId: spec.sourceArtifactId,
+              startMs: first.sourceStartMs as number,
+              endMs: last.sourceEndMs as number,
+              punchlineMs: settings.punchlineMs,
+            },
+            settings,
+          ),
+          speed,
         );
+        insertMap = expected;
         if (expected.cutSourceMs !== effect.cutSourceMs)
           return fail(`${field}.cutSourceMs`);
         if (expected.punchlineOutputMs !== effect.punchlineOutputMs)
@@ -225,7 +263,12 @@ export function validateEditSpecSnapshot(value: unknown): EditSpecSnapshot {
       }
     }
     if (kind !== 'banner') continue;
-    if (hasBanner || (map.length !== 1 && map.length !== 3)) return fail(field);
+    if (
+      hasBanner ||
+      (map.length !== 1 && map.length !== 3) ||
+      (speed !== 1 && map.length === 3 && !insertMap)
+    )
+      return fail(field);
     hasBanner = true;
     const segment = record(map[0], 'editSpec.timeMap.0');
     if (segment.inputFileId !== spec.sourceArtifactId)
@@ -234,11 +277,20 @@ export function validateEditSpecSnapshot(value: unknown): EditSpecSnapshot {
       const settings = parseBannerSettings(effect.settings);
       if (!ids.has(settings.material.artifactId))
         return fail(`${field}.settings.material.artifactId`);
-      const expected = resolveBannerInterval(settings.timing, {
-        startMs: segment.sourceStartMs as number,
-        endMs: (segment.sourceStartMs as number) + duration,
-        punchlineMs: settings.punchlineMs,
-      });
+      const expected = resolvePlaybackBannerInterval(
+        settings.timing,
+        {
+          startMs: segment.sourceStartMs as number,
+          endMs: ms(
+            record(map.at(-1), 'editSpec.timeMap').sourceEndMs,
+            'editSpec.timeMap.sourceEndMs',
+          ),
+          punchlineMs: settings.punchlineMs,
+        },
+        duration,
+        speed,
+        insertMap,
+      );
       const interval = record(effect.interval, `${field}.interval`);
       if (
         interval.startMs !== expected.startMs ||

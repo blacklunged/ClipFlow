@@ -1,4 +1,6 @@
 import { EditSpecValidationError } from './edit-spec-error.js';
+import { type InsertMap, projectInsertSpanTime } from './insert-timing.js';
+import { scalePlaybackTimeMs } from './playback.js';
 
 export type BannerTiming =
   | { mode: 'all' }
@@ -52,4 +54,35 @@ export function resolveBannerInterval(
   }
 
   throw new EditSpecValidationError('timing.mode');
+}
+
+export function resolvePlaybackBannerInterval(
+  timing: BannerTiming,
+  scene: { startMs: number; endMs: number; punchlineMs?: number },
+  outputDurationMs: number,
+  speed: number,
+  insertion?: InsertMap,
+): { startMs: number; endMs: number } {
+  if (speed === 1 || timing.mode !== 'beforePunchline') {
+    return resolveBannerInterval(timing, {
+      ...scene,
+      endMs: scene.startMs + outputDurationMs,
+    });
+  }
+  const interval = resolveBannerInterval(timing, scene);
+  const project = (offsetMs: number) => {
+    if (!insertion) return scalePlaybackTimeMs(offsetMs, speed);
+    const sourceMs = scene.startMs + offsetMs;
+    const beforeCut = sourceMs < insertion.cutSourceMs;
+    return projectInsertSpanTime(
+      insertion,
+      insertion.spans[beforeCut ? 0 : 2],
+      sourceMs,
+      speed,
+    );
+  };
+  return {
+    startMs: project(interval.startMs),
+    endMs: project(interval.endMs),
+  };
 }
