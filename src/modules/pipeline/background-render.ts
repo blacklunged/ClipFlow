@@ -20,7 +20,12 @@ import {
   InsertSettingsError,
   parseInsertSettings,
 } from '../clips/composition/insert-settings.js';
+import { EditSpecValidationError } from '../clips/composition/edit-spec-error.js';
 import { layoutBackgroundArtifactId } from '../clips/composition/layout.js';
+import {
+  parseRenderPlayback,
+  parseRenderVideoVariation,
+} from '../clips/composition/playback.js';
 import type { ClipLibrary } from '../clips/library/library.js';
 import {
   RENDER_PROFILES,
@@ -68,6 +73,8 @@ interface BackgroundRenderPayload {
   banner?: BannerSettings;
   insertion?: InsertSettings;
   audioMix?: RenderParameters['audioMix'];
+  playback?: RenderParameters['playback'];
+  videoVariation?: RenderParameters['videoVariation'];
   idempotencyKey: string | null;
   workspaceRunId?: string;
   workspaceRunSceneId?: string;
@@ -172,10 +179,14 @@ function parseRenderPayload(value: unknown): BackgroundRenderPayload {
   let insertion: InsertSettings | undefined;
   let captionStyle: RenderParameters['captionStyle'];
   let audioMix: RenderParameters['audioMix'];
+  let playback: RenderParameters['playback'];
+  let videoVariation: RenderParameters['videoVariation'];
   let framing: RenderParameters['framing'];
   const profile = payload.profile as RenderProfileName;
   let layout: RenderParameters['layout'];
   try {
+    playback = parseRenderPlayback(payload.playback);
+    videoVariation = parseRenderVideoVariation(payload.videoVariation);
     layout = parseRenderLayout(payload.layout, profile);
     if (payload.framing != null) framing = parseFramingMap(payload.framing);
     if (payload.captionStyle != null)
@@ -192,6 +203,7 @@ function parseRenderPayload(value: unknown): BackgroundRenderPayload {
         error instanceof CatalogValidationError ||
         error instanceof BannerSettingsError ||
         error instanceof InsertSettingsError ||
+        error instanceof EditSpecValidationError ||
         error instanceof CaptionFontError ||
         error instanceof FramingMapError ||
         (error instanceof WorkRenderError && error.code === 'INVALID_LAYOUT') ||
@@ -217,6 +229,8 @@ function parseRenderPayload(value: unknown): BackgroundRenderPayload {
     ...(banner ? { banner } : {}),
     ...(insertion ? { insertion } : {}),
     ...(audioMix ? { audioMix } : {}),
+    ...(playback ? { playback } : {}),
+    ...(videoVariation ? { videoVariation } : {}),
     idempotencyKey: payload.idempotencyKey as string | null,
     ...(typeof workspaceRunId === 'string' ? { workspaceRunId } : {}),
     ...(typeof workspaceRunSceneId === 'string' ? { workspaceRunSceneId } : {}),
@@ -446,6 +460,15 @@ export class BackgroundRenderHandler {
                   fontId: request.captionStyle.fontId,
                   fontSize: request.captionStyle.fontSize,
                   wordHighlight: request.captionStyle.wordHighlight,
+                  ...(request.captionStyle.anchorX === undefined
+                    ? {}
+                    : { anchorX: request.captionStyle.anchorX }),
+                  ...(request.captionStyle.anchorY === undefined
+                    ? {}
+                    : { anchorY: request.captionStyle.anchorY }),
+                  ...(request.captionStyle.singleWord
+                    ? { singleWord: true }
+                    : {}),
                   ...(request.captionStyle.singleLine
                     ? { singleLine: true }
                     : {}),
@@ -460,6 +483,10 @@ export class BackgroundRenderHandler {
           ...(request.banner ? { banner: request.banner } : {}),
           ...(request.insertion ? { insertion: request.insertion } : {}),
           ...(request.audioMix ? { audioMix: request.audioMix } : {}),
+          ...(request.playback ? { playback: request.playback } : {}),
+          ...(request.videoVariation
+            ? { videoVariation: request.videoVariation }
+            : {}),
           idempotencyKey,
         },
         context.signal,

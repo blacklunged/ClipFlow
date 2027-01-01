@@ -125,6 +125,8 @@ function settingsPatch(value: unknown): Partial<WorkspacePresetSettings> {
   const allowed = [
     'title',
     'autoRender',
+    'varyVideo',
+    'playback',
     'sceneCount',
     'minDurationMs',
     'maxDurationMs',
@@ -259,6 +261,38 @@ export function workspaceDirectUsesPassThrough(
     layers,
     captions,
   });
+}
+
+function playbackFilters(
+  settings: WorkspacePresetSettings,
+  sceneId: string,
+  renderGeneration: number,
+) {
+  const playback = settings.playback;
+  if (!settings.varyVideo)
+    return playback && (playback.speed !== 1 || playback.pitchSemitones !== 0)
+      ? { playback }
+      : {};
+  // The scene UUID and render generation make the sample stable across retries
+  // of the same queue submission and distinct for a new render.
+  const digest = Buffer.from(
+    hash(['video-variation-v1', sceneId, renderGeneration]),
+    'hex',
+  );
+  const centered = (offset: number) =>
+    digest.readUInt16BE(offset) / 65535 - 0.5;
+  return {
+    ...(playback && (playback.speed !== 1 || playback.pitchSemitones !== 0)
+      ? { playback }
+      : {}),
+    videoVariation: {
+      seed: digest.readUInt32BE(0) >>> 1,
+      brightness: centered(4) * 0.016,
+      contrast: 1 + centered(6) * 0.035,
+      saturation: 1 + centered(8) * 0.055,
+      noise: 2,
+    },
+  };
 }
 
 function parseProbe(
@@ -1234,6 +1268,20 @@ export class WorkspaceRunsService {
           ? { captionStyle: previewCaptionStyle }
           : {}),
         ...previewOptions,
+        ...playbackFilters(
+          override.workspace,
+          scene.id,
+          Math.max(
+            1,
+            scene.renderGeneration +
+              (scene.status === 'completed' &&
+              (request.overrides !== undefined ||
+                startMs !== scene.startMs ||
+                endMs !== scene.endMs)
+                ? 1
+                : 0),
+          ),
+        ),
         idempotencyKey: `workspace-preview-${randomUUID()}`,
       },
       { workspacePreview: true },
@@ -1383,6 +1431,11 @@ export class WorkspaceRunsService {
           ? { captionStyle: renderCaptionStyle }
           : {}),
         ...renderOptions,
+        ...playbackFilters(
+          override.workspace,
+          reservation.id,
+          reservation.renderGeneration,
+        ),
         idempotencyKey: `workspace-render-${hash({
           runId: run.id,
           sceneId: reservation.id,

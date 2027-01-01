@@ -266,7 +266,10 @@ export function renderPresetForcesRender(preset: RenderPreset): boolean {
     preset.renderProfile === PASS_THROUGH_RENDER_PROFILE &&
     preset.layers.length === 0 &&
     (!preset.workspace ||
-      (preset.workspace.layout.zoom === 1 &&
+      (!preset.workspace.varyVideo &&
+        (preset.workspace.playback?.speed ?? 1) === 1 &&
+        (preset.workspace.playback?.pitchSemitones ?? 0) === 0 &&
+        preset.workspace.layout.zoom === 1 &&
         preset.workspace.layout.focusX === 0.5 &&
         preset.workspace.layout.focusY === 0.5 &&
         preset.workspace.layout.kind === 'cover')) &&

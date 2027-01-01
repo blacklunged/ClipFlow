@@ -463,6 +463,14 @@ export function WorkspaceStyleFields({
   if (group === 'Композиция')
     return (
       <>
+        <label>
+          <input
+            type="checkbox"
+            checked={settings.varyVideo ?? false}
+            onChange={(event) => update({ varyVideo: event.target.checked })}
+          />
+          Микрокоррекция цвета и лёгкий шум
+        </label>
         <label htmlFor={`${id}-layout`}>Кадр</label>
         <select
           id={`${id}-layout`}
@@ -789,8 +797,29 @@ export function WorkspaceStyleFields({
   }
   if (group === 'Звук и экспорт') {
     const mix = draft.audioMix ?? defaultAudioMix;
+    const playback = settings.playback ?? { speed: 1, pitchSemitones: 0 };
     return (
       <>
+        <NumberField
+          label="Скорость сцены, ×"
+          min={0.95}
+          max={1.05}
+          step={0.01}
+          value={playback.speed}
+          onChange={(value) =>
+            update({ playback: { ...playback, speed: value ?? 1 } })
+          }
+        />
+        <NumberField
+          label="Высота голоса, полутоны"
+          min={-1}
+          max={1}
+          step={0.1}
+          value={playback.pitchSemitones}
+          onChange={(value) =>
+            update({ playback: { ...playback, pitchSemitones: value ?? 0 } })
+          }
+        />
         <NumberField
           label="Громкость исходной дорожки, дБ"
           min={-60}

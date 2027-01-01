@@ -697,6 +697,7 @@ function ScenePlayer({
   const request = useRef<AbortController | null>(null);
   const [preview, setPreview] = useState<{ url: string; range: string }>();
   const [showStyled, setShowStyled] = useState(false);
+  const [outputDuration, setOutputDuration] = useState<number>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const range = `${scene.startMs}:${scene.endMs}`;
@@ -739,6 +740,7 @@ function ScenePlayer({
         controller.signal,
       );
       if (!controller.signal.aborted) {
+        setOutputDuration(undefined);
         setPreview({ url, range });
         setShowStyled(true);
       }
@@ -774,6 +776,10 @@ function ScenePlayer({
           <video
             className="workspace-source-window"
             src={preview.url}
+            onLoadedMetadata={(event) => {
+              const duration = event.currentTarget.duration;
+              if (Number.isFinite(duration)) setOutputDuration(duration * 1000);
+            }}
             controls
             playsInline
             preload="metadata"
@@ -788,6 +794,13 @@ function ScenePlayer({
             endMs={scene.endMs}
           />
         ))}
+      {showStyled &&
+        preview?.range === range &&
+        outputDuration !== undefined && (
+          <p className="workspace-muted">
+            Длительность с оформлением · {workspaceTime(outputDuration)}
+          </p>
+        )}
       <div className="workspace-actions">
         {preview?.range === range && (
           <button

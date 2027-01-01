@@ -12,11 +12,17 @@ import {
   type LayoutKind,
   validateCompositionLayout,
 } from '../clips/composition/layout.js';
+import {
+  parseRenderPlayback,
+  type RenderPlayback,
+} from '../clips/composition/playback.js';
 import { CatalogValidationError } from './errors.js';
 
 export interface WorkspacePresetSettings {
   title: string;
   autoRender: boolean;
+  varyVideo?: boolean;
+  playback?: RenderPlayback;
   sceneCount: number;
   minDurationMs: number;
   maxDurationMs: number;
@@ -219,6 +225,8 @@ export function parseWorkspacePresetSettings(
   const {
     title,
     autoRender,
+    varyVideo,
+    playback,
     sceneCount,
     minDurationMs,
     maxDurationMs,
@@ -236,6 +244,19 @@ export function parseWorkspacePresetSettings(
   if (typeof title !== 'string' || !title.trim() || title.length > 120)
     return fail('title');
   if (typeof autoRender !== 'boolean') return fail('autoRender');
+  if (varyVideo !== undefined && typeof varyVideo !== 'boolean')
+    return fail('varyVideo');
+  let parsedPlayback: RenderPlayback | undefined;
+  if (playback !== undefined) {
+    try {
+      parsedPlayback = parseRenderPlayback(playback) ?? {
+        speed: 1,
+        pitchSemitones: 0,
+      };
+    } catch {
+      return fail('playback');
+    }
+  }
   const min = integer(minDurationMs, 1000, 180_000, 'minDurationMs');
   const max = integer(maxDurationMs, min, 180_000, 'maxDurationMs');
   if (
@@ -255,6 +276,8 @@ export function parseWorkspacePresetSettings(
   return {
     title: title.trim(),
     autoRender,
+    ...(varyVideo === undefined ? {} : { varyVideo }),
+    ...(parsedPlayback ? { playback: parsedPlayback } : {}),
     sceneCount: integer(sceneCount, 1, 10, 'sceneCount'),
     minDurationMs: min,
     maxDurationMs: max,
