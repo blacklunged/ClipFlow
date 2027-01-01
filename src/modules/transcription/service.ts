@@ -188,6 +188,28 @@ export class TranscriptionService {
     return matches[0];
   }
 
+  async hasUntimedWords(
+    workId: string,
+    actorId: string,
+    transcriptId: string,
+    revision: number,
+    range: CaptionRange,
+  ): Promise<boolean> {
+    const { transcript, trustedWords } = await this.loadInsertCaptionSource(
+      workId,
+      actorId,
+      transcriptId,
+      revision,
+    );
+    const { cues, cueWords } = projectCaptionRangeWithWords(
+      transcript.segments,
+      range,
+      trustedWords,
+      true,
+    );
+    return hasUntimedCaptionCues(cues, cueWords);
+  }
+
   async export(
     workId: string,
     actorId: string,
