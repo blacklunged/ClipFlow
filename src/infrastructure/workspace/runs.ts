@@ -311,7 +311,10 @@ export class WorkspaceRunsService {
       'enqueue'
     >,
     private readonly directClips: Pick<DirectClipService, 'register'>,
-    private readonly transcripts: Pick<TranscriptionService, 'list' | 'export'>,
+    private readonly transcripts: Pick<
+      TranscriptionService,
+      'list' | 'hasUntimedWords'
+    >,
   ) {
     this.repository = new SqlWorkspaceRunRepository(db);
   }
@@ -1225,20 +1228,13 @@ export class WorkspaceRunsService {
     const { captionStyle: previewCaptionStyle, ...previewOptions } = options;
     const untimedCaptionCues =
       previewCaptionStyle?.singleWord && preset.captions.enabled && transcript
-        ? (
-            await this.transcripts.export(
-              detail.run.sourceWorkId,
-              actorId,
-              transcript.transcriptId,
-              'ass',
-              {
-                revision: transcript.revision,
-                startMs,
-                endMs,
-                style: previewCaptionStyle,
-              },
-            )
-          ).untimedCues
+        ? await this.transcripts.hasUntimedWords(
+            detail.run.sourceWorkId,
+            actorId,
+            transcript.transcriptId,
+            transcript.revision,
+            { startMs, endMs },
+          )
         : undefined;
     const accepted = await this.backgroundRenders.enqueue(
       detail.run.sourceWorkId,

@@ -207,20 +207,13 @@ export class WorkspacePresetController {
       const previewId = randomUUID();
       const untimedCaptionCues =
         options.captionStyle?.singleWord && transcript
-          ? (
-              await this.transcripts.export(
-                workId,
-                actorId,
-                transcript.id,
-                'ass',
-                {
-                  revision: transcript.revision,
-                  startMs,
-                  endMs,
-                  style: options.captionStyle,
-                },
-              )
-            ).untimedCues
+          ? await this.transcripts.hasUntimedWords(
+              workId,
+              actorId,
+              transcript.id,
+              transcript.revision,
+              { startMs, endMs },
+            )
           : undefined;
       const accepted = await this.renders.enqueue(
         workId,
