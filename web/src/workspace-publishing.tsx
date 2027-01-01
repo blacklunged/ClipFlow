@@ -291,7 +291,13 @@ function ReviewDetail({
         : null;
   const layout = render.layout as { kind?: string } | undefined;
   const composition = [
-    layout?.kind === 'circle' ? 'Круг' : 'Полный кадр',
+    (
+      {
+        circle: 'Круг',
+        square: 'Квадрат',
+        contain: 'Вписать целиком',
+      } as Record<string, string>
+    )[layout?.kind ?? ''] ?? 'Полный кадр',
     render.banner && 'Баннер',
     render.insertion && 'Мидролл',
     version.snapshot?.captions && 'Субтитры',

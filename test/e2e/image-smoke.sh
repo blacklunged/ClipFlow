@@ -41,10 +41,22 @@ test -n "$api_container"
 test -n "$worker_container"
 test "$(docker inspect --format '{{.Image}}' "$api_container")" = "$(docker inspect --format '{{.Image}}' "$worker_container")"
 
-lato_match="$("${compose[@]}" exec -T api fc-match 'Lato:lang=ru')"
-[[ "$lato_match" == Lato* ]]
-dejavu_match="$("${compose[@]}" exec -T api fc-match 'DejaVu Sans:lang=ru')"
-[[ "$dejavu_match" == *'DejaVu Sans'* ]]
+"${compose[@]}" exec -T worker node --input-type=module - <<'JS'
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { CAPTION_FONT_CATALOG } from './dist/modules/clips/captions/caption-fonts.js';
+import { PinnedCaptionFontVerifier } from './dist/infrastructure/media/pinned-caption-font.js';
+
+const verifier = new PinnedCaptionFontVerifier();
+for (const font of CAPTION_FONT_CATALOG) {
+  await verifier.verify(font.id);
+  const selectedFile = execFileSync('fc-match', [
+    '--format=%{file}',
+    `${font.family}:style=Regular:lang=ru`,
+  ], { encoding: 'utf8' });
+  assert.equal(selectedFile, font.filePath);
+}
+JS
 filters="$("${compose[@]}" exec -T api ffmpeg -hide_banner -filters)"
 grep -Eq ' (ass|subtitles) ' <<< "$filters"
 "${compose[@]}" exec -T api test -x /usr/local/bin/clipyyy

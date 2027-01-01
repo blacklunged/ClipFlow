@@ -10,8 +10,8 @@ import {
 } from '../../modules/clips/render/clip-renderer.js';
 import type { MediaStreamSummary } from '../../modules/sources/media-probe.js';
 import { FfmpegExecutor } from './ffmpeg-executor.js';
-import { buildInsertKeyLayerFilter } from './ffmpeg-insert-key.js';
 import { buildInsertJoinPlan } from './ffmpeg-insert-join.js';
+import { buildInsertKeyLayerFilter } from './ffmpeg-insert-key.js';
 import { FfprobeMediaProbe } from './ffprobe-media-probe.js';
 
 const videoStream: MediaStreamSummary = {
@@ -91,7 +91,7 @@ test('keys only the insert over a frozen base frame and resumes the main video',
       '-f',
       'lavfi',
       '-i',
-      'color=blue:size=64x64:rate=30:duration=2',
+      'color=blue:size=64x64:rate=30:duration=2,drawbox=x=16:y=0:w=2:h=64:color=white:t=fill',
       '-f',
       'lavfi',
       '-i',
@@ -161,6 +161,7 @@ test('keys only the insert over a frozen base frame and resumes the main video',
         streamIndex: insertVideo.index,
         audio: 'source',
         map,
+        freezeBlur: 36,
         chromaKey: {
           rect: { x: 0, y: 420, width: 1080, height: 1080 },
           key: { color: '00ff00', similarity: 0.14, blend: 0 },
@@ -244,6 +245,12 @@ test('keys only the insert over a frozen base frame and resumes the main video',
     const transparentGreen = await pixelAt(executor, outputPath, 75, 20, 160);
     const redArtwork = await pixelAt(executor, outputPath, 75, 180, 320);
     const resumed = await pixelAt(executor, outputPath, 135, 20, 160);
+    const stripe = await pixelAt(executor, outputPath, 30, 94, 160);
+    const blurredStripe = await pixelAt(executor, outputPath, 75, 94, 160);
+    assert.ok(
+      stripe[0] > 170 && blurredStripe[0] < stripe[0] - 50,
+      `only the frozen background loses the sharp stripe: before=${stripe}, during=${blurredStripe}`,
+    );
     assert.ok(
       before[2] > 170 && before[0] < 80,
       `blue before insert: ${before}`,

@@ -39,6 +39,22 @@ export function primaryVideo(probe: NormalizedMediaProbe | undefined) {
   );
 }
 
+export function videoTimelineEndMs(
+  probe: NormalizedMediaProbe | undefined,
+): number | null {
+  const video = primaryVideo(probe);
+  if (!probe || !video) return null;
+  if (video.durationMs == null) return probe.durationMs ?? null;
+  const startOffsetMs = Math.max(
+    0,
+    (video.startTimeMs ?? 0) - (probe.startTimeMs ?? 0),
+  );
+  return Math.min(
+    probe.durationMs ?? Number.MAX_SAFE_INTEGER,
+    startOffsetMs + video.durationMs,
+  );
+}
+
 export function displayVideoGeometry(stream: MediaStreamSummary) {
   const rotation = stream.rotationDegrees ?? 0;
   if (rotation % 90 !== 0 || !stream.width || !stream.height) return undefined;

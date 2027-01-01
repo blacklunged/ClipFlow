@@ -7,6 +7,11 @@ export type MediaCatalogKind = 'source' | 'material';
 export type MaterialRole =
   'background' | 'banner' | 'midroll' | 'audio' | 'other';
 
+export interface MediaChromaKeyInput {
+  artifact: AcceptedObject;
+  link: ArtifactWithLink['link'];
+}
+
 export interface MediaCatalogEntry {
   thumbnailUrl: string;
   artifact: {
@@ -27,6 +32,7 @@ export interface MediaCatalogEntry {
   durationMs: number | null;
   width: number | null;
   height: number | null;
+  chromaKeyColor: string | null;
 }
 
 export interface MediaCatalogQuery {
@@ -84,6 +90,7 @@ function fromRow(row: CatalogRow): MediaCatalogEntry {
   const sizeBytes = Number(row.sizeBytes);
   if (!Number.isSafeInteger(sizeBytes))
     throw new RangeError('artifact size exceeds safe integer');
+  const keyColor = row.metadata.chromaKeyColor;
   return {
     thumbnailUrl: `/api/v1/media/${encodeURIComponent(row.artifactId)}/thumbnail`,
     catalogKind: row.catalogKind,
@@ -93,6 +100,10 @@ function fromRow(row: CatalogRow): MediaCatalogEntry {
     durationMs: row.durationMs,
     width: row.width,
     height: row.height,
+    chromaKeyColor:
+      typeof keyColor === 'string' && /^#[0-9a-f]{6}$/i.test(keyColor)
+        ? keyColor
+        : null,
     artifact: {
       id: row.artifactId,
       sizeBytes,
@@ -143,7 +154,45 @@ const selectCatalog = (sql: Sql) => sql`
 `;
 
 export class MediaCatalogService {
-  constructor(private readonly sql: Sql) {}
+  constructor(
+    private readonly sql: Sql,
+    private readonly chromaKey?: {
+      detect(
+        media: MediaChromaKeyInput,
+        signal: AbortSignal,
+      ): Promise<string | null>;
+    },
+  ) {}
+
+  async detectChromaKey(
+    actorId: string,
+    artifactId: string,
+    retry = false,
+  ): Promise<void> {
+    if (!this.chromaKey) return;
+    const media = await this.getStoredMedia(actorId, artifactId);
+    const role = media?.link.metadata.materialRole;
+    if (
+      !media ||
+      (role !== 'banner' && role !== 'midroll') ||
+      (media.link.role !== 'image' && media.link.role !== 'video') ||
+      (!retry && Object.hasOwn(media.link.metadata, 'chromaKeyColor'))
+    )
+      return;
+    const color = await this.chromaKey
+      .detect(media, AbortSignal.timeout(8000))
+      .catch(() => undefined);
+    if (color === undefined) return;
+    await this.sql`
+      UPDATE work_artifacts wa
+      SET metadata = wa.metadata || jsonb_build_object('chromaKeyColor', ${color}::text)
+      FROM works w
+      WHERE wa.work_id = w.id AND w.owner_id = ${actorId}
+        AND wa.artifact_id = ${artifactId}
+        AND NOT EXISTS (
+          SELECT 1 FROM final_artifact_removals m WHERE m.artifact_id = wa.artifact_id
+        )`;
+  }
 
   async list(input: MediaCatalogQuery): Promise<MediaCatalogEntry[]> {
     const query = input.query?.trim() || null;

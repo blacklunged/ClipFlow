@@ -1,7 +1,20 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { buildInsertMap } from '../composition/insert-timing.js';
-import { projectInsertCaptions } from './insert-projection.js';
+import { firstCaptionGap, projectInsertCaptions } from './insert-projection.js';
+
+test('midroll selection keeps a clear point or advances beyond overlapping captions', () => {
+  const cues = [
+    { startMs: 18_000, endMs: 20_000, text: 'Вторая реплика' },
+    { startMs: 12_000, endMs: 18_000, text: 'Первая реплика' },
+    { startMs: 19_000, endMs: 22_000, text: 'Пересечение' },
+    { startMs: 22_001, endMs: 25_000, text: 'Следующая реплика' },
+  ];
+  assert.equal(firstCaptionGap(cues, 11_000, 30_000), 11_000);
+  assert.equal(firstCaptionGap(cues, 15_000, 30_000), 22_000);
+  assert.equal(firstCaptionGap(cues, 22_000, 30_000), 22_000);
+  assert.equal(firstCaptionGap(cues, 15_000, 22_000), null);
+});
 
 const map = buildInsertMap(
   {

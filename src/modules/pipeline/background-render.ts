@@ -184,7 +184,6 @@ function parseRenderPayload(value: unknown): BackgroundRenderPayload {
     if (payload.banner != null) banner = parseBannerSettings(payload.banner);
     if (payload.insertion != null)
       insertion = parseInsertSettings(payload.insertion);
-    if (banner && insertion) throw new InsertSettingsError('insertion');
     if (payload.audioMix != null)
       audioMix = validateAudioMixSpec(payload.audioMix);
   } catch (error) {
@@ -353,6 +352,7 @@ export class BackgroundRenderService {
       workId,
       actorId,
       body,
+      Boolean(association.workspacePreview || association.workspaceRunSceneId),
     );
     const requestPayload = {
       kind: 'render',

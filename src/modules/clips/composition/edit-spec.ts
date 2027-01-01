@@ -1,13 +1,13 @@
-import { BannerSettingsError, parseBannerSettings } from './banner-settings.js';
-import { resolveBannerInterval } from './banner-timing.js';
-import { EditSpecValidationError } from './edit-spec-error.js';
-import { InsertSettingsError, parseInsertSettings } from './insert-settings.js';
-import { buildInsertMap } from './insert-timing.js';
-import { FramingMapError, parseFramingMap } from './framing.js';
 import {
   CaptionFontError,
   parseResolvedCaptionStyle,
 } from '../captions/caption-fonts.js';
+import { BannerSettingsError, parseBannerSettings } from './banner-settings.js';
+import { resolveBannerInterval } from './banner-timing.js';
+import { EditSpecValidationError } from './edit-spec-error.js';
+import { FramingMapError, parseFramingMap } from './framing.js';
+import { InsertSettingsError, parseInsertSettings } from './insert-settings.js';
+import { buildInsertMap } from './insert-timing.js';
 import {
   type CompositionLayout,
   CompositionLayoutError,
@@ -179,7 +179,7 @@ export function validateEditSpecSnapshot(value: unknown): EditSpecSnapshot {
       }
     }
     if (kind === 'insert') {
-      if (hasInsert || hasBanner || map.length !== 3) return fail(field);
+      if (hasInsert || map.length !== 3) return fail(field);
       hasInsert = true;
       const first = record(map[0], 'editSpec.timeMap.0');
       const last = record(map[2], 'editSpec.timeMap.2');
@@ -225,7 +225,7 @@ export function validateEditSpecSnapshot(value: unknown): EditSpecSnapshot {
       }
     }
     if (kind !== 'banner') continue;
-    if (hasBanner || map.length !== 1) return fail(field);
+    if (hasBanner || (map.length !== 1 && map.length !== 3)) return fail(field);
     hasBanner = true;
     const segment = record(map[0], 'editSpec.timeMap.0');
     if (segment.inputFileId !== spec.sourceArtifactId)
@@ -236,7 +236,7 @@ export function validateEditSpecSnapshot(value: unknown): EditSpecSnapshot {
         return fail(`${field}.settings.material.artifactId`);
       const expected = resolveBannerInterval(settings.timing, {
         startMs: segment.sourceStartMs as number,
-        endMs: segment.sourceEndMs as number,
+        endMs: (segment.sourceStartMs as number) + duration,
         punchlineMs: settings.punchlineMs,
       });
       const interval = record(effect.interval, `${field}.interval`);
@@ -256,6 +256,8 @@ export function validateEditSpecSnapshot(value: unknown): EditSpecSnapshot {
       throw error;
     }
   }
+  if (hasBanner && map.length === 3 && !hasInsert)
+    return fail('editSpec.effects');
   const snapshot = { ...spec };
   if (layout) snapshot.layout = layout;
   return cloneAndFreeze(snapshot) as EditSpecSnapshot;

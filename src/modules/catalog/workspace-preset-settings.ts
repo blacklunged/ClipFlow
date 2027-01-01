@@ -7,7 +7,11 @@ import {
   type BannerRect,
   parseBannerRect,
 } from '../clips/composition/banner-settings.js';
-import { validateCompositionLayout } from '../clips/composition/layout.js';
+import { MAX_INSERT_FREEZE_BLUR } from '../clips/composition/insert-settings.js';
+import {
+  type LayoutKind,
+  validateCompositionLayout,
+} from '../clips/composition/layout.js';
 import { CatalogValidationError } from './errors.js';
 
 export interface WorkspacePresetSettings {
@@ -17,18 +21,25 @@ export interface WorkspacePresetSettings {
   minDurationMs: number;
   maxDurationMs: number;
   layout: {
-    kind: 'cover' | 'circle';
+    kind: LayoutKind;
     centerX: number;
     centerY: number;
     sizeByWidth: number;
     focusX: number;
     focusY: number;
     zoom: number;
+    widthByWidth?: number;
+    heightByHeight?: number;
+    backgroundKind?: 'asset' | 'blur' | 'solid';
+    backgroundColor?: string;
   };
   captionStyle: CaptionStyleSettings | null;
   insertAtMs: number | null;
+  insertKeyColor?: string | null;
+  insertRect?: BannerRect;
+  insertFreezeBlur?: number;
   bannerRect?: BannerRect;
-  bannerKeyColor?: string;
+  bannerKeyColor?: string | null;
 }
 
 export const DEFAULT_WORKSPACE_SETTINGS: WorkspacePresetSettings = {
@@ -81,16 +92,34 @@ function unit(value: unknown, field: string) {
 }
 
 function parseLayout(value: unknown): WorkspacePresetSettings['layout'] {
-  if (!isRecord(value) || (value.kind !== 'cover' && value.kind !== 'circle'))
+  if (
+    !isRecord(value) ||
+    (value.kind !== 'cover' &&
+      value.kind !== 'circle' &&
+      value.kind !== 'square' &&
+      value.kind !== 'contain')
+  )
     return fail('layout.kind');
   const layout = {
-    kind: value.kind,
+    kind: value.kind as LayoutKind,
     centerX: unit(value.centerX, 'centerX'),
     centerY: unit(value.centerY, 'centerY'),
     sizeByWidth: unit(value.sizeByWidth, 'sizeByWidth'),
     focusX: unit(value.focusX, 'focusX'),
     focusY: unit(value.focusY, 'focusY'),
     zoom: typeof value.zoom === 'number' ? value.zoom : fail('layout.zoom'),
+    ...(value.widthByWidth === undefined
+      ? {}
+      : { widthByWidth: unit(value.widthByWidth, 'widthByWidth') }),
+    ...(value.heightByHeight === undefined
+      ? {}
+      : { heightByHeight: unit(value.heightByHeight, 'heightByHeight') }),
+    ...(value.backgroundKind === undefined
+      ? {}
+      : { backgroundKind: value.backgroundKind }),
+    ...(value.backgroundColor === undefined
+      ? {}
+      : { backgroundColor: value.backgroundColor }),
   };
   if (
     Object.keys(value).some((key) => !Object.hasOwn(layout, key)) ||
@@ -99,14 +128,53 @@ function parseLayout(value: unknown): WorkspacePresetSettings['layout'] {
     layout.zoom > 4
   )
     return fail('layout');
-  if (layout.kind === 'circle') {
+  const {
+    kind,
+    widthByWidth,
+    heightByHeight,
+    backgroundKind,
+    backgroundColor,
+    ...geometry
+  } = layout;
+  if (
+    backgroundKind !== undefined &&
+    backgroundKind !== 'asset' &&
+    backgroundKind !== 'blur' &&
+    backgroundKind !== 'solid'
+  )
+    return fail('layout.backgroundKind');
+  if (
+    backgroundColor !== undefined &&
+    (typeof backgroundColor !== 'string' ||
+      !/^#[a-fA-F0-9]{6}$/.test(backgroundColor))
+  )
+    return fail('layout.backgroundColor');
+  if (kind !== 'cover') {
     try {
-      validateCompositionLayout({ ...layout, background: { kind: 'blur' } });
+      validateCompositionLayout(
+        kind === 'contain'
+          ? {
+              kind,
+              centerX: geometry.centerX,
+              centerY: geometry.centerY,
+              widthByWidth: widthByWidth ?? 1,
+              heightByHeight: heightByHeight ?? 1,
+              background: { kind: 'blur' },
+            }
+          : { kind, ...geometry, background: { kind: 'blur' } },
+      );
     } catch {
       return fail('layout');
     }
   }
-  return { ...layout, kind: value.kind };
+  return {
+    ...geometry,
+    kind,
+    ...(widthByWidth === undefined ? {} : { widthByWidth }),
+    ...(heightByHeight === undefined ? {} : { heightByHeight }),
+    ...(backgroundKind === undefined ? {} : { backgroundKind }),
+    ...(backgroundColor === undefined ? {} : { backgroundColor }),
+  };
 }
 
 function parseStyle(value: unknown): CaptionStyleSettings | null {
@@ -127,17 +195,20 @@ function parseStyle(value: unknown): CaptionStyleSettings | null {
   }
 }
 
-function parseRect(value: unknown): BannerRect {
+function parseRect(
+  value: unknown,
+  field: 'bannerRect' | 'insertRect',
+): BannerRect {
   try {
-    const rect = parseBannerRect(value, 'bannerRect');
+    const rect = parseBannerRect(value, field);
     if (
       rect.x + rect.width > BANNER_CANVAS.width ||
       rect.y + rect.height > BANNER_CANVAS.height
     )
-      return fail('bannerRect');
+      return fail(field);
     return rect;
   } catch {
-    return fail('bannerRect');
+    return fail(field);
   }
 }
 
@@ -154,6 +225,9 @@ export function parseWorkspacePresetSettings(
     layout,
     captionStyle,
     insertAtMs,
+    insertKeyColor,
+    insertRect,
+    insertFreezeBlur,
     bannerRect,
     bannerKeyColor,
     ...extra
@@ -166,10 +240,18 @@ export function parseWorkspacePresetSettings(
   const max = integer(maxDurationMs, min, 180_000, 'maxDurationMs');
   if (
     bannerKeyColor !== undefined &&
+    bannerKeyColor !== null &&
     (typeof bannerKeyColor !== 'string' ||
       !/^#[a-fA-F0-9]{6}$/.test(bannerKeyColor))
   )
     return fail('bannerKeyColor');
+  if (
+    insertKeyColor !== undefined &&
+    insertKeyColor !== null &&
+    (typeof insertKeyColor !== 'string' ||
+      !/^#[a-fA-F0-9]{6}$/.test(insertKeyColor))
+  )
+    return fail('insertKeyColor');
   return {
     title: title.trim(),
     autoRender,
@@ -182,7 +264,23 @@ export function parseWorkspacePresetSettings(
       insertAtMs === null
         ? null
         : integer(insertAtMs, 1, 180_000, 'insertAtMs'),
-    ...(bannerRect === undefined ? {} : { bannerRect: parseRect(bannerRect) }),
+    ...(insertKeyColor === undefined ? {} : { insertKeyColor }),
+    ...(insertRect === undefined
+      ? {}
+      : { insertRect: parseRect(insertRect, 'insertRect') }),
+    ...(insertFreezeBlur === undefined
+      ? {}
+      : {
+          insertFreezeBlur: integer(
+            insertFreezeBlur,
+            0,
+            MAX_INSERT_FREEZE_BLUR,
+            'insertFreezeBlur',
+          ),
+        }),
+    ...(bannerRect === undefined
+      ? {}
+      : { bannerRect: parseRect(bannerRect, 'bannerRect') }),
     ...(bannerKeyColor === undefined ? {} : { bannerKeyColor }),
   };
 }

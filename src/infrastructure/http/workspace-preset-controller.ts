@@ -9,6 +9,7 @@ import {
   NotFoundException,
   Post,
   Req,
+  UnprocessableEntityException,
 } from '@nestjs/common';
 import type { Sql } from 'postgres';
 import type { OperatorSession } from '../../modules/access/session.js';
@@ -26,11 +27,13 @@ import {
   validateRenderPresetMaterials,
 } from '../../modules/catalog/render-preset.js';
 import { workspaceRenderOptions } from '../../modules/catalog/workspace-render.js';
+import { InsertSettingsError } from '../../modules/clips/composition/insert-settings.js';
 import type { BackgroundRenderService } from '../../modules/pipeline/background-render.js';
 import type { MediaCatalogService } from '../../modules/sources/media-catalog.js';
 import {
   type NormalizedMediaProbe,
   primaryVideo,
+  videoTimelineEndMs,
 } from '../../modules/sources/media-probe.js';
 import type { TranscriptionService } from '../../modules/transcription/service.js';
 import type { SqlRenderPresetRepository } from '../storage/sql-render-preset-repository.js';
@@ -43,6 +46,7 @@ type MaterialRow = {
   durationMs: number | null;
   mediaType: string | null;
   hasAudio: boolean;
+  probe: NormalizedMediaProbe | null;
 };
 
 @Controller('api/v1/workspace')
@@ -220,6 +224,12 @@ export class WorkspacePresetController {
         { workspacePreview: true },
       );
     } catch (error) {
+      if (error instanceof InsertSettingsError)
+        throw new UnprocessableEntityException({
+          message: error.code,
+          code: error.code,
+          field: error.field,
+        });
       if (error instanceof CatalogError)
         throw new BadRequestException({
           code: error.code,
@@ -239,7 +249,7 @@ export class WorkspacePresetController {
     const materials = refs.length
       ? await this.sql<MaterialRow[]>`
           select distinct on (a.id) a.id as "artifactId", a.sha256,
-                 wa.role as kind, a.media_type as "mediaType",
+                 wa.role as kind, a.media_type as "mediaType", wa.metadata->'probe' as probe,
                  coalesce(wa.metadata->'probe'->'streams' @> '[{"kind":"audio"}]'::jsonb, false) as "hasAudio",
                  case when jsonb_typeof(wa.metadata->'probe'->'durationMs') = 'number'
                    then floor((wa.metadata->'probe'->>'durationMs')::numeric)::int end as "durationMs"
@@ -255,7 +265,12 @@ export class WorkspacePresetController {
     validateRenderPresetMaterials(preset, materials);
     return workspaceRenderOptions(
       preset,
-      new Map(materials.map((row) => [row.artifactId, row])),
+      new Map(
+        materials.map((row) => [
+          row.artifactId,
+          { ...row, videoEndMs: videoTimelineEndMs(row.probe ?? undefined) },
+        ]),
+      ),
       scene,
     );
   }

@@ -73,14 +73,17 @@ RUN apt-get update \
       python3 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=clipyyy /opt/clipyyy /opt/clipyyy
+RUN ln -s /opt/clipyyy/.venv/bin/clipyyy /usr/local/bin/clipyyy \
+    && mkdir -p /data /run/clipflow \
+    && chown node:node /app /data /run/clipflow
 COPY --from=production-dependencies /app/node_modules /app/node_modules
 COPY --from=build /app/dist /app/dist
 COPY --from=build /app/dist-web /app/dist-web
 COPY deploy/clipyyy/transcribe.py deploy/clipyyy/select-scenes.py /app/deploy/clipyyy/
-RUN ln -s /opt/clipyyy/.venv/bin/clipyyy /usr/local/bin/clipyyy \
-    && chmod -R a+rX /opt/clipyyy \
-    && mkdir -p /data /run/clipflow \
-    && chown -R node:node /app /data /run/clipflow
+COPY deploy/fonts/DejaVuSans.ttf /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+COPY deploy/fonts/Lato-Regular.ttf /usr/share/fonts/truetype/lato/Lato-Regular.ttf
+COPY deploy/fonts/*-LICENSE.txt /usr/share/doc/clipflow/fonts/
+RUN fc-cache -f
 USER node
 ARG CLIPFLOW_REVISION=unknown
 ARG CLIPYYY_REVISION=fb45e2b0efc300e8f5a090618dc4f4a3c61016e2

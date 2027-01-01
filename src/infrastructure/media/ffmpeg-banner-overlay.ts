@@ -29,23 +29,21 @@ export function validateBannerLayer(banner: BannerRenderLayer): void {
     y + height > BANNER_CANVAS.height
   )
     throw new Error('INVALID_BANNER: rect');
-  if (banner.video !== undefined) {
-    if (!finiteInteger(banner.video.startMs, 0))
-      throw new Error('INVALID_BANNER: video.startMs');
-    if (!/^[0-9a-f]{6}$/i.test(banner.video.key.color))
-      throw new Error('INVALID_BANNER: video.key.color');
+  if (banner.video && !finiteInteger(banner.video.startMs, 0))
+    throw new Error('INVALID_BANNER: video.startMs');
+  const key = banner.video?.key ?? banner.key;
+  if (key) {
+    const field = banner.video ? 'video.key' : 'key';
+    if (!/^[0-9a-f]{6}$/i.test(key.color))
+      throw new Error(`INVALID_BANNER: ${field}.color`);
     if (
-      !Number.isFinite(banner.video.key.similarity) ||
-      banner.video.key.similarity < 0.01 ||
-      banner.video.key.similarity > 1
+      !Number.isFinite(key.similarity) ||
+      key.similarity < 0.01 ||
+      key.similarity > 1
     )
-      throw new Error('INVALID_BANNER: video.key.similarity');
-    if (
-      !Number.isFinite(banner.video.key.blend) ||
-      banner.video.key.blend < 0 ||
-      banner.video.key.blend > 1
-    )
-      throw new Error('INVALID_BANNER: video.key.blend');
+      throw new Error(`INVALID_BANNER: ${field}.similarity`);
+    if (!Number.isFinite(key.blend) || key.blend < 0 || key.blend > 1)
+      throw new Error(`INVALID_BANNER: ${field}.blend`);
   }
 }
 
@@ -123,14 +121,22 @@ function buildBannerOverlayParts(
   const startSeconds = banner.interval.startMs / 1000;
   const endSeconds = banner.interval.endMs / 1000;
   const subtitleFilter = subtitleFilename ? `,ass=${subtitleFilename}` : '';
+  const visible = `gte(t,${startSeconds})*lt(t,${endSeconds})`;
+  const key = banner.video?.key;
+  const keyFilter = key
+    ? `format=yuv444p,chromakey=0x${key.color}:${key.similarity}:${key.blend}`
+    : 'format=yuva444p';
 
+  const imageKey = banner.key
+    ? `format=rgba,colorkey=0x${banner.key.color}:${banner.key.similarity}:${banner.key.blend},`
+    : '';
   const layerFilter = banner.video
-    ? `[${inputIndex}:${banner.streamIndex}]setpts=PTS-STARTPTS,trim=start=${banner.video.startMs / 1000}:end=${(banner.video.startMs + (banner.interval.endMs - banner.interval.startMs)) / 1000},setpts=PTS-STARTPTS+${startSeconds}/TB,fps=30,scale=iw*sar:ih,setsar=1,format=yuv444p,chromakey=0x${banner.video.key.color}:${banner.video.key.similarity}:${banner.video.key.blend},scale=${width}:${height}:force_original_aspect_ratio=decrease:flags=lanczos,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black@0,format=yuva444p[banner]`
-    : `[${inputIndex}:${banner.streamIndex}]trim=end_frame=1,setpts=PTS-STARTPTS,scale=${width}:${height}:force_original_aspect_ratio=decrease:flags=lanczos,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black@0,format=yuva444p[banner]`;
+    ? `[${inputIndex}:${banner.streamIndex}]setpts=PTS-STARTPTS,trim=start=${banner.video.startMs / 1000}:end=${(banner.video.startMs + (banner.interval.endMs - banner.interval.startMs)) / 1000},setpts=PTS-STARTPTS+${startSeconds}/TB,fps=30,scale=iw*sar:ih,setsar=1,${keyFilter},scale=${width}:${height}:force_original_aspect_ratio=decrease:flags=lanczos,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black@0,format=yuva444p[banner]`
+    : `[${inputIndex}:${banner.streamIndex}]trim=end_frame=1,setpts=PTS-STARTPTS,${imageKey}scale=${width}:${height}:force_original_aspect_ratio=decrease:flags=lanczos,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black@0,format=yuva444p[banner]`;
 
   return [
     baseSource,
     layerFilter,
-    `[base][banner]overlay=x=${x}:y=${y}:format=yuv444:alpha=straight:eval=frame:enable='gte(t,${startSeconds})*lt(t,${endSeconds})':eof_action=repeat:shortest=0,format=yuv420p${subtitleFilter}[v]`,
+    `[base][banner]overlay=x=${x}:y=${y}:format=yuv444:alpha=straight:eval=frame:enable='${visible}':eof_action=repeat:shortest=0,format=yuv420p${subtitleFilter}[v]`,
   ].join(';');
 }

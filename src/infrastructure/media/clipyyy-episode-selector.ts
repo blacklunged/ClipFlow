@@ -7,6 +7,7 @@ import {
 import { getRecipe } from '../../modules/recipes/recipes.js';
 import {
   type ClipCandidate,
+  ECONOMY_CLIP_MODEL,
   PRIMARY_CLIP_MODEL,
 } from '../../modules/sources/clip-production.js';
 import { runBoundedProcess } from '../process/bounded-process.js';
@@ -19,6 +20,7 @@ const providerFailureCodes: Readonly<Record<number, string>> = {
   82: 'EPISODE_PROVIDER_RATE_LIMITED',
   83: 'EPISODE_PROVIDER_HTTP_ERROR',
   84: 'EPISODE_PROVIDER_CONNECTION_FAILED',
+  85: 'EPISODE_PROVIDER_INVALID_RESULT',
 };
 
 export class ClipyyyEpisodeSelector implements EpisodeSceneEngine {
@@ -54,7 +56,10 @@ export class ClipyyyEpisodeSelector implements EpisodeSceneEngine {
             this.env.CLIPFLOW_MODEL_CACHE_DIR ?? './.clipflow/models',
             'blaze_face_short_range.tflite',
           ),
-          model: PRIMARY_CLIP_MODEL,
+          model:
+            input.selectionOptions?.model === 'deepseek'
+              ? ECONOMY_CLIP_MODEL
+              : PRIMARY_CLIP_MODEL,
         }),
         { mode: 0o600 },
       );

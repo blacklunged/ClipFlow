@@ -14,6 +14,9 @@ import {
   Req,
   UnprocessableEntityException,
 } from '@nestjs/common';
+import { InsertSettingsError } from '../../modules/clips/composition/insert-settings.js';
+import { InsertCaptionBoundaryError } from '../../modules/clips/render/work-render.js';
+import { TranscriptionError } from '../../modules/transcription/errors.js';
 import { WorkspaceRunError, type WorkspaceRunsService } from './runs.js';
 
 interface SessionPort {
@@ -21,6 +24,23 @@ interface SessionPort {
 }
 
 function mapWorkspaceError(error: unknown): never {
+  if (error instanceof InsertSettingsError)
+    throw new UnprocessableEntityException({
+      message: error.code,
+      code: error.code,
+      field: error.field,
+    });
+  if (error instanceof InsertCaptionBoundaryError)
+    throw new UnprocessableEntityException({
+      message: error.code,
+      code: error.code,
+      conflict: error.conflict,
+    });
+  if (error instanceof TranscriptionError && error.code === 'CAPTION_TOO_WIDE')
+    throw new UnprocessableEntityException({
+      message: error.code,
+      code: error.code,
+    });
   if (!(error instanceof WorkspaceRunError)) throw error;
   const body = {
     message: error.code,
@@ -111,6 +131,20 @@ export class WorkspaceRunsController {
     }
   }
 
+  @Post(':id/apply-preset')
+  async applyPreset(
+    @Req() request: IncomingMessage,
+    @Param('id') id: string,
+    @Body() body: unknown,
+  ) {
+    const { actorId } = this.session.require(request, true);
+    try {
+      return await this.runs.applyPreset(actorId, id, body);
+    } catch (error) {
+      mapWorkspaceError(error);
+    }
+  }
+
   @Post(':id/previews')
   async preview(
     @Req() request: IncomingMessage,
@@ -124,7 +158,21 @@ export class WorkspaceRunsController {
     if (typeof sceneId !== 'string' || !sceneId.trim())
       throw new BadRequestException('sceneId required');
     try {
-      return await this.runs.previewScene(actorId, id, sceneId);
+      return await this.runs.previewScene(actorId, id, sceneId, body);
+    } catch (error) {
+      mapWorkspaceError(error);
+    }
+  }
+
+  @Post(':id/reselect-scenes')
+  async reselectScenes(
+    @Req() request: IncomingMessage,
+    @Param('id') id: string,
+    @Body() body: unknown,
+  ) {
+    const { actorId } = this.session.require(request, true);
+    try {
+      return await this.runs.reselectScenes(actorId, id, body);
     } catch (error) {
       mapWorkspaceError(error);
     }

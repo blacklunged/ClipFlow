@@ -190,6 +190,7 @@ function makeArtifactLink(
 async function dispatchDirectRun(
   preset: typeof directPreset,
   directError?: DirectClipError,
+  overrides?: WorkspaceRunSceneRow['overrides'],
 ) {
   const scene: WorkspaceRunSceneRow = {
     id: 'scene-direct',
@@ -201,7 +202,7 @@ async function dispatchDirectRun(
     endMs: directDurationMs,
     title: null,
     selected: true,
-    overrides: {},
+    overrides: overrides ?? {},
     status: 'selected',
     renderRunId: null,
     renderGeneration: 0,
@@ -256,7 +257,12 @@ async function dispatchDirectRun(
   const repository = {
     currentScene: scene,
     async detail() {
-      return { run, scenes: [this.currentScene] };
+      return {
+        run,
+        scenes: overrides
+          ? [this.currentScene, { ...scene, id: 'other-scene', overrides: {} }]
+          : [this.currentScene],
+      };
     },
     async beginRender() {
       return {
@@ -324,13 +330,48 @@ async function dispatchDirectRun(
         throw new Error('unexpected direct registration');
       },
     } as never,
+    { list: async () => [] },
   );
   (service as unknown as { repository: typeof repository }).repository =
     repository;
 
-  await service.renderSelected('direct-actor', run.id);
-  return { body: calls[0], directCalls };
+  await service.renderSelected(
+    'direct-actor',
+    run.id,
+    overrides ? [scene.id] : undefined,
+  );
+  return { body: calls[0], directCalls, enqueued: calls.length };
 }
+
+test('rendering a single scene applies its new profile and mix without enqueueing siblings', async () => {
+  const { body, directCalls, enqueued } = await dispatchDirectRun(
+    directPreset,
+    undefined,
+    {
+      renderProfile: 'vertical-1080-v1',
+      captions: { enabled: false, styleId: null },
+      audioMix: {
+        source: {
+          gainDb: -6,
+          normalize: false,
+          levelChanges: [],
+          muteIntervals: [],
+          fades: [],
+        },
+        music: null,
+      },
+    },
+  );
+  assert.equal(directCalls, 0);
+  assert.equal(enqueued, 1);
+  assert.ok(body);
+  assert.equal(body.profile, 'vertical-1080-v1');
+  assert.equal(body.captions, undefined);
+  assert.equal(
+    (body.audioMix as { source: { gainDb: number } }).source.gainDb,
+    -6,
+  );
+});
 
 test('styled direct run with captions, circle background and music dispatches a vertical render', async () => {
   const preset = parseRenderPreset({

@@ -36,9 +36,15 @@ export interface ClipyyyAsrResources {
 
 export interface ClipyyyAsrPort {
   unavailableReason(): Promise<string | null>;
+  withChunkWorkers<T>(
+    remaining: number,
+    signal: AbortSignal,
+    run: (workers: number, threadsPerWorker: number) => Promise<T>,
+  ): Promise<T>;
   transcribe(
     file: string,
     signal: AbortSignal,
+    cpuThreads: number,
   ): Promise<{
     response: unknown;
     resources: ClipyyyAsrResources;

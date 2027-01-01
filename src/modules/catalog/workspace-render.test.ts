@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {
+  normalizeFfprobe,
+  videoTimelineEndMs,
+} from '../sources/media-probe.js';
 import { CatalogValidationError } from './errors.js';
 import {
   createRenderPresetSnapshot,
@@ -23,6 +27,53 @@ const preset: RenderPreset = {
   captions: { enabled: false, styleId: null },
   audioMix: null,
 };
+
+test('a full midroll ends with its video stream when audio runs longer', () => {
+  const probe = normalizeFfprobe({
+    format: { duration: '8.512', start_time: '0' },
+    streams: [
+      { codec_type: 'video', duration: '8.500', start_time: '0' },
+      { codec_type: 'audio', duration: '8.512', start_time: '0' },
+    ],
+  });
+  const layer: RenderPreset['layers'][number] = {
+    role: 'insert',
+    artifactId: 'insert',
+    sha256: digest,
+    startMs: null,
+    endMs: null,
+  };
+  const draft: RenderPreset = {
+    ...preset,
+    layers: [layer],
+    workspace: { ...DEFAULT_WORKSPACE_SETTINGS, insertAtMs: 3000 },
+  };
+  const materials = new Map<string, WorkspaceMaterial>([
+    [
+      'insert',
+      {
+        kind: 'video',
+        durationMs: probe.durationMs,
+        videoEndMs: videoTimelineEndMs(probe),
+        hasAudio: true,
+      },
+    ],
+  ]);
+  const scene = { startMs: 0, endMs: 7000 };
+  assert.equal(
+    workspaceRenderOptions(draft, materials, scene).insertion?.endMs,
+    8500,
+  );
+  assert.throws(
+    () =>
+      workspaceRenderOptions(
+        { ...draft, layers: [{ ...layer, endMs: 8512 }] },
+        materials,
+        scene,
+      ),
+    { field: 'materials.insert' },
+  );
+});
 
 test('workspace settings preserve the legacy snapshot and fingerprint changes', () => {
   const legacy = createRenderPresetSnapshot(parseRenderPreset(preset));
@@ -79,6 +130,26 @@ test('one composition produces the same circular layout and exact insertion poin
   assert.equal(options.insertion?.audio, 'source');
   assert.equal(options.insertion?.startMs, 200);
   assert.equal(options.insertion?.endMs, 900);
+  assert.equal(options.insertion?.fit, 'contain');
+  assert.equal(options.insertion?.freezeBlur, 18);
+  assert.equal(options.insertion?.chromaKey, undefined);
+  const keyed = workspaceRenderOptions(
+    parseRenderPreset({
+      ...draft,
+      workspace: {
+        ...draft.workspace,
+        insertKeyColor: '#da00dd',
+        insertFreezeBlur: 0,
+      },
+    }),
+    materials,
+    scene,
+  );
+  assert.deepEqual(keyed.insertion?.chromaKey, {
+    rect: { x: 0, y: 0, width: 1080, height: 1920 },
+    key: { color: 'da00dd', similarity: 0.2, blend: 0.1 },
+  });
+  assert.equal(keyed.insertion?.freezeBlur, 0);
   assert.throws(
     () =>
       workspaceRenderOptions(draft, materials, {
@@ -96,6 +167,40 @@ test('one composition produces the same circular layout and exact insertion poin
       error instanceof CatalogValidationError &&
       error.field === 'materials.background',
   );
+});
+
+test('video banners convert preset colors to the renderer format', () => {
+  const materials = new Map<string, WorkspaceMaterial>([
+    ['banner', { kind: 'video', durationMs: 2000, sha256: digest }],
+  ]);
+  for (const [bannerKeyColor, expected] of [
+    [undefined, '00ff00'],
+    ['#AB12CD', 'ab12cd'],
+  ] as const) {
+    const draft = parseRenderPreset({
+      ...preset,
+      layers: [
+        {
+          role: 'banner',
+          artifactId: 'banner',
+          sha256: digest,
+          startMs: null,
+          endMs: null,
+        },
+      ],
+      workspace: {
+        ...DEFAULT_WORKSPACE_SETTINGS,
+        title: 'Видеобаннер',
+        ...(bannerKeyColor === undefined ? {} : { bannerKeyColor }),
+      },
+    });
+    const { banner } = workspaceRenderOptions(draft, materials, {
+      startMs: 0,
+      endMs: 5000,
+    });
+    assert.equal(banner?.material.kind, 'video');
+    assert.equal(banner.material.key?.color, expected);
+  }
 });
 
 test('workspace render options pass a digest-pinned audio material mix', () => {

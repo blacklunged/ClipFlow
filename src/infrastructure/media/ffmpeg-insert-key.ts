@@ -1,11 +1,11 @@
 import {
   BANNER_CANVAS,
+  type BannerKey,
   type BannerRect,
 } from '../../modules/clips/composition/banner-settings.js';
-import type { InsertSettings } from '../../modules/clips/composition/insert-settings.js';
 import {
-  rotationFilter,
   type RenderProfile,
+  rotationFilter,
 } from '../../modules/clips/render/clip-renderer.js';
 import type { MediaStreamSummary } from '../../modules/sources/media-probe.js';
 
@@ -32,7 +32,7 @@ function profileRect(rect: BannerRect, profile: RenderProfile): BannerRect {
 }
 
 function validateKey(
-  key: NonNullable<InsertSettings['chromaKey']>,
+  key: { rect: BannerRect; key?: BannerKey },
   profile: RenderProfile,
 ): void {
   const { rect, key: colorKey } = key;
@@ -47,13 +47,14 @@ function validateKey(
   )
     throw new Error('INVALID_INSERTION: chromaKey.rect');
   if (
-    !/^[0-9a-f]{6}$/i.test(colorKey.color) ||
-    !Number.isFinite(colorKey.similarity) ||
-    colorKey.similarity < 0.01 ||
-    colorKey.similarity > 1 ||
-    !Number.isFinite(colorKey.blend) ||
-    colorKey.blend < 0 ||
-    colorKey.blend > 1
+    colorKey &&
+    (!/^[0-9a-f]{6}$/i.test(colorKey.color) ||
+      !Number.isFinite(colorKey.similarity) ||
+      colorKey.similarity < 0.01 ||
+      colorKey.similarity > 1 ||
+      !Number.isFinite(colorKey.blend) ||
+      colorKey.blend < 0 ||
+      colorKey.blend > 1)
   )
     throw new Error('INVALID_INSERTION: chromaKey.key');
   if (
@@ -69,7 +70,7 @@ export function buildInsertKeyLayerFilter(
   inputLabel: string,
   stream: MediaStreamSummary,
   profile: RenderProfile,
-  chromaKey: NonNullable<InsertSettings['chromaKey']>,
+  chromaKey: { rect: BannerRect; key?: BannerKey },
   outputLabel = 'insertKey',
 ): InsertKeyLayerPlan {
   if (!/^[a-zA-Z][a-zA-Z0-9_]*$/.test(inputLabel))
@@ -87,11 +88,14 @@ export function buildInsertKeyLayerFilter(
   validateKey(chromaKey, profile);
 
   const rect = profileRect(chromaKey.rect, profile);
-  const { color, similarity, blend } = chromaKey.key;
+  const key = chromaKey.key;
+  const keyFilter = key
+    ? `,colorkey=0x${key.color}:${key.similarity}:${key.blend}`
+    : '';
   return {
     rect,
     filter: [
-      `[${inputLabel}]scale=iw*sar:ih:flags=lanczos,setsar=1,${rotationFilter(stream.rotationDegrees)},format=rgba,colorkey=0x${color}:${similarity}:${blend}`,
+      `[${inputLabel}]scale=iw*sar:ih:flags=lanczos,setsar=1,${rotationFilter(stream.rotationDegrees)},format=rgba${keyFilter}`,
       `scale=${rect.width}:${rect.height}:force_original_aspect_ratio=decrease:flags=lanczos`,
       `pad=${rect.width}:${rect.height}:(ow-iw)/2:(oh-ih)/2:color=black@0`,
       `format=yuva444p[${outputLabel}]`,

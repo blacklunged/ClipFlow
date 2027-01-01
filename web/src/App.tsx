@@ -411,17 +411,19 @@ function RenderForm({
           return;
         }
       }
+      const key = banner.material.key;
       if (
         banner.material.kind === 'video' &&
         (!Number.isSafeInteger(banner.material.startMs) ||
           banner.material.startMs < 0 ||
-          !/^[0-9a-f]{6}$/i.test(banner.material.key.color) ||
-          banner.material.key.similarity < 0.01 ||
-          !Number.isFinite(banner.material.key.similarity) ||
-          banner.material.key.similarity > 1 ||
-          banner.material.key.blend < 0 ||
-          !Number.isFinite(banner.material.key.blend) ||
-          banner.material.key.blend > 1)
+          (key !== undefined &&
+            (!/^[0-9a-f]{6}$/i.test(key.color) ||
+              key.similarity < 0.01 ||
+              !Number.isFinite(key.similarity) ||
+              key.similarity > 1 ||
+              key.blend < 0 ||
+              !Number.isFinite(key.blend) ||
+              key.blend > 1)))
       ) {
         reportError(
           'Баннер: проверьте абсолютное время видео, цвет и параметры хромакея.',

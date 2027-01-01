@@ -29,7 +29,7 @@ export class WorkspaceRecognitionDispatcher {
     private readonly sql: Sql,
     private readonly recognition: Pick<
       RecognitionScopeService,
-      'execute' | 'getOperation'
+      'execute' | 'getOperation' | 'cancel'
     >,
     private readonly consumer: RecognizedRunConsumer,
   ) {}
@@ -88,11 +88,18 @@ export class WorkspaceRecognitionDispatcher {
         mode: 'full',
         idempotencyKey: `workspace-recognition-${id}-${generation}`,
       });
-      await this.sql`
+      const attached = await this.sql`
         update workspace_runs set recognition_run_id = ${operation.id}, updated_at = now()
         where id = ${id} and status = 'recognizing'
           and recognition_generation = ${generation}
-          and recognition_run_id is null`;
+          and recognition_run_id is null returning id`;
+      if (attached.length === 0) {
+        const [stale] = await this.sql`
+          select id from workspace_runs where id = ${id}
+            and (status = 'stopped' or recognition_generation <> ${generation})`;
+        if (stale)
+          await this.recognition.cancel(sourceWorkId, actorId, operation.id);
+      }
       return;
     }
     const operation = await this.recognition.getOperation(

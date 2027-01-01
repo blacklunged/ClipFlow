@@ -6,6 +6,9 @@ import {
 import { EditSpecValidationError } from './edit-spec-error.js';
 import { buildInsertMap } from './insert-timing.js';
 
+export const DEFAULT_INSERT_FREEZE_BLUR = 18;
+export const MAX_INSERT_FREEZE_BLUR = 48;
+
 export interface InsertSettings {
   artifactId: string;
   startMs: number;
@@ -14,7 +17,10 @@ export interface InsertSettings {
   leadMs: number;
   audio: 'source' | 'silence';
   captions: 'off' | 'source';
+  fit?: 'contain';
   chromaKey?: { rect: BannerRect; key: BannerKey };
+  overlayRect?: BannerRect;
+  freezeBlur?: number;
 }
 
 export class InsertSettingsError extends Error {
@@ -22,6 +28,7 @@ export class InsertSettingsError extends Error {
     readonly field: string,
     readonly code:
       | 'INVALID_INSERTION'
+      | 'INSERT_CAPTION_GAP_NOT_FOUND'
       | 'INSERT_AUDIO_MISSING' = 'INVALID_INSERTION',
   ) {
     super(code);
@@ -56,27 +63,28 @@ function fraction(value: unknown, field: string, min: number): number {
   return value;
 }
 
-function parseChromaKey(
-  value: unknown,
-): NonNullable<InsertSettings['chromaKey']> {
-  const field = 'insertion.chromaKey';
-  const input = object(value, ['rect', 'key'], field);
-  const bounds = object(
-    input.rect,
-    ['x', 'y', 'width', 'height'],
-    `${field}.rect`,
-  );
+function parseOverlayRect(value: unknown, field: string): BannerRect {
+  const bounds = object(value, ['x', 'y', 'width', 'height'], field);
   const rect = {
-    x: integer(bounds.x, `${field}.rect.x`),
-    y: integer(bounds.y, `${field}.rect.y`),
-    width: integer(bounds.width, `${field}.rect.width`, 1),
-    height: integer(bounds.height, `${field}.rect.height`, 1),
+    x: integer(bounds.x, `${field}.x`),
+    y: integer(bounds.y, `${field}.y`),
+    width: integer(bounds.width, `${field}.width`, 1),
+    height: integer(bounds.height, `${field}.height`, 1),
   };
   if (
     rect.x + rect.width > BANNER_CANVAS.width ||
     rect.y + rect.height > BANNER_CANVAS.height
   )
-    throw new InsertSettingsError(`${field}.rect`);
+    throw new InsertSettingsError(field);
+  return rect;
+}
+
+function parseChromaKey(
+  value: unknown,
+): NonNullable<InsertSettings['chromaKey']> {
+  const field = 'insertion.chromaKey';
+  const input = object(value, ['rect', 'key'], field);
+  const rect = parseOverlayRect(input.rect, `${field}.rect`);
   const key = object(
     input.key,
     ['color', 'similarity', 'blend'],
@@ -106,10 +114,13 @@ export function parseInsertSettings(value: unknown): InsertSettings {
       'audio',
       'captions',
       'chromaKey',
+      'fit',
+      'overlayRect',
+      'freezeBlur',
     ],
     'insertion',
   );
-  const { artifactId, audio, captions } = input;
+  const { artifactId, audio, captions, fit, freezeBlur } = input;
   if (
     typeof artifactId !== 'string' ||
     !artifactId.trim() ||
@@ -120,6 +131,14 @@ export function parseInsertSettings(value: unknown): InsertSettings {
     throw new InsertSettingsError('insertion.audio');
   if (captions !== 'off' && captions !== 'source')
     throw new InsertSettingsError('insertion.captions');
+  if (fit !== undefined && fit !== 'contain')
+    throw new InsertSettingsError('insertion.fit');
+  const blur =
+    freezeBlur === undefined
+      ? undefined
+      : integer(freezeBlur, 'insertion.freezeBlur');
+  if (blur !== undefined && blur > MAX_INSERT_FREEZE_BLUR)
+    throw new InsertSettingsError('insertion.freezeBlur');
   return {
     artifactId: artifactId.trim(),
     startMs: integer(input.startMs, 'insertion.startMs'),
@@ -128,6 +147,16 @@ export function parseInsertSettings(value: unknown): InsertSettings {
     leadMs: integer(input.leadMs, 'insertion.leadMs'),
     audio,
     captions,
+    ...(fit === undefined ? {} : { fit }),
+    ...(blur === undefined ? {} : { freezeBlur: blur }),
+    ...(input.overlayRect === undefined
+      ? {}
+      : {
+          overlayRect: parseOverlayRect(
+            input.overlayRect,
+            'insertion.overlayRect',
+          ),
+        }),
     ...(input.chromaKey !== undefined
       ? { chromaKey: parseChromaKey(input.chromaKey) }
       : {}),

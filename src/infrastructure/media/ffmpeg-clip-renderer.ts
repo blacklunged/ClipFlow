@@ -54,7 +54,9 @@ export interface FfmpegRunner {
 
 function backgroundInputIndex(request: RenderRequest): number | undefined {
   if (!request.background) return undefined;
-  return request.banner || request.insertion ? 2 : 1;
+  return (
+    1 + Number(Boolean(request.banner)) + Number(Boolean(request.insertion))
+  );
 }
 
 function backgroundInputArgs(background: BackgroundRenderLayer): string[] {
@@ -188,7 +190,11 @@ export class FfmpegClipRenderer {
     validateRenderRequest(request);
     if (request.banner) {
       validateBannerLayer(request.banner);
-      if (request.banner.interval.endMs > request.endMs - request.startMs)
+      if (
+        request.banner.interval.endMs >
+        (request.insertion?.map.outputDurationMs ??
+          request.endMs - request.startMs)
+      )
         throw new Error('INVALID_BANNER: interval');
     }
     await access(request.inputPath);
@@ -356,7 +362,6 @@ export class FfmpegClipRenderer {
               ...(request.insertion ? ['-threads', '2'] : []),
               '-i',
               resolve(request.inputPath),
-              ...bannerInputArgs,
               ...(request.insertion
                 ? [
                     '-noautorotate',
@@ -366,6 +371,7 @@ export class FfmpegClipRenderer {
                     resolve(request.insertion.inputPath),
                   ]
                 : []),
+              ...bannerInputArgs,
               ...backgroundArgs,
               ...(request.insertion
                 ? ['-filter_threads', '2', '-filter_complex_threads', '2']
@@ -387,9 +393,6 @@ export class FfmpegClipRenderer {
               'yuv420p',
               '-r',
               '30',
-              ...(insertPlan
-                ? ['-frames:v', String(insertPlan.outputFrames)]
-                : []),
               '-c:a',
               'aac',
               '-ar',

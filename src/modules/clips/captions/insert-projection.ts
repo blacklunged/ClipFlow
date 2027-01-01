@@ -23,6 +23,19 @@ export interface InsertCaptionProjection {
   conflicts: InsertCaptionConflict[];
 }
 
+export function firstCaptionGap(
+  cues: readonly TranscriptSegment[],
+  earliestMs: number,
+  endMs: number,
+): number | null {
+  let candidate = earliestMs;
+  for (const cue of [...cues].sort((a, b) => a.startMs - b.startMs)) {
+    if (cue.startMs > candidate) break;
+    if (cue.endMs > candidate && cue.text.trim()) candidate = cue.endMs;
+  }
+  return candidate < endMs ? candidate : null;
+}
+
 function normalizeText(value: string): string {
   return value
     .replace(/\r\n?/g, '\n')

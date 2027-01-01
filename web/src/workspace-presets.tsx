@@ -4,9 +4,14 @@ import {
   DEFAULT_WORKSPACE_SETTINGS,
   type WorkspacePresetSettings,
 } from '../../src/modules/catalog/workspace-preset-settings.js';
+import {
+  DEFAULT_INSERT_FREEZE_BLUR,
+  MAX_INSERT_FREEZE_BLUR,
+} from '../../src/modules/clips/composition/insert-settings.js';
 import type { CaptionStyleSettings, ClipFlowApi } from './api.js';
 import { MaterialPicker } from './workspace-media.js';
 import {
+  getMediaCatalogEntry,
   listMediaCatalog,
   type MediaCatalogEntry,
 } from './workspace-media-api.js';
@@ -47,6 +52,13 @@ const defaultCaptions: CaptionStyleSettings = {
   singleLine: true,
 };
 
+const layoutLabels = {
+  cover: 'Полноэкранный 9:16',
+  contain: 'Вписать целиком',
+  square: 'Квадрат',
+  circle: 'Круг',
+} as const;
+
 export function workspacePresetName(record: WorkspacePresetRecord) {
   return record.snapshot.preset.workspace?.title ?? record.snapshot.id;
 }
@@ -54,7 +66,7 @@ export function workspacePresetName(record: WorkspacePresetRecord) {
 function formatPreset(draft: WorkspacePresetDraft) {
   return [
     recipeLabels[draft.processingPresetId],
-    draft.workspace?.layout.kind === 'circle' ? 'Круг' : 'Полный кадр',
+    layoutLabels[draft.workspace?.layout.kind ?? 'cover'],
     ...(draft.layers.some(({ role }) => role === 'insert') ? ['Мидролл'] : []),
     ...(draft.layers.some(({ role }) => role === 'banner') ? ['Баннер'] : []),
     ...(draft.captions.enabled ? ['Субтитры'] : []),
@@ -221,6 +233,199 @@ function NumberField({
   );
 }
 
+const materialSlots = {
+  background: { title: 'Фон', role: 'background' },
+  banner: { title: 'Баннер', role: 'banner' },
+  midroll: { title: 'Мидролл', role: 'insert' },
+  audio: { title: 'Звук', role: 'audio' },
+} as const;
+type MaterialSlot = keyof typeof materialSlots;
+
+interface PresetFieldsProps {
+  api: ClipFlowApi;
+  csrfToken: string;
+  draft: WorkspacePresetDraft;
+  change: (value: WorkspacePresetDraft) => void;
+  onPick?: (asset: MediaCatalogEntry) => void;
+}
+
+const defaultAudioMix = {
+  source: {
+    gainDb: 0,
+    normalize: false,
+    levelChanges: [],
+    muteIntervals: [],
+    fades: [],
+  },
+  music: null,
+} satisfies NonNullable<WorkspacePresetDraft['audioMix']>;
+
+function PresetMaterialPicker({
+  api,
+  csrfToken,
+  draft,
+  change,
+  onPick,
+  slot,
+}: PresetFieldsProps & { slot: MaterialSlot }) {
+  const role = materialSlots[slot].role;
+  const mix = draft.audioMix ?? defaultAudioMix;
+  const value =
+    role === 'audio'
+      ? mix.music?.artifactId
+      : draft.layers.find((item) => item.role === role)?.artifactId;
+  return (
+    <MaterialPicker
+      api={api}
+      csrfToken={csrfToken}
+      materialRole={slot}
+      value={value ?? null}
+      onChange={(entry) => {
+        if (entry) onPick?.(entry);
+        if (role === 'audio') {
+          change({
+            ...draft,
+            audioMix: {
+              ...mix,
+              music: entry
+                ? {
+                    artifactId: entry.artifact.id,
+                    sha256: entry.artifact.sha256,
+                    offsetMs: 0,
+                    loop: true,
+                    gainDb: -18,
+                    ducking: null,
+                  }
+                : null,
+            },
+          });
+          return;
+        }
+        const settings = draft.workspace ?? DEFAULT_WORKSPACE_SETTINGS;
+        const chosenKey = entry?.chromaKeyColor ?? null;
+        change({
+          ...draft,
+          ...(role === 'background'
+            ? {
+                workspace: {
+                  ...settings,
+                  layout: {
+                    ...settings.layout,
+                    backgroundKind: entry ? 'asset' : 'blur',
+                  },
+                },
+              }
+            : {}),
+          ...(value !== entry?.artifact.id && role === 'insert'
+            ? { workspace: { ...settings, insertKeyColor: chosenKey } }
+            : {}),
+          ...(value !== entry?.artifact.id && role === 'banner'
+            ? { workspace: { ...settings, bannerKeyColor: chosenKey } }
+            : {}),
+          layers: [
+            ...draft.layers.filter((layer) => layer.role !== role),
+            ...(entry ? [entryRef(role, entry)] : []),
+          ],
+        });
+      }}
+    />
+  );
+}
+
+const fullLayerRect = { x: 0, y: 0, width: 1080, height: 1920 };
+
+function LayerPlacement({
+  value,
+  onChange,
+}: {
+  value?: typeof fullLayerRect;
+  onChange: (rect: typeof fullLayerRect) => void;
+}) {
+  const rect = value ?? fullLayerRect;
+  return (
+    <fieldset className="workspace-layer-placement">
+      <legend>Положение и размер, px</legend>
+      <div className="workspace-field-grid">
+        {(
+          [
+            ['x', 'Слева'],
+            ['y', 'Сверху'],
+            ['width', 'Ширина'],
+            ['height', 'Высота'],
+          ] as const
+        ).map(([field, label]) => (
+          <NumberField
+            key={field}
+            label={label}
+            min={field === 'x' || field === 'y' ? 0 : 1}
+            value={rect[field]}
+            onChange={(value) =>
+              onChange({ ...rect, [field]: Math.round(value ?? rect[field]) })
+            }
+          />
+        ))}
+      </div>
+    </fieldset>
+  );
+}
+
+function ChromaKeyField({
+  color,
+  change,
+}: {
+  color?: string | null;
+  change: (color: string | null) => void;
+}) {
+  return (
+    <>
+      <label>
+        <input
+          type="checkbox"
+          checked={Boolean(color)}
+          onChange={(event) => change(event.target.checked ? '#00ff00' : null)}
+        />
+        Включить хромакей
+      </label>
+      {color && (
+        <label>
+          Цвет хромакея
+          <input
+            type="color"
+            value={color}
+            onChange={(event) => change(event.target.value)}
+          />
+          <span>{color.toUpperCase()}</span>
+        </label>
+      )}
+    </>
+  );
+}
+
+function BannerChromaKeyField({
+  artifactId,
+  color,
+  change,
+}: {
+  artifactId: string;
+  color?: string | null;
+  change: (color: string | null) => void;
+}) {
+  const asset = useWorkspaceData((signal) =>
+    color === undefined
+      ? getMediaCatalogEntry(artifactId, signal)
+      : Promise.resolve(undefined),
+  );
+  const defaultColor = asset.data?.artifact.mediaType?.startsWith('video/')
+    ? '#00ff00'
+    : null;
+  return (
+    <ChromaKeyField
+      color={color === undefined ? defaultColor : color}
+      change={change}
+    />
+  );
+}
+
 export function WorkspaceStyleFields({
   api,
   csrfToken,
@@ -228,14 +433,15 @@ export function WorkspaceStyleFields({
   draft,
   change,
   onPick,
-}: {
-  api: ClipFlowApi;
-  csrfToken: string;
-  group: Group;
-  draft: WorkspacePresetDraft;
-  change: (value: WorkspacePresetDraft) => void;
-  onPick?: (asset: MediaCatalogEntry) => void;
-}) {
+  inlineMaterials = true,
+}: PresetFieldsProps & { group: Group; inlineMaterials?: boolean }) {
+  const pickMaterial = (slot: MaterialSlot) =>
+    inlineMaterials ? (
+      <PresetMaterialPicker
+        {...{ api, csrfToken, draft, change, onPick }}
+        slot={slot}
+      />
+    ) : null;
   const settings = draft.workspace ?? DEFAULT_WORKSPACE_SETTINGS;
   const id = useId();
   const layout = settings.layout;
@@ -251,7 +457,8 @@ export function WorkspaceStyleFields({
         ...(value ? [value] : []),
       ],
     });
-  const ad = layer('insert') ?? layer('banner');
+  const backgroundKind =
+    layout.backgroundKind ?? (layer('background') ? 'asset' : 'blur');
 
   if (group === 'Композиция')
     return (
@@ -261,12 +468,19 @@ export function WorkspaceStyleFields({
           id={`${id}-layout`}
           value={layout.kind}
           onChange={(event) => {
-            const kind = event.target.value === 'circle' ? 'circle' : 'cover';
+            const kind = event.target.value as keyof typeof layoutLabels;
             change({
               ...draft,
               renderProfile:
-                kind === 'circle' ? 'vertical-1080-v1' : draft.renderProfile,
-              workspace: { ...settings, layout: { ...layout, kind } },
+                kind !== 'cover' ? 'vertical-1080-v1' : draft.renderProfile,
+              workspace: {
+                ...settings,
+                layout: {
+                  ...layout,
+                  kind,
+                  ...(kind === 'contain' ? { centerX: 0.5, centerY: 0.5 } : {}),
+                },
+              },
               layers:
                 kind === 'cover'
                   ? draft.layers.filter(({ role }) => role !== 'background')
@@ -274,65 +488,112 @@ export function WorkspaceStyleFields({
             });
           }}
         >
-          <option value="cover">Полноэкранный 9:16</option>
-          <option value="circle">Круг</option>
+          {Object.entries(layoutLabels).map(([kind, title]) => (
+            <option key={kind} value={kind}>
+              {title}
+            </option>
+          ))}
         </select>
-        {(
-          [
-            ['focusX', 'Область кадра по горизонтали'],
-            ['focusY', 'Область кадра по вертикали'],
-            ...(layout.kind === 'circle'
-              ? [
-                  ['sizeByWidth', 'Диаметр круга'],
-                  ['centerX', 'Центр круга по горизонтали'],
-                  ['centerY', 'Центр круга по вертикали'],
-                ]
-              : []),
-          ] as const
-        ).map(([key, title]) => {
-          const field = key as
-            | 'focusX'
-            | 'focusY'
-            | 'centerX'
-            | 'centerY'
-            | 'sizeByWidth';
-          return (
-            <NumberField
-              key={field}
-              label={`${title}, %`}
-              value={Math.round(layout[field] * 100)}
-              min={field === 'sizeByWidth' ? 5 : 0}
-              max={100}
-              onChange={(value) =>
-                update({ layout: { ...layout, [field]: (value ?? 0) / 100 } })
-              }
-            />
-          );
-        })}
-        <NumberField
-          label="Масштаб"
-          value={layout.zoom}
-          min={1}
-          max={4}
-          step={0.05}
-          onChange={(value) =>
-            update({ layout: { ...layout, zoom: value ?? 1 } })
-          }
-        />
-        {layout.kind === 'circle' && (
-          <MaterialPicker
-            api={api}
-            csrfToken={csrfToken}
-            materialRole="background"
-            value={layer('background')?.artifactId ?? null}
-            onChange={(entry) => {
-              if (entry) onPick?.(entry);
-              setLayer(
-                'background',
-                entry ? entryRef('background', entry) : undefined,
-              );
-            }}
+        {(layout.kind === 'contain'
+          ? ([
+              ['widthByWidth', 'Ширина окна'],
+              ['heightByHeight', 'Высота окна'],
+            ] as const)
+          : ([
+              ['focusX', 'Область кадра по горизонтали'],
+              ['focusY', 'Область кадра по вертикали'],
+              ...(layout.kind === 'cover'
+                ? []
+                : ([['sizeByWidth', 'Размер окна']] as const)),
+            ] as const)
+        ).map(([field, title]) => (
+          <NumberField
+            key={field}
+            label={`${title}, %`}
+            min={field === 'focusX' || field === 'focusY' ? 0 : 5}
+            max={100}
+            value={Math.round((layout[field] ?? 1) * 100)}
+            onChange={(value) =>
+              update({ layout: { ...layout, [field]: (value ?? 0) / 100 } })
+            }
           />
+        ))}
+        {layout.kind !== 'contain' && (
+          <NumberField
+            label="Масштаб"
+            value={layout.zoom}
+            min={1}
+            max={4}
+            step={0.05}
+            onChange={(value) =>
+              update({ layout: { ...layout, zoom: value ?? 1 } })
+            }
+          />
+        )}
+        {layout.kind !== 'cover' && (
+          <>
+            {(
+              [
+                ['centerX', 'Центр окна по горизонтали'],
+                ['centerY', 'Центр окна по вертикали'],
+              ] as const
+            ).map(([field, title]) => (
+              <NumberField
+                key={field}
+                label={`${title}, %`}
+                value={Math.round(layout[field] * 100)}
+                min={0}
+                max={100}
+                onChange={(value) =>
+                  update({ layout: { ...layout, [field]: (value ?? 0) / 100 } })
+                }
+              />
+            ))}
+            <label>
+              Фон
+              <select
+                value={backgroundKind}
+                onChange={(event) => {
+                  const kind = event.target.value as 'asset' | 'blur' | 'solid';
+                  change({
+                    ...draft,
+                    workspace: {
+                      ...settings,
+                      layout: { ...layout, backgroundKind: kind },
+                    },
+                    layers:
+                      kind === 'asset'
+                        ? draft.layers
+                        : draft.layers.filter(
+                            ({ role }) => role !== 'background',
+                          ),
+                  });
+                }}
+              >
+                <option value="blur">Размытие</option>
+                <option value="solid">Сплошной цвет</option>
+                <option value="asset">Фото или видео</option>
+              </select>
+            </label>
+            {backgroundKind === 'solid' && (
+              <label>
+                Цвет фона
+                <input
+                  type="color"
+                  value={layout.backgroundColor ?? '#000000'}
+                  onChange={(event) =>
+                    update({
+                      layout: {
+                        ...layout,
+                        backgroundColor: event.target.value,
+                      },
+                    })
+                  }
+                />
+              </label>
+            )}
+            {backgroundKind === 'asset' && pickMaterial('background')}
+          </>
         )}
       </>
     );
@@ -409,163 +670,125 @@ export function WorkspaceStyleFields({
   }
   if (group === 'Реклама') {
     const banner = layer('banner');
-    const rect = settings.bannerRect ?? {
-      x: 0,
-      y: 0,
-      width: 1080,
-      height: 1920,
-    };
+    const insertFreezeBlur =
+      settings.insertFreezeBlur ?? DEFAULT_INSERT_FREEZE_BLUR;
     return (
       <>
-        <div>
-          <p>Баннер</p>
-          <MaterialPicker
-            api={api}
-            csrfToken={csrfToken}
-            materialRole="banner"
-            value={banner?.artifactId ?? null}
-            onChange={(entry) => {
-              if (entry) onPick?.(entry);
-              change({
-                ...draft,
-                layers: [
-                  ...draft.layers.filter(
-                    ({ role }) =>
-                      role !== 'banner' && (!entry || role !== 'insert'),
-                  ),
-                  ...(entry ? [entryRef('banner', entry)] : []),
-                ],
-              });
-            }}
-          />
-        </div>
-        <div>
-          <p>Полноэкранная вставка</p>
-          <MaterialPicker
-            api={api}
-            csrfToken={csrfToken}
-            materialRole="midroll"
-            value={layer('insert')?.artifactId ?? null}
-            onChange={(entry) => {
-              if (entry) onPick?.(entry);
-              change({
-                ...draft,
-                layers: [
-                  ...draft.layers.filter(
-                    ({ role }) =>
-                      role !== 'insert' && (!entry || role !== 'banner'),
-                  ),
-                  ...(entry ? [entryRef('insert', entry)] : []),
-                ],
-              });
-            }}
-          />
-        </div>
-        {ad?.role === 'insert' && (
-          <NumberField
-            label="Мидролл после начала сцены, с"
-            value={
-              settings.insertAtMs === null ? null : settings.insertAtMs / 1000
-            }
-            min={0.001}
-            step={0.001}
-            onChange={(value) =>
-              update({
-                insertAtMs: value === null ? null : Math.round(value * 1000),
-              })
-            }
-          />
-        )}
-        {banner && (
-          <>
-            <label>
-              <input
-                type="checkbox"
-                checked={banner.startMs !== null}
-                onChange={(event) =>
-                  setLayer('banner', {
-                    ...banner,
-                    startMs: event.target.checked ? 0 : null,
-                    endMs: event.target.checked ? 5000 : null,
+        <section className="workspace-layer-settings">
+          <h3>Мидролл</h3>
+          {pickMaterial('midroll')}
+          {layer('insert') && (
+            <>
+              <NumberField
+                label="Самое раннее время мидролла, с от начала сцены"
+                value={
+                  settings.insertAtMs === null
+                    ? null
+                    : settings.insertAtMs / 1000
+                }
+                min={0.001}
+                step={0.001}
+                onChange={(value) =>
+                  update({
+                    insertAtMs:
+                      value === null ? null : Math.round(value * 1000),
                   })
                 }
               />
-              Показывать в заданном интервале
-            </label>
-            {banner.startMs !== null && (
-              <div className="workspace-field-grid">
-                <NumberField
-                  label="Начало, с"
-                  min={0}
-                  step={0.001}
-                  value={banner.startMs / 1000}
-                  onChange={(value) =>
-                    setLayer('banner', {
-                      ...banner,
-                      startMs: Math.round((value ?? 0) * 1000),
-                    })
-                  }
-                />
-                <NumberField
-                  label="Конец, с"
-                  min={0.001}
-                  step={0.001}
-                  value={(banner.endMs ?? 0) / 1000}
-                  onChange={(value) =>
-                    setLayer('banner', {
-                      ...banner,
-                      endMs: Math.round((value ?? 0) * 1000),
-                    })
-                  }
-                />
-              </div>
-            )}
-            <div className="workspace-field-grid">
-              {(
-                [
-                  ['x', 'Слева'],
-                  ['y', 'Сверху'],
-                  ['width', 'Ширина'],
-                  ['height', 'Высота'],
-                ] as const
-              ).map(([field, label]) => (
-                <NumberField
-                  key={field}
-                  label={`${label}, px`}
-                  min={field === 'x' || field === 'y' ? 0 : 1}
-                  value={rect[field]}
-                  onChange={(value) =>
-                    update({ bannerRect: { ...rect, [field]: value ?? 0 } })
-                  }
-                />
-              ))}
-            </div>
-            <label>
-              Хромакей видео
-              <input
-                type="color"
-                value={settings.bannerKeyColor ?? '#00ff00'}
-                onChange={(event) =>
-                  update({ bannerKeyColor: event.target.value })
-                }
+              <LayerPlacement
+                value={settings.insertRect}
+                onChange={(insertRect) => update({ insertRect })}
               />
-            </label>
-          </>
-        )}
+              <label>
+                Размытие стоп-кадра
+                <input
+                  type="range"
+                  min={0}
+                  max={MAX_INSERT_FREEZE_BLUR}
+                  step={1}
+                  value={insertFreezeBlur}
+                  onChange={(event) =>
+                    update({
+                      insertFreezeBlur: Number(event.currentTarget.value),
+                    })
+                  }
+                />
+                <output>
+                  {insertFreezeBlur === 0 ? 'Выключено' : insertFreezeBlur}
+                </output>
+              </label>
+              <ChromaKeyField
+                color={settings.insertKeyColor}
+                change={(insertKeyColor) => update({ insertKeyColor })}
+              />
+            </>
+          )}
+        </section>
+        <section className="workspace-layer-settings">
+          <h3>Баннер</h3>
+          {pickMaterial('banner')}
+          {banner && (
+            <>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={banner.startMs !== null}
+                  onChange={(event) =>
+                    setLayer('banner', {
+                      ...banner,
+                      startMs: event.target.checked ? 0 : null,
+                      endMs: event.target.checked ? 5000 : null,
+                    })
+                  }
+                />
+                Показывать в заданном интервале готового клипа
+              </label>
+              {banner.startMs !== null && (
+                <div className="workspace-field-grid">
+                  <NumberField
+                    label="Начало, с"
+                    min={0}
+                    step={0.001}
+                    value={banner.startMs / 1000}
+                    onChange={(value) =>
+                      setLayer('banner', {
+                        ...banner,
+                        startMs: Math.round((value ?? 0) * 1000),
+                      })
+                    }
+                  />
+                  <NumberField
+                    label="Конец, с"
+                    min={0.001}
+                    step={0.001}
+                    value={(banner.endMs ?? 0) / 1000}
+                    onChange={(value) =>
+                      setLayer('banner', {
+                        ...banner,
+                        endMs: Math.round((value ?? 0) * 1000),
+                      })
+                    }
+                  />
+                </div>
+              )}
+              <LayerPlacement
+                value={settings.bannerRect}
+                onChange={(bannerRect) => update({ bannerRect })}
+              />
+              <BannerChromaKeyField
+                key={banner.artifactId}
+                artifactId={banner.artifactId}
+                color={settings.bannerKeyColor}
+                change={(bannerKeyColor) => update({ bannerKeyColor })}
+              />
+            </>
+          )}
+        </section>
       </>
     );
   }
   if (group === 'Звук и экспорт') {
-    const mix = draft.audioMix ?? {
-      source: {
-        gainDb: 0,
-        normalize: false,
-        levelChanges: [],
-        muteIntervals: [],
-        fades: [],
-      },
-      music: null,
-    };
+    const mix = draft.audioMix ?? defaultAudioMix;
     return (
       <>
         <NumberField
@@ -600,32 +823,7 @@ export function WorkspaceStyleFields({
           />
           Нормализовать исходную дорожку
         </label>
-        <p>Дополнительная дорожка</p>
-        <MaterialPicker
-          api={api}
-          csrfToken={csrfToken}
-          materialRole="audio"
-          value={mix.music?.artifactId ?? null}
-          onChange={(asset) => {
-            if (asset) onPick?.(asset);
-            change({
-              ...draft,
-              audioMix: {
-                ...mix,
-                music: asset
-                  ? {
-                      artifactId: asset.artifact.id,
-                      sha256: asset.artifact.sha256,
-                      offsetMs: 0,
-                      loop: true,
-                      gainDb: -18,
-                      ducking: null,
-                    }
-                  : null,
-              },
-            });
-          }}
-        />
+        {pickMaterial('audio')}
         {mix.music && (
           <NumberField
             label="Громкость дополнительной дорожки, дБ"
@@ -674,7 +872,8 @@ function missingSettings(draft: WorkspacePresetDraft): string {
   const settings = draft.workspace ?? DEFAULT_WORKSPACE_SETTINGS;
   if (!settings.title.trim()) return 'Введите название.';
   if (
-    settings.layout.kind === 'circle' &&
+    settings.layout.kind !== 'cover' &&
+    settings.layout.backgroundKind === 'asset' &&
     !draft.layers.some(({ role }) => role === 'background')
   )
     return 'Выберите материал для фона.';
@@ -709,10 +908,13 @@ function PresetEditor({
   const [initial] = useState(() => defaultDraft(record, copy));
   const [draft, setDraft] = useState(initial);
   const [group, setGroup] = useState<Group>('Обработка');
+  const [materialSlot, setMaterialSlot] = useState<MaterialSlot>('background');
   const [mobilePreview, setMobilePreview] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [pick, setPick] = useState<Record<string, MediaCatalogEntry>>({});
+  const rememberMaterial = (entry: MediaCatalogEntry) =>
+    setPick((current) => ({ ...current, [entry.artifact.id]: entry }));
   const dirty = JSON.stringify(initial) !== JSON.stringify(draft);
   const settings = draft.workspace ?? DEFAULT_WORKSPACE_SETTINGS;
   const problem = missingSettings(draft);
@@ -813,7 +1015,12 @@ function PresetEditor({
               key={item}
               type="button"
               aria-pressed={group === item}
-              onClick={() => setGroup(item)}
+              onClick={() => {
+                setGroup(item);
+                if (item === 'Композиция') setMaterialSlot('background');
+                if (item === 'Реклама') setMaterialSlot('banner');
+                if (item === 'Звук и экспорт') setMaterialSlot('audio');
+              }}
             >
               {item}
             </button>
@@ -929,12 +1136,7 @@ function PresetEditor({
               group={group}
               draft={draft}
               change={setDraft}
-              onPick={(entry) =>
-                setPick((current) => ({
-                  ...current,
-                  [entry.artifact.id]: entry,
-                }))
-              }
+              inlineMaterials={false}
             />
           )}
           {record && !copy && (
@@ -954,6 +1156,29 @@ function PresetEditor({
               </ul>
             </details>
           )}
+        </section>
+        <section className="workspace-panel workspace-editor-materials">
+          <h2>Материалы</h2>
+          <fieldset className="workspace-material-tabs">
+            <legend className="visually-hidden">Тип материала</legend>
+            {(Object.keys(materialSlots) as MaterialSlot[]).map((slot) => (
+              <button
+                type="button"
+                key={slot}
+                aria-pressed={materialSlot === slot}
+                onClick={() => setMaterialSlot(slot)}
+              >
+                {materialSlots[slot].title}
+              </button>
+            ))}
+          </fieldset>
+          <PresetMaterialPicker
+            key={materialSlot}
+            {...{ api, csrfToken, draft }}
+            change={setDraft}
+            onPick={rememberMaterial}
+            slot={materialSlot}
+          />
         </section>
         <PresetPreview
           api={api}
@@ -1013,9 +1238,8 @@ function PresetPreview({
   const backgroundId = draft.layers.find(
     ({ role }) => role === 'background',
   )?.artifactId;
-  const ad = draft.layers.find(
-    ({ role }) => role === 'insert' || role === 'banner',
-  );
+  const banner = draft.layers.find(({ role }) => role === 'banner');
+  const insert = draft.layers.find(({ role }) => role === 'insert');
   const assets = {
     ...Object.fromEntries(
       (materials.data ?? []).map((entry) => [entry.artifact.id, entry]),
@@ -1025,19 +1249,21 @@ function PresetPreview({
   const background = backgroundId
     ? assets[backgroundId]?.thumbnailUrl
     : undefined;
-  const adImage = ad ? assets[ad.artifactId]?.thumbnailUrl : undefined;
+  const adImage = banner ? assets[banner.artifactId]?.thumbnailUrl : undefined;
   const fingerprint = JSON.stringify({ draft, sourceId, start, end });
   const current = result?.fingerprint === fingerprint;
   const layout = settings.layout;
   const posterStyles: CSSProperties | undefined =
-    layout.kind === 'circle'
+    layout.kind !== 'cover'
       ? {
           left: `${layout.centerX * 100}%`,
           top: `${layout.centerY * 100}%`,
-          width: `${layout.sizeByWidth * 100}%`,
-          borderRadius: '50%',
+          width: `${(layout.kind === 'contain' ? (layout.widthByWidth ?? 1) : layout.sizeByWidth) * 100}%`,
+          borderRadius: layout.kind === 'circle' ? '50%' : '0',
           transform: 'translate(-50%, -50%)',
-          aspectRatio: '1',
+          ...(layout.kind === 'contain'
+            ? { height: `${(layout.heightByHeight ?? 1) * 100}%` }
+            : { aspectRatio: '1' }),
         }
       : undefined;
 
@@ -1063,26 +1289,43 @@ function PresetPreview({
   return (
     <section className="workspace-panel workspace-preview-panel">
       <h2>Предпросмотр</h2>
-      <div className="workspace-preview-frame">
+      <div
+        className="workspace-preview-frame"
+        style={
+          layout.backgroundKind === 'solid'
+            ? { backgroundColor: layout.backgroundColor ?? '#000000' }
+            : undefined
+        }
+      >
         {result && current ? (
           <video src={result.url} controls playsInline preload="metadata">
             <track kind="captions" />
           </video>
         ) : (
           <>
-            {background && (
-              <img
-                className="workspace-preview-background"
-                src={background}
-                alt=""
-              />
-            )}
+            {layout.kind !== 'cover' &&
+              (background ??
+                (layout.backgroundKind !== 'solid'
+                  ? source?.thumbnailUrl
+                  : undefined)) && (
+                <img
+                  className="workspace-preview-background"
+                  src={background ?? source?.thumbnailUrl}
+                  style={
+                    background
+                      ? undefined
+                      : { filter: 'blur(16px)', transform: 'scale(1.1)' }
+                  }
+                  alt=""
+                />
+              )}
             <div className="workspace-preview-window" style={posterStyles}>
               {source?.thumbnailUrl ? (
                 <img
                   src={source.thumbnailUrl}
                   alt=""
                   style={{
+                    objectFit: layout.kind === 'contain' ? 'contain' : 'cover',
                     objectPosition: `${layout.focusX * 100}% ${layout.focusY * 100}%`,
                     transform: `scale(${layout.zoom})`,
                   }}
@@ -1091,7 +1334,7 @@ function PresetPreview({
                 <WorkspaceIcon name="play" />
               )}
             </div>
-            {ad?.role === 'banner' && adImage && (
+            {banner && adImage && (
               <img
                 className="workspace-preview-banner"
                 src={adImage}
@@ -1133,7 +1376,7 @@ function PresetPreview({
           </>
         )}
       </div>
-      {ad?.role === 'insert' && settings.insertAtMs !== null && (
+      {insert && settings.insertAtMs !== null && (
         <p className="workspace-preview-note">
           Мидролл · {workspaceTime(settings.insertAtMs)}
         </p>

@@ -1,12 +1,16 @@
 import { type FormEvent, useEffect, useRef, useState } from 'react';
+import {
+  EPISODE_SELECTION_MODELS,
+  type EpisodeSelectionModel,
+  isEpisodeSelectionModel,
+  MAX_EPISODE_SELECTION_CRITERIA_LENGTH,
+} from '../../src/contracts/episode-selection.js';
 import { DEFAULT_WORKSPACE_SETTINGS } from '../../src/modules/catalog/workspace-preset-settings.js';
 import type { ClipFlowApi } from './api.js';
-import {
-  listMediaCatalog,
-  type MediaCatalogEntry,
-} from './workspace-media-api.js';
+import { listMediaCatalog } from './workspace-media-api.js';
 import {
   listWorkspacePresets,
+  presetKey,
   recipeLabels,
   type WorkspacePresetDraft,
 } from './workspace-preset-api.js';
@@ -20,14 +24,20 @@ import {
   listWorkspaceRuns,
   previewWorkspaceScene,
   renderWorkspaceScenes,
+  reselectWorkspaceScenes,
   retryWorkspaceOperation,
   saveWorkspaceScenes,
+  stopWorkspaceRun,
   type WorkspaceRunDetail,
-  type WorkspaceRunOverrides,
   type WorkspaceRunScene,
   type WorkspaceRunStatus,
+  type WorkspaceRunSummary,
+  type WorkspaceSceneOverrides,
 } from './workspace-runs-api.js';
 import {
+  captionTooWideMessage,
+  insertCaptionBoundaryMessage,
+  insertCaptionGapMessage,
   useWorkspaceData,
   WorkspaceFeedback,
   WorkspaceHeading,
@@ -80,6 +90,33 @@ function RunStatus({ status }: { status: WorkspaceRunStatus }) {
 }
 
 const runUrl = (id: string) => `/queue/${encodeURIComponent(id)}`;
+
+function RunTiming({
+  progress,
+}: {
+  progress: NonNullable<WorkspaceRunSummary['progress']>;
+}) {
+  const [offsetMs, setOffsetMs] = useState(0);
+  useEffect(() => {
+    const received = performance.now();
+    setOffsetMs(0);
+    const timer = setInterval(
+      () => setOffsetMs(performance.now() - received),
+      1000,
+    );
+    return () => clearInterval(timer);
+  }, [progress]);
+  const remaining =
+    progress.remainingMs === null ? 0 : progress.remainingMs - offsetMs;
+  return (
+    <span className="workspace-muted">
+      Прошло {workspaceTime(progress.elapsedMs + offsetMs)} · До конца этапа{' '}
+      {remaining > 0
+        ? `≈ ${workspaceTime(Math.ceil(remaining / 1000) * 1000)}`
+        : 'оценка уточняется'}
+    </span>
+  );
+}
 
 function QueueList({ api }: { api: ClipFlowApi }) {
   const sourceArtifactId = new URLSearchParams(location.search).get(
@@ -141,6 +178,7 @@ function QueueList({ api }: { api: ClipFlowApi }) {
                 <p className="workspace-muted">
                   {run.presetName} · v{run.presetVersion}
                 </p>
+                {run.progress && <RunTiming progress={run.progress} />}
               </div>
               <RunStatus status={run.status} />
               <time dateTime={run.createdAt}>
@@ -166,7 +204,7 @@ function QueueList({ api }: { api: ClipFlowApi }) {
   );
 }
 
-type StyleGroup = 'Композиция' | 'Субтитры' | 'Реклама';
+type StyleGroup = 'Композиция' | 'Субтитры' | 'Реклама' | 'Звук и экспорт';
 
 function NewRun({ api, csrfToken }: { api: ClipFlowApi; csrfToken: string }) {
   const query = new URLSearchParams(window.location.search);
@@ -183,6 +221,9 @@ function NewRun({ api, csrfToken }: { api: ClipFlowApi; csrfToken: string }) {
   });
   const [launched, setLaunched] = useState<Record<string, string>>({});
   const [presetIndex, setPresetIndex] = useState('');
+  const [selectionModel, setSelectionModel] =
+    useState<EpisodeSelectionModel>('kimi');
+  const [selectionCriteria, setSelectionCriteria] = useState('');
   const [draft, setDraft] = useState<WorkspacePresetDraft>();
   const [style, setStyle] = useState<StyleGroup>('Композиция');
   const [busy, setBusy] = useState(false);
@@ -231,6 +272,14 @@ function NewRun({ api, csrfToken }: { api: ClipFlowApi; csrfToken: string }) {
           settings,
           layers: draft.layers,
           captions: draft.captions,
+          ...(mode === 'episode'
+            ? {
+                selectionOptions: {
+                  model: selectionModel,
+                  criteria: selectionCriteria.trim(),
+                },
+              }
+            : {}),
         });
         lastId = response.run.id;
         setLaunched((items) => ({
@@ -328,6 +377,37 @@ function NewRun({ api, csrfToken }: { api: ClipFlowApi; csrfToken: string }) {
               </p>
               {mode === 'episode' && (
                 <>
+                  <label>
+                    Модель отбора сцен
+                    <select
+                      value={selectionModel}
+                      onChange={(event) => {
+                        const value = event.target.value;
+                        if (isEpisodeSelectionModel(value))
+                          setSelectionModel(value);
+                      }}
+                    >
+                      {Object.entries(EPISODE_SELECTION_MODELS).map(
+                        ([id, name]) => (
+                          <option key={id} value={id}>
+                            {name}
+                          </option>
+                        ),
+                      )}
+                    </select>
+                  </label>
+                  <label>
+                    Что искать в выпуске
+                    <textarea
+                      rows={4}
+                      maxLength={MAX_EPISODE_SELECTION_CRITERIA_LENGTH}
+                      placeholder="Например: ищи неловкие диалоги и неожиданные ответы. Пропускай длинные объяснения и ссоры без развязки."
+                      value={selectionCriteria}
+                      onChange={(event) =>
+                        setSelectionCriteria(event.target.value)
+                      }
+                    />
+                  </label>
                   <div className="workspace-field-grid">
                     <label>
                       Число сцен
@@ -446,83 +526,132 @@ function StyleTabs({
 }) {
   return (
     <div className="workspace-controls">
-      {(['Композиция', 'Субтитры', 'Реклама'] as const).map((group) => (
-        <button
-          type="button"
-          key={group}
-          aria-pressed={value === group}
-          onClick={() => change(group)}
-        >
-          {group}
-        </button>
-      ))}
-    </div>
-  );
-}
-
-type ScenePatch = Partial<
-  Pick<WorkspaceRunScene, 'selected' | 'startMs' | 'endMs' | 'overrides'>
->;
-
-function SceneThumbnail({
-  api,
-  csrfToken,
-  source,
-  startMs,
-}: {
-  api: ClipFlowApi;
-  csrfToken: string;
-  source: MediaCatalogEntry;
-  startMs: number;
-}) {
-  const root = useRef<HTMLDivElement>(null);
-  const [data, setData] = useState<{ url: string; time: number }>();
-  const url = data?.time === startMs ? data.url : undefined;
-  useEffect(() => {
-    const node = root.current;
-    if (!node || !Number.isSafeInteger(startMs) || startMs < 0) return;
-    const controller = new AbortController();
-    const observer = new IntersectionObserver(
-      (records) => {
-        if (!records.some(({ isIntersecting }) => isIntersecting)) return;
-        observer.disconnect();
-        void api
-          .createPreviewThumbnails(
-            source.link.workId,
-            {
-              sourceArtifactId: source.artifact.id,
-              positionsMs: [startMs],
-            },
-            csrfToken,
-            controller.signal,
-          )
-          .then(([entry]) => {
-            if (entry && !controller.signal.aborted)
-              setData({ url: entry.contentUrl, time: startMs });
-          })
-          .catch(() => undefined);
-      },
-      { rootMargin: '80px' },
-    );
-    observer.observe(node);
-    return () => {
-      observer.disconnect();
-      controller.abort();
-    };
-  }, [api, csrfToken, source.artifact.id, source.link.workId, startMs]);
-  return (
-    <div className="workspace-poster" ref={root}>
-      {url ? (
-        <img alt="" loading="lazy" src={url} />
-      ) : (
-        <WorkspaceIcon name="play" />
+      {(['Композиция', 'Субтитры', 'Реклама', 'Звук и экспорт'] as const).map(
+        (group) => (
+          <button
+            type="button"
+            key={group}
+            aria-pressed={value === group}
+            onClick={() => change(group)}
+          >
+            {group}
+          </button>
+        ),
       )}
     </div>
   );
 }
 
+type ScenePatch = Partial<Pick<WorkspaceRunScene, 'startMs' | 'endMs'>>;
+
+interface SceneStyleEdit {
+  before: WorkspacePresetDraft;
+  after: WorkspacePresetDraft;
+  replace: boolean;
+}
+
+function editableScene({ status }: WorkspaceRunScene) {
+  return status !== 'rendering' && status !== 'queued';
+}
+
+function sceneStyleDraft(
+  base: WorkspacePresetDraft,
+  overrides?: WorkspaceSceneOverrides,
+): WorkspacePresetDraft {
+  return {
+    ...base,
+    workspace: {
+      ...(base.workspace ?? DEFAULT_WORKSPACE_SETTINGS),
+      ...overrides?.settings,
+    },
+    layers: overrides?.layers ?? base.layers,
+    captions: overrides?.captions ?? base.captions,
+    audioMix:
+      overrides?.audioMix === undefined ? base.audioMix : overrides.audioMix,
+    renderProfile: overrides?.renderProfile ?? base.renderProfile,
+  };
+}
+
+function styleOverrides(draft: WorkspacePresetDraft): WorkspaceSceneOverrides {
+  return {
+    settings: draft.workspace ?? DEFAULT_WORKSPACE_SETTINGS,
+    layers: draft.layers,
+    captions: draft.captions,
+    audioMix: draft.audioMix,
+    renderProfile: draft.renderProfile,
+  };
+}
+
+function mergeStyleChange<T>(before: T, after: T, current: T): T {
+  if (JSON.stringify(before) === JSON.stringify(after)) return current;
+  const isFields = (value: unknown): value is Record<string, unknown> =>
+    Boolean(value && typeof value === 'object' && !Array.isArray(value));
+  if (!isFields(before) || !isFields(after) || !isFields(current)) return after;
+  return Object.fromEntries(
+    [
+      ...new Set([
+        ...Object.keys(current),
+        ...Object.keys(before),
+        ...Object.keys(after),
+      ]),
+    ]
+      .map((key) => [
+        key,
+        mergeStyleChange(before[key], after[key], current[key]),
+      ])
+      .filter(([, value]) => value !== undefined),
+  ) as T;
+}
+
+function applySceneStyleEdit(
+  edit: SceneStyleEdit,
+  target: WorkspacePresetDraft,
+): WorkspacePresetDraft {
+  if (edit.replace) return edit.after;
+  const { before, after } = edit;
+  const updatedRoles = new Set(
+    [...before.layers, ...after.layers]
+      .map(({ role }) => role)
+      .filter(
+        (role) =>
+          JSON.stringify(before.layers.find((layer) => layer.role === role)) !==
+          JSON.stringify(after.layers.find((layer) => layer.role === role)),
+      ),
+  );
+  return {
+    ...target,
+    workspace: mergeStyleChange(
+      before.workspace,
+      after.workspace,
+      target.workspace,
+    ),
+    layers: [
+      ...target.layers.filter(({ role }) => !updatedRoles.has(role)),
+      ...after.layers.filter(({ role }) => updatedRoles.has(role)),
+    ],
+    captions: mergeStyleChange(
+      before.captions,
+      after.captions,
+      target.captions,
+    ),
+    audioMix: mergeStyleChange(
+      before.audioMix,
+      after.audioMix,
+      target.audioMix,
+    ),
+    renderProfile: mergeStyleChange(
+      before.renderProfile,
+      after.renderProfile,
+      target.renderProfile,
+    ),
+  };
+}
+
 function operationError(code: string) {
   const labels: Record<string, string> = {
+    CAPTION_INSERT_BOUNDARY: insertCaptionBoundaryMessage,
+    INSERT_CAPTION_GAP_NOT_FOUND: insertCaptionGapMessage,
+    CAPTION_TOO_WIDE: captionTooWideMessage,
     'CATALOG_INVALID_INPUT: workspace.insertAtMs':
       'Точка мидролла должна находиться внутри сцены.',
     DISK_SPACE_INSUFFICIENT:
@@ -534,6 +663,8 @@ function operationError(code: string) {
     EPISODE_PROVIDER_ACCESS_DENIED:
       'Провайдер отклонил доступ к модели отбора.',
     EPISODE_PROVIDER_CONNECTION_FAILED: 'Нет связи с провайдером отбора.',
+    EPISODE_PROVIDER_INVALID_RESULT:
+      'Модель вернула ответ в неподдерживаемом формате. Повторите отбор сцен.',
     EPISODE_MODEL_UNAVAILABLE: 'Модель отбора недоступна.',
     WORKSPACE_RECOGNITION_EMPTY: 'Речь для разметки не найдена.',
   };
@@ -543,79 +674,137 @@ function operationError(code: string) {
 function ScenePlayer({
   api,
   csrfToken,
-  source,
+  runId,
+  sourceArtifactId,
   scene,
-  preview,
-  previewBusy,
-  onPreview,
+  overrides,
   onChange,
+  onSave,
+  onClose,
 }: {
   api: ClipFlowApi;
   csrfToken: string;
-  source?: MediaCatalogEntry;
+  runId: string;
+  sourceArtifactId: string;
   scene: WorkspaceRunScene;
-  preview?: string;
-  previewBusy: boolean;
-  onPreview: () => void;
+  overrides?: WorkspaceRunScene['overrides'];
   onChange: (change: ScenePatch) => void;
+  onSave?: () => Promise<void>;
+  onClose: () => void;
 }) {
-  const [raw, setRaw] = useState<{
-    url: string;
-    startMs: number;
-    endMs: number;
-  }>();
+  const dialog = useRef<HTMLDialogElement>(null);
+  const closeButton = useRef<HTMLButtonElement>(null);
+  const request = useRef<AbortController | null>(null);
+  const [preview, setPreview] = useState<{ url: string; range: string }>();
+  const [showStyled, setShowStyled] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const selectedRaw =
-    raw?.startMs === scene.startMs && raw.endMs === scene.endMs
-      ? raw.url
-      : undefined;
-  async function showSource() {
-    if (!source) return;
+  const range = `${scene.startMs}:${scene.endMs}`;
+  const valid =
+    Number.isSafeInteger(scene.startMs) &&
+    Number.isSafeInteger(scene.endMs) &&
+    scene.startMs >= 0 &&
+    scene.endMs > scene.startMs;
+
+  useEffect(() => {
+    const node = dialog.current;
+    const trigger = document.activeElement;
+    if (node && !node.open) node.showModal();
+    closeButton.current?.focus();
+    return () => {
+      request.current?.abort();
+      if (node?.open) node.close();
+      if (trigger instanceof HTMLElement && trigger.isConnected)
+        trigger.focus();
+    };
+  }, []);
+
+  async function buildPreview() {
+    const controller = new AbortController();
+    request.current?.abort();
+    request.current = controller;
     setBusy(true);
     setError('');
     try {
-      const response = await api.createSourceWindow(
-        source.link.workId,
-        {
-          sourceArtifactId: source.artifact.id,
-          startMs: scene.startMs,
-          endMs: Math.min(scene.endMs, scene.startMs + 10_000),
-        },
+      const url = await previewWorkspaceScene(
+        api,
         csrfToken,
+        runId,
+        scene.id,
+        {
+          startMs: scene.startMs,
+          endMs: scene.endMs,
+          overrides,
+        },
+        controller.signal,
       );
-      setRaw({
-        url: response.contentUrl,
-        startMs: scene.startMs,
-        endMs: scene.endMs,
-      });
+      if (!controller.signal.aborted) {
+        setPreview({ url, range });
+        setShowStyled(true);
+      }
     } catch (reason) {
-      setError(workspaceError(reason));
+      if (!controller.signal.aborted)
+        setError(operationError(workspaceError(reason)));
     } finally {
-      setBusy(false);
+      if (!controller.signal.aborted) setBusy(false);
     }
   }
 
   return (
-    <section className="workspace-panel workspace-scene-player">
-      <h2>{scene.title ?? `Сцена ${scene.ordinal}`}</h2>
-      {preview || selectedRaw ? (
-        <video
-          className="workspace-source-window"
-          controls
-          playsInline
-          preload="metadata"
-          src={preview ?? selectedRaw}
+    <dialog
+      className="workspace-scene-dialog"
+      ref={dialog}
+      aria-label={scene.title ?? `Сцена ${scene.ordinal}`}
+      onCancel={(event) => {
+        event.preventDefault();
+        onClose();
+      }}
+    >
+      <div className="workspace-scene-dialog-heading">
+        <h2>{scene.title ?? `Сцена ${scene.ordinal}`}</h2>
+        <button ref={closeButton} type="button" onClick={onClose}>
+          Закрыть
+        </button>
+      </div>
+      <p className="workspace-muted">
+        {workspaceTime(scene.startMs)} — {workspaceTime(scene.endMs)}
+      </p>
+      {valid &&
+        (showStyled && preview?.range === range ? (
+          <video
+            className="workspace-source-window"
+            src={preview.url}
+            controls
+            playsInline
+            preload="metadata"
+          >
+            <track kind="captions" />
+          </video>
+        ) : (
+          <SceneSourceVideo
+            key={range}
+            url={api.artifactContentUrl(sourceArtifactId)}
+            startMs={scene.startMs}
+            endMs={scene.endMs}
+          />
+        ))}
+      <div className="workspace-actions">
+        {preview?.range === range && (
+          <button
+            type="button"
+            onClick={() => setShowStyled((shown) => !shown)}
+          >
+            {showStyled ? 'Посмотреть исходник' : 'Посмотреть с оформлением'}
+          </button>
+        )}
+        <button
+          type="button"
+          disabled={!valid || busy}
+          onClick={() => void buildPreview()}
         >
-          <track kind="captions" />
-        </video>
-      ) : (
-        <div className="workspace-poster">
-          {source?.thumbnailUrl && (
-            <img alt="" loading="lazy" src={source.thumbnailUrl} />
-          )}
-        </div>
-      )}
+          {busy ? 'Собираем предпросмотр…' : 'Собрать предпросмотр оформления'}
+        </button>
+      </div>
       <div className="workspace-field-grid">
         <label>
           Начало, с
@@ -624,6 +813,7 @@ function ScenePlayer({
             min={0}
             step={0.001}
             value={Number.isFinite(scene.startMs) ? scene.startMs / 1000 : ''}
+            disabled={busy || !onSave}
             onChange={(event) =>
               onChange({
                 startMs: Math.round(event.target.valueAsNumber * 1000),
@@ -638,34 +828,297 @@ function ScenePlayer({
             min={0.001}
             step={0.001}
             value={Number.isFinite(scene.endMs) ? scene.endMs / 1000 : ''}
+            disabled={busy || !onSave}
             onChange={(event) =>
               onChange({ endMs: Math.round(event.target.valueAsNumber * 1000) })
             }
           />
         </label>
       </div>
-      <p className="workspace-muted">
-        Длительность {workspaceTime(scene.endMs - scene.startMs)}
-      </p>
-      {scene.selectionReason && <p>{scene.selectionReason}</p>}
-      <div className="workspace-actions">
+      {onSave && (
         <button
           type="button"
-          disabled={!source || busy || scene.endMs <= scene.startMs}
-          onClick={() => void showSource()}
+          disabled={!valid || busy}
+          onClick={() => {
+            setError('');
+            void onSave().catch((reason) => setError(workspaceError(reason)));
+          }}
         >
-          {busy ? 'Загрузка…' : 'Посмотреть отрывок'}
+          Сохранить границы
         </button>
-        <button type="button" disabled={previewBusy} onClick={onPreview}>
-          {previewBusy ? 'Готовим…' : 'Предпросмотр оформления'}
-        </button>
-      </div>
+      )}
       {error && (
         <p className="workspace-error" role="alert">
           {error}
         </p>
       )}
-    </section>
+      {scene.selectionReason && <p>{scene.selectionReason}</p>}
+    </dialog>
+  );
+}
+
+function SceneSourceVideo({
+  url,
+  startMs,
+  endMs,
+}: {
+  url: string;
+  startMs: number;
+  endMs: number;
+}) {
+  const video = useRef<HTMLVideoElement>(null);
+  const start = startMs / 1000;
+  const end = endMs / 1000;
+  const [position, setPosition] = useState(0);
+  const [playing, setPlaying] = useState(false);
+  const [ready, setReady] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const stopAtEnd = (element: HTMLVideoElement) => {
+    if (element.currentTime >= end) {
+      element.pause();
+      if (element.currentTime > end) element.currentTime = end;
+    }
+  };
+
+  return (
+    <div>
+      <video
+        ref={video}
+        className="workspace-source-window"
+        playsInline
+        preload="metadata"
+        src={`${url}#t=${start},${end}`}
+        onLoadedMetadata={({ currentTarget }) => {
+          currentTarget.currentTime = start;
+          setReady(true);
+        }}
+        onPlay={() => setPlaying(true)}
+        onPause={() => setPlaying(false)}
+        onError={() => setFailed(true)}
+        onTimeUpdate={({ currentTarget }) => {
+          stopAtEnd(currentTarget);
+          setPosition(
+            Math.max(
+              0,
+              Math.min(end - start, currentTarget.currentTime - start),
+            ),
+          );
+        }}
+      >
+        <track kind="captions" />
+      </video>
+      <div className="workspace-scene-playback">
+        <button
+          type="button"
+          disabled={!ready || failed}
+          onClick={() => {
+            const element = video.current;
+            if (!element) return;
+            if (!element.paused) element.pause();
+            else {
+              if (element.currentTime < start || element.currentTime >= end)
+                element.currentTime = start;
+              void element.play().catch(() => setFailed(true));
+            }
+          }}
+        >
+          {playing ? 'Пауза' : 'Воспроизвести'}
+        </button>
+        <input
+          aria-label="Позиция в отрывке"
+          type="range"
+          min={0}
+          max={end - start}
+          step={0.01}
+          value={position}
+          disabled={!ready || failed}
+          onChange={(event) => {
+            const next = event.target.valueAsNumber;
+            if (video.current) video.current.currentTime = start + next;
+            setPosition(next);
+          }}
+        />
+        <span className="workspace-time">
+          {workspaceTime(position * 1000)} / {workspaceTime(endMs - startMs)}
+        </span>
+      </div>
+      {failed && (
+        <p role="alert">
+          Браузер не открыл исходник. Можно собрать предпросмотр оформления.
+        </p>
+      )}
+    </div>
+  );
+}
+
+function ReselectionDialog({
+  api,
+  csrfToken,
+  data,
+  onClose,
+}: {
+  api: ClipFlowApi;
+  csrfToken: string;
+  data: WorkspaceRunDetail;
+  onClose: () => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [model, setModel] = useState<EpisodeSelectionModel>(
+    data.selectionOptions?.model ?? 'kimi',
+  );
+  const [criteria, setCriteria] = useState(
+    data.selectionOptions?.criteria ?? '',
+  );
+  const [sceneCount, setSceneCount] = useState(
+    data.settings.workspace.sceneCount,
+  );
+  const [minSeconds, setMinSeconds] = useState(
+    data.settings.workspace.minDurationMs / 1000,
+  );
+  const [maxSeconds, setMaxSeconds] = useState(
+    data.settings.workspace.maxDurationMs / 1000,
+  );
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    const node = dialog.current;
+    const trigger = document.activeElement;
+    node?.showModal();
+    return () => {
+      if (node?.open) node.close();
+      if (trigger instanceof HTMLElement && trigger.isConnected)
+        trigger.focus();
+    };
+  }, []);
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy) return;
+    if (maxSeconds < minSeconds + 5) {
+      setError(
+        'Максимальная длительность должна быть хотя бы на 5 секунд больше минимальной.',
+      );
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      const next = await reselectWorkspaceScenes(api, csrfToken, data.run.id, {
+        sceneCount,
+        minDurationMs: minSeconds * 1000,
+        maxDurationMs: maxSeconds * 1000,
+        selectionOptions: { model, criteria: criteria.trim() },
+      });
+      location.assign(runUrl(next.run.id));
+    } catch (reason) {
+      setError(workspaceError(reason));
+      setBusy(false);
+    }
+  }
+
+  const durationFields = [
+    {
+      label: 'Минимум, с',
+      value: minSeconds,
+      change: setMinSeconds,
+      min: 5,
+      max: 175,
+    },
+    {
+      label: 'Максимум, с',
+      value: maxSeconds,
+      change: setMaxSeconds,
+      min: 10,
+      max: 180,
+    },
+  ];
+  return (
+    <dialog
+      ref={dialog}
+      aria-label="Новый отбор сцен"
+      onCancel={(event) => {
+        event.preventDefault();
+        if (!busy) onClose();
+      }}
+    >
+      <div className="workspace-scene-dialog-heading">
+        <h2>Новый отбор сцен</h2>
+        <button type="button" disabled={busy} onClick={onClose}>
+          Закрыть
+        </button>
+      </div>
+      <p className="workspace-muted">
+        Из сохранённой расшифровки будет создан отдельный запуск.
+      </p>
+      <form
+        className="workspace-stack"
+        onSubmit={(event) => void submit(event)}
+      >
+        <label>
+          Модель отбора сцен
+          <select
+            value={model}
+            disabled={busy}
+            onChange={(event) => {
+              if (isEpisodeSelectionModel(event.target.value))
+                setModel(event.target.value);
+            }}
+          >
+            {Object.entries(EPISODE_SELECTION_MODELS).map(([id, name]) => (
+              <option key={id} value={id}>
+                {name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          Что искать в выпуске
+          <textarea
+            rows={4}
+            maxLength={MAX_EPISODE_SELECTION_CRITERIA_LENGTH}
+            disabled={busy}
+            value={criteria}
+            onChange={(event) => setCriteria(event.target.value)}
+          />
+        </label>
+        <div className="workspace-field-grid">
+          <label>
+            Число сцен
+            <input
+              type="number"
+              min={1}
+              max={10}
+              required
+              disabled={busy}
+              value={Number.isFinite(sceneCount) ? sceneCount : ''}
+              onChange={(event) => setSceneCount(event.target.valueAsNumber)}
+            />
+          </label>
+          {durationFields.map(({ label, value, change, min, max }) => (
+            <label key={label}>
+              {label}
+              <input
+                type="number"
+                min={min}
+                max={max}
+                required
+                disabled={busy}
+                value={Number.isFinite(value) ? value : ''}
+                onChange={(event) => change(event.target.valueAsNumber)}
+              />
+            </label>
+          ))}
+        </div>
+        {error && (
+          <p className="workspace-error" role="alert">
+            {error}
+          </p>
+        )}
+        <button type="submit" className="workspace-primary" disabled={busy}>
+          {busy ? 'Запускаем отбор…' : 'Запустить отбор'}
+        </button>
+      </form>
+    </dialog>
   );
 }
 
@@ -681,112 +1134,169 @@ function RunDetail({
   refresh: () => void;
 }) {
   const { run } = data;
-  const sourceCatalog = useWorkspaceData((signal) =>
-    listMediaCatalog({ kind: 'source' }, signal),
+  const presets = useWorkspaceData((signal) =>
+    listWorkspacePresets(api, signal),
   );
-  const source = sourceCatalog.data?.find(
-    (entry) => entry.artifact.id === run.sourceArtifactId,
-  );
-  const initialSceneId =
-    new URLSearchParams(window.location.search).get('scene') ?? '';
-  const [activeId, setActiveId] = useState(initialSceneId);
-  const [patches, setPatches] = useState<Record<string, ScenePatch>>({});
-  const [batch, setBatch] = useState<WorkspaceRunOverrides>();
-  const [scope, setScope] = useState<'batch' | 'scene'>('batch');
+  const [selectedIds, setSelectedIds] = useState(() => {
+    const scene = new URLSearchParams(location.search).get('scene');
+    return new Set(scene ? [scene] : []);
+  });
+  const [modalId, setModalId] = useState<string>();
+  const [reselectionOpen, setReselectionOpen] = useState(false);
+  const [ranges, setRanges] = useState<Record<string, ScenePatch>>({});
+  const [edit, setEdit] = useState<SceneStyleEdit>();
+  const [presetIndex, setPresetIndex] = useState('');
   const [group, setGroup] = useState<StyleGroup>('Композиция');
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
-  const [previewBusy, setPreviewBusy] = useState(false);
-  const [preview, setPreview] = useState<{ id: string; url: string }>();
   const scenes = data.scenes.map((scene) => ({
     ...scene,
-    ...patches[scene.id],
+    ...ranges[scene.id],
   }));
-  const active = scenes.find(({ id }) => id === activeId) ?? scenes[0];
-  const selected = scenes.filter(({ selected }) => selected);
-  const baseDraft = data.presetSnapshot.preset;
-  const baseSettings = baseDraft?.workspace ?? {
-    ...DEFAULT_WORKSPACE_SETTINGS,
-    title: run.title || run.presetId,
+  const selected = scenes.filter(
+    (scene) => selectedIds.has(scene.id) && editableScene(scene),
+  );
+  const base = data.presetSnapshot.preset;
+  const baseDraft = {
+    ...base,
+    workspace: data.settings.workspace,
+    layers: data.settings.layers,
+    captions: data.settings.captions,
   };
-  const batchDraft = baseDraft && {
-    ...baseDraft,
-    workspace: {
-      ...baseSettings,
-      ...data.settings.workspace,
-      ...batch?.settings,
-    },
-    layers: batch?.layers ?? data.settings.layers ?? baseDraft.layers,
-    captions: batch?.captions ?? data.settings.captions ?? baseDraft.captions,
-  };
-  const sceneDraft = batchDraft && {
-    ...batchDraft,
-    workspace: { ...batchDraft.workspace, ...active?.overrides?.settings },
-    layers: active?.overrides?.layers ?? batchDraft.layers,
-    captions: active?.overrides?.captions ?? batchDraft.captions,
-  };
-  const dirty = Boolean(Object.keys(patches).length || batch);
+  const draftFor = (scene: WorkspaceRunScene) =>
+    sceneStyleDraft(baseDraft, scene.overrides);
+  const reference = selected[0] ? draftFor(selected[0]) : baseDraft;
+  const draft = edit ? applySceneStyleEdit(edit, reference) : reference;
+  const modalScene = scenes.find(({ id }) => id === modalId);
+  const blocked =
+    busy || run.status === 'recognizing' || run.status === 'selecting';
+  const dirty = Boolean(edit || Object.keys(ranges).length);
 
   useEffect(() => {
-    if (!dirty || busy || previewBusy) return;
+    if (!dirty) return;
     function beforeUnload(event: BeforeUnloadEvent) {
       event.preventDefault();
       event.returnValue = '';
     }
     window.addEventListener('beforeunload', beforeUnload);
     return () => window.removeEventListener('beforeunload', beforeUnload);
-  }, [dirty, busy, previewBusy]);
+  }, [dirty]);
 
-  function patch(id: string, changes: ScenePatch) {
-    setPreview(undefined);
-    setPatches((current) => ({
+  function changeStyle(next: WorkspacePresetDraft) {
+    setEdit((current) =>
+      current
+        ? {
+            ...current,
+            after: current.replace
+              ? next
+              : applySceneStyleEdit(
+                  { before: draft, after: next, replace: false },
+                  current.after,
+                ),
+          }
+        : { before: reference, after: next, replace: false },
+    );
+  }
+
+  function changeRange(id: string, change: ScenePatch) {
+    setRanges((current) => ({
       ...current,
-      [id]: { ...current[id], ...changes },
+      [id]: { ...current[id], ...change },
     }));
   }
 
-  function setDraft(draft: WorkspacePresetDraft) {
-    const changes = {
-      settings: draft.workspace,
-      layers: draft.layers,
-      captions: draft.captions,
-    };
-    setPreview(undefined);
-    if (scope === 'batch') setBatch(changes);
-    else if (active) patch(active.id, { overrides: changes });
+  function clearRanges(ids: readonly string[]) {
+    setRanges((current) =>
+      Object.fromEntries(
+        Object.entries(current).filter(([id]) => !ids.includes(id)),
+      ),
+    );
   }
 
-  async function persist() {
-    if (!dirty) return;
-    for (const scene of scenes) {
-      if (
-        !Number.isSafeInteger(scene.startMs) ||
-        !Number.isSafeInteger(scene.endMs) ||
-        scene.startMs < 0 ||
-        scene.endMs <= scene.startMs ||
-        (source?.durationMs != null && scene.endMs > source.durationMs)
-      )
-        throw new Error(
-          `Проверьте таймкоды сцены «${scene.title ?? scene.ordinal}».`,
-        );
-    }
-    await saveWorkspaceScenes(
-      api,
-      csrfToken,
-      run.id,
-      Object.entries(patches).map(([id, changes]) => ({ id, ...changes })),
-      batch,
-    );
-    setPatches({});
-    setBatch(undefined);
+  async function saveRange(scene: WorkspaceRunScene) {
+    if (!ranges[scene.id]) return;
+    await saveWorkspaceScenes(api, csrfToken, run.id, [
+      { id: scene.id, ...ranges[scene.id] },
+    ]);
+    clearRanges([scene.id]);
     refresh();
   }
 
-  async function action(runAction: () => Promise<void>) {
+  async function applySelected(render: boolean) {
+    if (!selected.length || blocked) return;
+    const ids = selected.map(({ id }) => id);
+    const updates = selected
+      .filter(
+        (scene) => edit || ranges[scene.id] || (render && !scene.selected),
+      )
+      .map((scene) => ({
+        id: scene.id,
+        ...ranges[scene.id],
+        ...(edit
+          ? {
+              overrides: styleOverrides(
+                applySceneStyleEdit(edit, draftFor(scene)),
+              ),
+            }
+          : {}),
+        ...(render && !scene.selected ? { selected: true } : {}),
+      }));
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      if (updates.length) {
+        await saveWorkspaceScenes(api, csrfToken, run.id, updates);
+        clearRanges(ids);
+        setEdit(undefined);
+        setPresetIndex('');
+      }
+      if (render) {
+        const response = await renderWorkspaceScenes(
+          api,
+          csrfToken,
+          run.id,
+          ids,
+        );
+        const failed = response.items.filter(
+          ({ status }) => status === 'failed',
+        );
+        if (failed.length)
+          setError(
+            failed
+              .map(
+                ({ sceneId, errorCode }) =>
+                  `Сцена ${scenes.find(({ id }) => id === sceneId)?.ordinal} · ${operationError(errorCode ?? 'Ошибка рендера')}`,
+              )
+              .join(' · '),
+          );
+        const count = response.items.length - failed.length;
+        if (count)
+          setNotice(
+            `Рендер · сцены ${selected
+              .filter(({ id }) => !failed.some(({ sceneId }) => sceneId === id))
+              .map(({ ordinal }) => ordinal)
+              .join(', ')}`,
+          );
+      } else
+        setNotice(
+          `Оформление сохранено · сцены ${selected.map(({ ordinal }) => ordinal).join(', ')}`,
+        );
+      refresh();
+    } catch (reason) {
+      setError(workspaceError(reason));
+      refresh();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function retry(operationId: string) {
     setBusy(true);
     setError('');
     try {
-      await runAction();
+      await retryWorkspaceOperation(api, csrfToken, run.id, operationId);
       refresh();
     } catch (reason) {
       setError(workspaceError(reason));
@@ -795,35 +1305,28 @@ function RunDetail({
     }
   }
 
-  async function showPreview() {
-    if (!active) return;
-    setPreviewBusy(true);
-    setError('');
-    try {
-      await persist();
-      const url = await previewWorkspaceScene(
-        api,
-        csrfToken,
-        run.id,
-        active.id,
-      );
-      setPreview({ id: active.id, url });
-    } catch (reason) {
-      setError(workspaceError(reason));
-    } finally {
-      setPreviewBusy(false);
-    }
-  }
-
-  const canRender = selected.some(({ status }) =>
-    ['selected', 'failed', 'stopped'].includes(status),
-  );
+  const editable = scenes.filter(editableScene);
+  const presetRecords = presets.data?.presets ?? [];
+  const modified = Boolean(edit || selected.some(({ id }) => ranges[id]));
+  const canRender =
+    selected.length > 0 &&
+    !blocked &&
+    run.status !== 'stopped' &&
+    (modified || selected.some(({ status }) => status !== 'completed'));
 
   return (
-    <>
-      <WorkspaceHeading
-        title={run.sourceTitle ?? source?.link.filename ?? run.title}
-      >
+    <div className="workspace-run-detail">
+      <WorkspaceHeading title={run.sourceTitle || run.title}>
+        {data.canReselect && (
+          <button
+            type="button"
+            disabled={busy || dirty}
+            title={dirty ? 'Сначала сохраните правки' : undefined}
+            onClick={() => setReselectionOpen(true)}
+          >
+            Новый отбор сцен
+          </button>
+        )}
         {run.completedSceneCount > 0 && (
           <a
             className="workspace-button"
@@ -835,172 +1338,204 @@ function RunDetail({
         <RunStatus status={run.status} />
       </WorkspaceHeading>
       <p className="workspace-muted">
-        {baseDraft && recipeLabels[baseDraft.processingPresetId]} ·{' '}
-        {baseSettings.title} · v{run.presetVersion}
-        {' · '}
-        {workspaceDate(run.createdAt)} · {scenes.length} сцен
+        {run.presetName} · {workspaceDate(run.createdAt)}
       </p>
-      {data.errorCode && (
+      {run.progress && <RunTiming progress={run.progress} />}
+      {data.selectionOptions && (
+        <details className="workspace-panel">
+          <summary>
+            Отбор сцен ·{' '}
+            {EPISODE_SELECTION_MODELS[data.selectionOptions.model ?? 'kimi']}
+          </summary>
+          {data.selectionOptions.criteria && (
+            <p>{data.selectionOptions.criteria}</p>
+          )}
+        </details>
+      )}
+      {!scenes.length && data.errorCode && (
         <p className="workspace-error" role="alert">
           {operationError(data.errorCode)}
         </p>
       )}
-      {active && sceneDraft && batchDraft ? (
-        <>
-          <div className="workspace-scene-layout">
-            <section className="workspace-stack" aria-label="Сцены">
-              {scenes.map((scene) => (
-                <article className="workspace-card" key={scene.id}>
-                  {source && (
-                    <SceneThumbnail
-                      api={api}
-                      csrfToken={csrfToken}
-                      source={source}
-                      startMs={scene.startMs}
-                    />
-                  )}
-                  <button
-                    type="button"
-                    aria-pressed={active.id === scene.id}
-                    onClick={() => setActiveId(scene.id)}
-                  >
-                    {scene.title ?? `Сцена ${scene.ordinal}`}
-                  </button>
+      {scenes.length ? (
+        <div className="workspace-scene-layout">
+          <section className="workspace-stack" aria-label="Сцены">
+            <div className="workspace-actions">
+              <button
+                type="button"
+                disabled={
+                  blocked ||
+                  !editable.length ||
+                  selected.length === editable.length
+                }
+                onClick={() =>
+                  setSelectedIds(new Set(editable.map(({ id }) => id)))
+                }
+              >
+                Выбрать все
+              </button>
+              <button
+                type="button"
+                disabled={busy || !selectedIds.size}
+                onClick={() => setSelectedIds(new Set())}
+              >
+                Снять выбор
+              </button>
+              <span role="status">
+                Выбрано {selected.length} из {scenes.length}
+              </span>
+            </div>
+            {scenes.map((scene) => (
+              <article
+                className="workspace-card workspace-scene-card"
+                key={scene.id}
+                data-selected={
+                  selectedIds.has(scene.id) && editableScene(scene)
+                }
+              >
+                <img
+                  className="workspace-scene-thumb"
+                  alt=""
+                  loading="lazy"
+                  src={`/api/v1/media/${encodeURIComponent(run.sourceArtifactId)}/thumbnail?positionMs=${scene.startMs}`}
+                />
+                <div>
                   <label>
                     <input
                       type="checkbox"
-                      checked={scene.selected}
-                      onChange={(event) =>
-                        patch(scene.id, { selected: event.target.checked })
+                      disabled={blocked || !editableScene(scene)}
+                      checked={
+                        selectedIds.has(scene.id) && editableScene(scene)
                       }
+                      onChange={(event) => {
+                        const checked = event.target.checked;
+                        setSelectedIds((current) => {
+                          const next = new Set(current);
+                          if (checked) next.add(scene.id);
+                          else next.delete(scene.id);
+                          return next;
+                        });
+                      }}
                     />
-                    Включить в рендер
+                    <strong>
+                      {scene.ordinal}. {scene.title ?? 'Сцена'}
+                    </strong>
                   </label>
-                  <span className="workspace-time">
+                  <p className="workspace-muted">
                     {workspaceTime(scene.startMs)} —{' '}
-                    {workspaceTime(scene.endMs)}
-                  </span>
-                  <span className="workspace-status">
-                    {sceneLabels[scene.status] ?? scene.status}
-                  </span>
+                    {workspaceTime(scene.endMs)} · {sceneLabels[scene.status]}
+                  </p>
                   {scene.errorCode && (
                     <p className="workspace-error">
                       {operationError(scene.errorCode)}
                     </p>
                   )}
-                  {scene.versionId && (
-                    <a href={`/review/${encodeURIComponent(scene.versionId)}`}>
-                      Открыть проверку
-                    </a>
-                  )}
-                  {scene.status === 'failed' &&
-                    data.operations.find(
-                      ({ sceneId }) => sceneId === scene.id,
-                    ) && (
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => {
-                          const operation = data.operations.find(
-                            ({ sceneId }) => sceneId === scene.id,
-                          );
-                          if (operation)
-                            void action(async () => {
-                              await retryWorkspaceOperation(
-                                api,
-                                csrfToken,
-                                run.id,
-                                operation.operationId,
-                              );
-                            });
-                        }}
+                  <div className="workspace-actions">
+                    <button type="button" onClick={() => setModalId(scene.id)}>
+                      Предпросмотр сцены {scene.ordinal}
+                    </button>
+                    {scene.versionId && (
+                      <a
+                        href={`/review/${encodeURIComponent(scene.versionId)}`}
                       >
-                        Повторить
-                      </button>
+                        Открыть клип
+                      </a>
                     )}
-                </article>
-              ))}
-            </section>
-            <ScenePlayer
-              key={active.id}
-              api={api}
-              csrfToken={csrfToken}
-              source={source}
-              scene={active}
-              onChange={(value) => patch(active.id, value)}
-              preview={preview?.id === active.id ? preview.url : undefined}
-              previewBusy={previewBusy}
-              onPreview={() => void showPreview()}
-            />
-            <section className="workspace-panel">
-              <h2>Оформление</h2>
-              <div className="workspace-tabs">
-                <button
-                  type="button"
-                  aria-pressed={scope === 'batch'}
-                  onClick={() => setScope('batch')}
-                >
-                  Для выбранных сцен
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={scope === 'scene'}
-                  onClick={() => setScope('scene')}
-                >
-                  Эта сцена
-                </button>
-              </div>
-              <StyleTabs value={group} change={setGroup} />
-              <WorkspaceStyleFields
-                api={api}
-                csrfToken={csrfToken}
-                draft={scope === 'batch' ? batchDraft : sceneDraft}
-                change={setDraft}
-                group={group}
-              />
-              {scope === 'scene' && active.overrides && (
-                <button
-                  type="button"
-                  onClick={() => patch(active.id, { overrides: {} })}
-                >
-                  Вернуть настройки партии
-                </button>
-              )}
-            </section>
-          </div>
-          <div className="workspace-actions workspace-sticky-actions">
-            <span role="status">
-              Выбрано {selected.length} из {scenes.length}
-            </span>
-            {dirty && (
-              <button
-                type="button"
-                disabled={busy || previewBusy}
-                onClick={() => void action(persist)}
-              >
-                Сохранить разметку
-              </button>
+                  </div>
+                </div>
+              </article>
+            ))}
+          </section>
+          <section
+            className="workspace-panel workspace-scene-editor"
+            aria-label="Оформление"
+          >
+            <h2>Оформление</h2>
+            <p className="workspace-muted" role="status">
+              {selected.length
+                ? `Выбраны сцены ${selected.map(({ ordinal }) => ordinal).join(', ')}`
+                : 'Отметьте сцены, которым нужно изменить оформление.'}
+            </p>
+            {selected.length > 0 && (
+              <>
+                <fieldset className="workspace-scene-style" disabled={blocked}>
+                  <label>
+                    Загрузить настройки пресета
+                    <select
+                      value={presetIndex}
+                      onChange={(event) => {
+                        const index = event.target.value;
+                        setPresetIndex(index);
+                        const choice =
+                          index === ''
+                            ? undefined
+                            : presetRecords[Number(index)];
+                        if (choice)
+                          setEdit({
+                            before: reference,
+                            after: choice.snapshot.preset,
+                            replace: true,
+                          });
+                      }}
+                    >
+                      <option value="">Выберите пресет</option>
+                      {presetRecords.map((record, index) => (
+                        <option key={presetKey(record)} value={index}>
+                          {workspacePresetName(record)} · v
+                          {record.snapshot.version}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  {presets.error && <p role="alert">{presets.error}</p>}
+                  <StyleTabs value={group} change={setGroup} />
+                  <WorkspaceStyleFields
+                    api={api}
+                    csrfToken={csrfToken}
+                    draft={draft}
+                    change={changeStyle}
+                    group={group}
+                  />
+                </fieldset>
+                <div className="workspace-actions">
+                  {edit && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        setEdit(undefined);
+                        setPresetIndex('');
+                      }}
+                    >
+                      Сбросить правки
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={blocked || !modified}
+                    onClick={() => void applySelected(false)}
+                  >
+                    Сохранить оформление
+                  </button>
+                  <button
+                    type="button"
+                    className="workspace-primary"
+                    disabled={!canRender}
+                    onClick={() => void applySelected(true)}
+                  >
+                    Применить и отправить на рендер ({selected.length})
+                  </button>
+                </div>
+              </>
             )}
-            <button
-              type="button"
-              className="workspace-primary"
-              disabled={busy || previewBusy || !canRender}
-              onClick={() =>
-                void action(async () => {
-                  await persist();
-                  await renderWorkspaceScenes(
-                    api,
-                    csrfToken,
-                    run.id,
-                    selected.map(({ id }) => id),
-                  );
-                })
-              }
-            >
-              Отправить на рендер
-            </button>
-          </div>
-        </>
+            {notice && <p role="status">{notice}</p>}
+            {error && (
+              <p className="workspace-error" role="alert">
+                {error}
+              </p>
+            )}
+          </section>
+        </div>
       ) : (
         <WorkspaceFeedback
           empty={
@@ -1008,13 +1543,43 @@ function RunDetail({
               ? 'Сохраняем результаты отбора…'
               : run.status === 'recognizing'
                 ? 'Распознаём речь…'
-                : 'Сцен пока нет. Проверьте состояние запуска или откройте ручную разметку.'
+                : 'Сцен пока нет.'
           }
         >
           <a href={`/workbench?workId=${encodeURIComponent(run.sourceWorkId)}`}>
             Ручная разметка
           </a>
         </WorkspaceFeedback>
+      )}
+      {modalScene && (
+        <ScenePlayer
+          key={modalScene.id}
+          api={api}
+          csrfToken={csrfToken}
+          runId={run.id}
+          sourceArtifactId={run.sourceArtifactId}
+          scene={modalScene}
+          overrides={
+            edit && selected.some(({ id }) => id === modalScene.id)
+              ? styleOverrides(applySceneStyleEdit(edit, draftFor(modalScene)))
+              : undefined
+          }
+          onChange={(change) => changeRange(modalScene.id, change)}
+          onSave={
+            editableScene(modalScene) && !blocked
+              ? () => saveRange(modalScene)
+              : undefined
+          }
+          onClose={() => setModalId(undefined)}
+        />
+      )}
+      {reselectionOpen && (
+        <ReselectionDialog
+          api={api}
+          csrfToken={csrfToken}
+          data={data}
+          onClose={() => setReselectionOpen(false)}
+        />
       )}
       {data.operations
         .filter(({ sceneId }) => !sceneId)
@@ -1026,33 +1591,45 @@ function RunDetail({
                 ? 'Отбор сцен'
                 : operation.kind}
             {' · '}
-            {operation.errorCode ?? operation.status}
-            {operation.status === 'failed' && (
+            {operation.errorCode ??
+              (operation.status === 'stopped'
+                ? 'Остановлено'
+                : operation.status)}
+            {operation.kind === 'recognition' &&
+              run.status === 'recognizing' && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    setBusy(true);
+                    void stopWorkspaceRun(api, csrfToken, run.id)
+                      .then(refresh)
+                      .catch((reason) => setError(workspaceError(reason)))
+                      .finally(() => setBusy(false));
+                  }}
+                >
+                  Остановить
+                </button>
+              )}
+            {(operation.status === 'failed' ||
+              (operation.kind === 'recognition' &&
+                operation.status === 'stopped')) && (
               <button
                 type="button"
                 disabled={busy}
-                onClick={() =>
-                  void action(async () => {
-                    await retryWorkspaceOperation(
-                      api,
-                      csrfToken,
-                      run.id,
-                      operation.operationId,
-                    );
-                  })
-                }
+                onClick={() => void retry(operation.operationId)}
               >
-                Повторить
+                {operation.status === 'stopped' ? 'Продолжить' : 'Повторить'}
               </button>
             )}
           </p>
         ))}
-      {error && (
-        <p role="alert" className="workspace-error">
+      {!scenes.length && error && (
+        <p className="workspace-error" role="alert">
           {error}
         </p>
       )}
-    </>
+    </div>
   );
 }
 
@@ -1069,20 +1646,24 @@ function RunPage({
     (signal) => getWorkspaceRun(api, id, signal),
     3500,
   );
-  return resource.loading || !resource.data ? (
-    <WorkspaceFeedback {...resource} retry={resource.refresh} />
-  ) : (
-    <>
-      {resource.error && (
-        <WorkspaceFeedback error={resource.error} retry={resource.refresh} />
+  return (
+    <div className="workspace-run-page">
+      {(resource.loading || resource.error || !resource.data) && (
+        <WorkspaceFeedback
+          loading={resource.loading}
+          error={resource.error}
+          retry={resource.refresh}
+        />
       )}
-      <RunDetail
-        api={api}
-        csrfToken={csrfToken}
-        data={resource.data}
-        refresh={resource.refresh}
-      />
-    </>
+      {resource.data && (
+        <RunDetail
+          api={api}
+          csrfToken={csrfToken}
+          data={resource.data}
+          refresh={resource.refresh}
+        />
+      )}
+    </div>
   );
 }
 

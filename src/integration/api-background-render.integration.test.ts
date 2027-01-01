@@ -846,12 +846,12 @@ test('renders all banner materials from the durable work-card path', {
     } satisfies BannerSettings;
     const rejectedInsert = await expectStatus(
       await post('renders', { ...input, banner, insertion: {} }, true),
-      400,
-      'reject simultaneous effects',
+      422,
+      'reject malformed insertion alongside a banner',
     );
     assert.equal(
       ((await rejectedInsert.json()) as { code: string }).code,
-      'BANNER_INSERTION_CONFLICT',
+      'INVALID_INSERTION',
     );
     const png = await render({
       ...input,

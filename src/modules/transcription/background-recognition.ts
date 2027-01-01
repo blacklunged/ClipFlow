@@ -275,6 +275,21 @@ export class BackgroundRecognitionHandler {
     const cacheKey = buildTranscriptCacheKey(identity);
     const cached = await this.cache.list(workId, cacheKey, interval);
     const { missingIntervals } = findCoverage(snapshot, cached);
+    const remainingAudioMs = missingIntervals.reduce(
+      (total, { startMs, endMs }) => total + endMs - startMs,
+      0,
+    );
+    if (remainingAudioMs > 0) {
+      await this.db`
+        UPDATE pipeline_attempts
+        SET progress = progress || jsonb_build_object(
+          'recognitionTiming', jsonb_build_object(
+            'remainingAudioMs', ${remainingAudioMs}::bigint,
+            'processedAudioMs', 0,
+            'elapsedMs', 0
+          ))
+        WHERE id = ${attemptId} AND status = 'running'`;
+    }
     const fresh: CachedChunk[] = [];
     const resources: ClipyyyAsrResources = {
       wallMs: 0,
@@ -303,49 +318,93 @@ export class BackgroundRecognitionHandler {
         throw new ClipyyyAsrError('ASR_SOURCE_TRACK_CHANGED');
       if (interval.endMs > inspection.durationMs)
         throw new ClipyyyAsrError('ASR_SOURCE_DURATION_CHANGED');
+      const chunks: TranscriptTimeRange[] = [];
       for (const range of missingIntervals) {
         for (
           let startMs = range.startMs;
           startMs < range.endMs;
           startMs += CHUNK_MS
-        ) {
-          signal.throwIfAborted();
-          const coverage = {
+        )
+          chunks.push({
             startMs,
             endMs: Math.min(startMs + CHUNK_MS, range.endMs),
-          };
-          const audio = await this.extraction.extract({
-            sourcePath: source.artifact.storageKey,
-            sourceStartTimeMs: inspection.startTimeMs,
-            streamIndex: track.streamIndex,
-            ...coverage,
-            signal,
           });
-          try {
-            const audioSha256 = await hashAudio(audio.filePath, signal);
-            const bytes = (await stat(audio.filePath)).size;
-            const result = await this.media.transcribe(audio.filePath, signal);
-            let chunk: NormalizedClipyyyChunk;
-            try {
-              chunk = normalizeClipyyyChunk(result.response, coverage);
-            } catch {
-              throw new ClipyyyAsrError('ASR_INVALID_RESPONSE');
-            }
-            fresh.push({ chunk, audioSha256 });
-            resources.wallMs += result.resources.wallMs;
-            resources.cpuMs += result.resources.cpuMs;
-            resources.peakRssBytes = Math.max(
-              resources.peakRssBytes,
-              result.resources.peakRssBytes,
-            );
-            resources.diskBytes = Math.max(
-              resources.diskBytes,
-              result.resources.diskBytes + bytes,
-            );
-          } finally {
-            await audio.cleanup();
-          }
+      }
+      for (let index = 0; index < chunks.length; ) {
+        signal.throwIfAborted();
+        const batch = await this.media.withChunkWorkers(
+          chunks.length - index,
+          signal,
+          (workers, threads) =>
+            Promise.allSettled(
+              chunks.slice(index, index + workers).map(async (coverage) => {
+                const audio = await this.extraction.extract({
+                  sourcePath: source.artifact.storageKey,
+                  sourceStartTimeMs: inspection.startTimeMs,
+                  streamIndex: track.streamIndex,
+                  ...coverage,
+                  signal,
+                });
+                try {
+                  const audioSha256 = await hashAudio(audio.filePath, signal);
+                  const bytes = (await stat(audio.filePath)).size;
+                  const result = await this.media.transcribe(
+                    audio.filePath,
+                    signal,
+                    threads,
+                  );
+                  let chunk: NormalizedClipyyyChunk;
+                  try {
+                    chunk = normalizeClipyyyChunk(result.response, coverage);
+                  } catch {
+                    throw new ClipyyyAsrError('ASR_INVALID_RESPONSE');
+                  }
+                  const entry = { chunk, audioSha256 };
+                  signal.throwIfAborted();
+                  await this.db.begin(async (tx) => {
+                    await this.cache.insert(tx, workId, cacheKey, entry);
+                    await tx`
+                        UPDATE pipeline_attempts
+                        SET progress = jsonb_set(progress, '{recognitionTiming}',
+                          (progress->'recognitionTiming') || jsonb_build_object(
+                            'processedAudioMs',
+                            (progress->'recognitionTiming'->>'processedAudioMs')::bigint
+                              + ${coverage.endMs - coverage.startMs}::bigint,
+                            'elapsedMs',
+                            (extract(epoch from clock_timestamp() - created_at) * 1000)::bigint
+                          ))
+                        WHERE id = ${attemptId} AND status = 'running'`;
+                  });
+                  return {
+                    entry,
+                    ...result.resources,
+                    diskBytes: result.resources.diskBytes + bytes,
+                  };
+                } finally {
+                  await audio.cleanup();
+                }
+              }),
+            ),
+        );
+        let batchWallMs = 0;
+        let batchRssBytes = 0;
+        let batchDiskBytes = 0;
+        for (const result of batch) {
+          if (result.status === 'rejected') throw result.reason;
+          const value = result.value;
+          fresh.push(value.entry);
+          batchWallMs = Math.max(batchWallMs, value.wallMs);
+          batchRssBytes += value.peakRssBytes;
+          batchDiskBytes += value.diskBytes;
+          resources.cpuMs += value.cpuMs;
         }
+        resources.wallMs += batchWallMs;
+        resources.peakRssBytes = Math.max(
+          resources.peakRssBytes,
+          batchRssBytes,
+        );
+        resources.diskBytes = Math.max(resources.diskBytes, batchDiskBytes);
+        index += batch.length;
       }
     }
     signal.throwIfAborted();
@@ -401,8 +460,6 @@ export class BackgroundRecognitionHandler {
               segments: merged.segments,
             },
           });
-        for (const entry of fresh)
-          await this.cache.insert(tx, workId, cacheKey, entry);
         const [{ count }] = await tx<{ count: number }[]>`
           SELECT count(*)::int AS count FROM pipeline_attempts
           WHERE step_id = ${stepId} AND failure_code IS NOT NULL`;

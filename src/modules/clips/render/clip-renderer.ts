@@ -1,4 +1,9 @@
 import type { BannerKey, BannerRect } from '../composition/banner-settings.js';
+import {
+  type FramingMap,
+  FramingMapError,
+  parseFramingMap,
+} from '../composition/framing.js';
 import type { InsertSettings } from '../composition/insert-settings.js';
 import type { InsertMap } from '../composition/insert-timing.js';
 import {
@@ -8,11 +13,6 @@ import {
   resolveLayoutWindow,
   validateCompositionLayout,
 } from '../composition/layout.js';
-import {
-  type FramingMap,
-  FramingMapError,
-  parseFramingMap,
-} from '../composition/framing.js';
 
 export interface InsertRenderLayer {
   inputPath: string;
@@ -20,6 +20,9 @@ export interface InsertRenderLayer {
   audio: InsertSettings['audio'];
   map: InsertMap;
   chromaKey?: InsertSettings['chromaKey'];
+  overlayRect?: InsertSettings['overlayRect'];
+  freezeBlur?: InsertSettings['freezeBlur'];
+  fit?: InsertSettings['fit'];
 }
 
 export interface BannerRenderLayer {
@@ -27,7 +30,8 @@ export interface BannerRenderLayer {
   streamIndex: number;
   interval: { startMs: number; endMs: number };
   rect: BannerRect;
-  video?: { startMs: number; key: BannerKey; loop?: true };
+  key?: BannerKey;
+  video?: { startMs: number; key?: BannerKey; loop?: true };
 }
 
 export interface BackgroundRenderLayer {
@@ -104,8 +108,6 @@ export class RenderValidationError extends Error {
 export function validateRenderRequest(request: RenderRequest): void {
   if (!request.inputPath) throw new RenderValidationError('inputPath');
   if (!request.outputPath) throw new RenderValidationError('outputPath');
-  if (request.banner && request.insertion)
-    throw new RenderValidationError('insertion');
   if (!Number.isSafeInteger(request.startMs) || request.startMs < 0)
     throw new RenderValidationError('startMs');
   if (!Number.isSafeInteger(request.endMs) || request.endMs <= request.startMs)

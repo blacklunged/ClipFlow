@@ -1,6 +1,7 @@
 import { resolve } from 'node:path';
-import type { CompositionLayout } from '../../modules/clips/composition/layout.js';
+import { BANNER_CANVAS } from '../../modules/clips/composition/banner-settings.js';
 import type { FramingMap } from '../../modules/clips/composition/framing.js';
+import type { CompositionLayout } from '../../modules/clips/composition/layout.js';
 import type {
   BackgroundRenderLayer,
   InsertRenderLayer,
@@ -12,6 +13,7 @@ import type {
   MediaStreamSummary,
   NormalizedMediaProbe,
 } from '../../modules/sources/media-probe.js';
+import { buildBannerOverlayFromLabel } from './ffmpeg-banner-overlay.js';
 import {
   buildBackgroundSegments,
   buildCanvasSegmentFilters,
@@ -283,13 +285,18 @@ export function buildInsertJoinPlan(
       : insertOutputFrames < insertFrames.count
         ? `trim=end_frame=${insertOutputFrames}`
         : 'null';
-  const keyedInsertion = insertion.chromaKey
-    ? buildInsertKeyLayerFilter(
-        'insertCfr',
-        insertVideo,
-        profile,
-        insertion.chromaKey,
-      )
+  const blur = insertion.freezeBlur
+    ? `gblur=sigma=${(insertion.freezeBlur * profile.width) / BANNER_CANVAS.width}:steps=2`
+    : undefined;
+  const overlay =
+    insertion.chromaKey ??
+    (insertion.overlayRect
+      ? { rect: insertion.overlayRect }
+      : blur
+        ? { rect: { x: 0, y: 0, ...BANNER_CANVAS } }
+        : undefined);
+  const insertionOverlay = overlay
+    ? buildInsertKeyLayerFilter('insertCfr', insertVideo, profile, overlay)
     : undefined;
   const graph = [
     buildInsertSegmentCfrFilter(0, mainVideo, 'mainNormalized'),
@@ -334,7 +341,7 @@ export function buildInsertJoinPlan(
       rotationDegrees: null,
       sampleAspectRatio: '1:1',
     };
-    if (keyedInsertion) {
+    if (insertionOverlay) {
       graph.push(
         `[mainBeforeCfr]scale=iw*sar:ih:flags=lanczos,setsar=1,${rotationFilter(mainVideo.rotationDegrees)}[mainBeforeSpatial]`,
         '[mainBeforeSpatial]split=2[mainBeforeCanvasSource][mainBeforePauseSource]',
@@ -376,14 +383,26 @@ export function buildInsertJoinPlan(
           ...(composition.framing ? { framing: composition.framing } : {}),
           framingStartMs: before.sourceStartMs,
         }),
-        ...buildCanvasSegmentFilters({
-          contentLabel: 'insertCfr',
-          stream: insertVideo,
-          profile,
-          outputLabel: 'insertVideo',
-          layout,
-          backgroundLabel: backgroundLabels[1],
-        }),
+        ...(insertion.fit === 'contain'
+          ? [
+              ...(backgroundLabels[1]
+                ? [`[${backgroundLabels[1]}]nullsink`]
+                : []),
+              buildInsertSegmentSpatialFilter(
+                'insertCfr',
+                insertVideo,
+                profile,
+                'insertVideo',
+              ),
+            ]
+          : buildCanvasSegmentFilters({
+              contentLabel: 'insertCfr',
+              stream: insertVideo,
+              profile,
+              outputLabel: 'insertVideo',
+              layout,
+              backgroundLabel: backgroundLabels[1],
+            })),
       );
     }
     graph.push(
@@ -398,10 +417,13 @@ export function buildInsertJoinPlan(
         framingStartMs: after.sourceStartMs,
       }),
     );
-    if (keyedInsertion) {
+    if (insertionOverlay) {
       graph.push(
-        keyedInsertion.filter,
-        `[insertCompositeBase][insertKey]overlay=x=${keyedInsertion.rect.x}:y=${keyedInsertion.rect.y}:format=yuv444:alpha=straight:shortest=1:eof_action=pass[insertComposite]`,
+        ...(blur
+          ? [`[insertCompositeBase]${blur}[insertCompositeBlurred]`]
+          : []),
+        insertionOverlay.filter,
+        `[${blur ? 'insertCompositeBlurred' : 'insertCompositeBase'}][insertKey]overlay=x=${insertionOverlay.rect.x}:y=${insertionOverlay.rect.y}:format=yuv444:alpha=straight:shortest=1:eof_action=pass[insertComposite]`,
         '[mainBefore][insertComposite][mainAfter]concat=n=3:v=1:a=0[videoConcat]',
       );
     } else {
@@ -445,12 +467,12 @@ export function buildInsertJoinPlan(
             ),
           ]),
     );
-    if (keyedInsertion) {
+    if (insertionOverlay) {
       graph.push(
         '[mainBefore]split=2[mainBeforeConcat][pauseSource]',
-        `[pauseSource]trim=start_frame=${mainBefore.count - 1}:end_frame=${mainBefore.count},setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop=${insertOutputFrames - 1},setpts=N/(30*TB),format=yuv444p[pause]`,
-        keyedInsertion.filter,
-        `[pause][insertKey]overlay=x=${keyedInsertion.rect.x}:y=${keyedInsertion.rect.y}:format=yuv444:alpha=straight:shortest=1:eof_action=pass[insertComposite]`,
+        `[pauseSource]trim=start_frame=${mainBefore.count - 1}:end_frame=${mainBefore.count},setpts=PTS-STARTPTS,${blur ? `${blur},` : ''}tpad=stop_mode=clone:stop=${insertOutputFrames - 1},setpts=N/(30*TB),format=yuv444p[pause]`,
+        insertionOverlay.filter,
+        `[pause][insertKey]overlay=x=${insertionOverlay.rect.x}:y=${insertionOverlay.rect.y}:format=yuv444:alpha=straight:shortest=1:eof_action=pass[insertComposite]`,
         '[mainBeforeConcat][insertComposite][mainAfter]concat=n=3:v=1:a=0[videoConcat]',
       );
     } else {
@@ -465,7 +487,10 @@ export function buildInsertJoinPlan(
       );
     }
   }
-  graph.push('[videoConcat]setpts=N/(30*TB)[videoJoined]');
+  // Limit video in the graph so the muxer can drain the entire audio stream.
+  graph.push(
+    `[videoConcat]trim=end_frame=${outputFrames},setpts=N/(30*TB)[videoJoined]`,
+  );
 
   const mainAudio = selectedAudio(mainProbe);
   const insertAudio = selectedAudio(insertionProbe);
@@ -530,7 +555,15 @@ export function buildInsertJoinPlan(
   }
   graph.push(
     '[mainBeforeAudio][insertAudio][mainAfterAudio]concat=n=3:v=0:a=1[a]',
-    `[videoJoined]${subtitleFilename ? `ass=${subtitleFilename},` : ''}format=yuv420p[v]`,
+    request.banner
+      ? buildBannerOverlayFromLabel(
+          'videoJoined',
+          request.banner,
+          profile,
+          subtitleFilename,
+          2,
+        )
+      : `[videoJoined]${subtitleFilename ? `ass=${subtitleFilename},` : ''}format=yuv420p[v]`,
   );
 
   return {

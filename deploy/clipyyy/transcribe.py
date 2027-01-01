@@ -23,7 +23,6 @@ MODEL_SHA256 = "3e305921506d8872816023e4c273e75d2419fb89b24da97b4fe7bce14170d671
 TRANSCRIBE_SOURCE_SHA256 = "f9397b8d3487b18087ba9cb3735cec87d2237683f42df988aaf5ea11b32d1e29"
 LANGUAGE = "ru"
 MODEL = "small"
-CPU_LIMIT = 2
 MODEL_FILES = ("model.bin", "config.json", "tokenizer.json", "vocabulary.txt")
 
 
@@ -56,22 +55,25 @@ def _environment() -> tuple[Path, Path]:
     return home, model_dir
 
 
-def _limit_cpu() -> None:
-    """Keep this child on at most two CPUs and bound common native thread pools."""
+def _limit_cpu() -> int:
+    """Apply the worker's CPU budget to native thread pools."""
+    available = (
+        len(os.sched_getaffinity(0))
+        if hasattr(os, "sched_getaffinity")
+        else (os.cpu_count() or 1)
+    )
+    budget = os.environ.get("CLIPFLOW_ASR_CPU_THREADS") or str(available)
+    threads = min(available, max(1, int(budget)))
     for name in (
         "OMP_NUM_THREADS",
+        "OMP_THREAD_LIMIT",
         "OPENBLAS_NUM_THREADS",
         "MKL_NUM_THREADS",
         "NUMEXPR_NUM_THREADS",
         "CT2_NUM_THREADS",
     ):
-        os.environ[name] = str(CPU_LIMIT)
-    if hasattr(os, "sched_getaffinity") and hasattr(os, "sched_setaffinity"):
-        try:
-            available = sorted(os.sched_getaffinity(0))
-            os.sched_setaffinity(0, set(available[:CPU_LIMIT]))
-        except OSError:
-            pass
+        os.environ[name] = str(threads)
+    return threads
 
 
 def _scrub_external_credentials() -> None:
@@ -108,14 +110,14 @@ def _load_engine() -> tuple[ModuleType, Callable[..., dict[str, Any]]]:
     return module, function
 
 
-def _check_model(model_dir: Path) -> None:
+def _check_model(model_dir: Path, threads: int) -> None:
     try:
         from faster_whisper import WhisperModel
 
         # A local absolute directory is passed to CTranslate2. Offline flags above
         # make a missing local file fail instead of resolving a Hub model name.
         model = WhisperModel(
-            str(model_dir), device="cpu", compute_type="int8", cpu_threads=CPU_LIMIT, num_workers=1
+            str(model_dir), device="cpu", compute_type="int8", cpu_threads=threads, num_workers=1
         )
         del model
     except Exception as exc:
@@ -197,13 +199,13 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--check", action="store_true", help="validate runtime and local model without inference")
     args = parser.parse_args(argv)
 
-    _limit_cpu()
     _scrub_external_credentials()
     try:
+        threads = _limit_cpu()
         home, model_dir = _environment()
         _, engine = _load_engine()
         if args.check:
-            _check_model(model_dir)
+            _check_model(model_dir, threads)
             print(json.dumps({"ready": True, "revision": ENGINE_REVISION, "model": MODEL}, separators=(",", ":")))
             return 0
         assert args.source is not None

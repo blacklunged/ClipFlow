@@ -300,6 +300,7 @@ export function BannerEditor({
             {value.material.kind === 'video' &&
               (() => {
                 const material = value.material;
+                const key = material.key;
                 return (
                   <>
                     <label>
@@ -330,52 +331,78 @@ export function BannerEditor({
                       }
                     />
                     <label>
-                      Цвет ключа, hex без #
                       <input
-                        value={material.key.color}
-                        pattern="[0-9a-fA-F]{6}"
-                        onChange={(event) =>
+                        type="checkbox"
+                        checked={Boolean(key)}
+                        onChange={(event) => {
+                          const { key: _key, ...video } = material;
                           update({
-                            material: {
-                              ...material,
-                              key: {
-                                ...material.key,
-                                color: event.target.value,
-                              },
-                            },
-                          })
-                        }
+                            material: event.target.checked
+                              ? {
+                                  ...video,
+                                  key: {
+                                    color: '00ff00',
+                                    similarity: 0.3,
+                                    blend: 0.1,
+                                  },
+                                }
+                              : video,
+                          });
+                        }}
                       />
+                      Включить хромакей
                     </label>
-                    <Field
-                      label="Порог сходства, similarity (0,01–1)"
-                      min={0.01}
-                      max={1}
-                      step={0.01}
-                      value={material.key.similarity}
-                      onChange={(similarity) =>
-                        update({
-                          material: {
-                            ...material,
-                            key: { ...material.key, similarity },
-                          },
-                        })
-                      }
-                    />
-                    <Field
-                      label="Смешивание, blend (0–1)"
-                      max={1}
-                      step={0.01}
-                      value={material.key.blend}
-                      onChange={(blend) =>
-                        update({
-                          material: {
-                            ...material,
-                            key: { ...material.key, blend },
-                          },
-                        })
-                      }
-                    />
+                    {key && (
+                      <>
+                        <label>
+                          Цвет ключа, hex без #
+                          <input
+                            value={key.color}
+                            pattern="[0-9a-fA-F]{6}"
+                            onChange={(event) =>
+                              update({
+                                material: {
+                                  ...material,
+                                  key: {
+                                    ...key,
+                                    color: event.target.value,
+                                  },
+                                },
+                              })
+                            }
+                          />
+                        </label>
+                        <Field
+                          label="Порог сходства, similarity (0,01–1)"
+                          min={0.01}
+                          max={1}
+                          step={0.01}
+                          value={key.similarity}
+                          onChange={(similarity) =>
+                            update({
+                              material: {
+                                ...material,
+                                key: { ...key, similarity },
+                              },
+                            })
+                          }
+                        />
+                        <Field
+                          label="Смешивание, blend (0–1)"
+                          max={1}
+                          step={0.01}
+                          value={key.blend}
+                          onChange={(blend) =>
+                            update({
+                              material: {
+                                ...material,
+                                key: { ...key, blend },
+                              },
+                            })
+                          }
+                        />
+                      </>
+                    )}
                   </>
                 );
               })()}

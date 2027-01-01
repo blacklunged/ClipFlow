@@ -2,6 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { ClipFlowApi, UploadRole } from './api.js';
 import {
   type CatalogKind,
+  detectMediaChromaKey,
   getMediaCatalogEntry,
   listMediaCatalog,
   listWorkspaceRuns,
@@ -433,6 +434,7 @@ export function MediaPage({ api, csrfToken, id, tab }: MediaPageProps) {
   const [detail, setDetail] = useState<MediaCatalogEntry | null>(null);
   const [windowUrl, setWindowUrl] = useState<string>();
   const [detailBusy, setDetailBusy] = useState(false);
+  const [chromaKeyMessage, setChromaKeyMessage] = useState('');
   const [workspaceRuns, setWorkspaceRuns] = useState<WorkspaceRunSummary[]>([]);
   const [detailRuns, setDetailRuns] = useState<WorkspaceRunSummary[]>([]);
   const [runsLoading, setRunsLoading] = useState(false);
@@ -529,6 +531,23 @@ export function MediaPage({ api, csrfToken, id, tab }: MediaPageProps) {
     );
   }
   if (id && detail) {
+    async function detectChromaKey() {
+      if (detailBusy || !detail) return;
+      setDetailBusy(true);
+      setError(null);
+      setChromaKeyMessage('');
+      try {
+        const entry = await detectMediaChromaKey(detail.artifact.id, csrfToken);
+        setDetail(entry);
+        if (!entry.chromaKeyColor)
+          setChromaKeyMessage('Цвет не определён. Его можно задать в пресете.');
+      } catch (reason) {
+        setError(errorText(reason));
+      } finally {
+        setDetailBusy(false);
+      }
+    }
+
     async function remove() {
       if (
         !detail ||
@@ -622,6 +641,28 @@ export function MediaPage({ api, csrfToken, id, tab }: MediaPageProps) {
                 : 'Размеры не указаны'}
             </p>
             <p>{workspaceDate(detail.link.createdAt)}</p>
+            {!detail.removalPending &&
+              (detail.materialRole === 'banner' ||
+                detail.materialRole === 'midroll') && (
+                <div className="workspace-actions">
+                  {detail.chromaKeyColor && (
+                    <span>
+                      Хромакей{' '}
+                      <code>{detail.chromaKeyColor.toUpperCase()}</code>
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    disabled={detailBusy}
+                    onClick={() => void detectChromaKey()}
+                  >
+                    Определить цвет
+                  </button>
+                  {chromaKeyMessage && (
+                    <span role="status">{chromaKeyMessage}</span>
+                  )}
+                </div>
+              )}
             <p>
               {detail.tags.map((value) => (
                 <span className="workspace-tag" key={value}>
@@ -810,7 +851,14 @@ export function MediaPage({ api, csrfToken, id, tab }: MediaPageProps) {
           </button>
         </section>
       ) : (
-        <div className="workspace-grid" aria-busy={loading}>
+        <div
+          className={
+            kind === 'material'
+              ? 'workspace-material-list workspace-material-library'
+              : 'workspace-grid'
+          }
+          aria-busy={loading}
+        >
           {visible.map((entry) => (
             <article className="workspace-card" key={entry.artifact.id}>
               {kind === 'source' && !entry.removalPending && (
@@ -1020,7 +1068,10 @@ export function MaterialPicker({
     }
   };
   return (
-    <section className="workspace-panel" aria-label="Выбор материала">
+    <section
+      className="workspace-panel workspace-material-picker"
+      aria-label="Выбор материала"
+    >
       <div className="workspace-actions">
         <label>
           Поиск материала{' '}
@@ -1057,13 +1108,13 @@ export function MaterialPicker({
       {busy ? (
         <p role="status">Загрузка материалов…</p>
       ) : (
-        <div className="workspace-grid">
+        <div className="workspace-material-list">
           {items
             .filter(({ removalPending }) => !removalPending)
             .map((entry) => (
               <button
                 type="button"
-                className="workspace-card"
+                className="workspace-card workspace-material-option"
                 key={entry.artifact.id}
                 aria-pressed={value === entry.artifact.id}
                 onClick={() =>
@@ -1071,10 +1122,17 @@ export function MaterialPicker({
                 }
               >
                 <Thumbnail entry={entry} />
-                <span>
-                  {entry.materialRole ?? 'Материал'} · {entry.link.filename}
+                <span
+                  className="workspace-material-name"
+                  title={entry.link.filename}
+                >
+                  {entry.link.filename}
                 </span>
-                {value === entry.artifact.id && <strong>Выбрано</strong>}
+                {entry.chromaKeyColor && (
+                  <small title="Автоцвет хромакея">
+                    {entry.chromaKeyColor.toUpperCase()}
+                  </small>
+                )}
               </button>
             ))}
         </div>

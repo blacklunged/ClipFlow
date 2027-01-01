@@ -28,6 +28,7 @@ export interface MediaCatalogEntry {
   durationMs: number | null;
   width: number | null;
   height: number | null;
+  chromaKeyColor?: string | null;
 }
 
 export interface MediaCatalogQuery {
@@ -177,6 +178,16 @@ export function getMediaCatalogEntry(
   signal?: AbortSignal,
 ): Promise<MediaCatalogEntry> {
   return requestJson(`/media/${encodeURIComponent(artifactId)}`, { signal });
+}
+
+export function detectMediaChromaKey(
+  artifactId: string,
+  csrfToken: string,
+): Promise<MediaCatalogEntry> {
+  return requestJson(`/media/${encodeURIComponent(artifactId)}/chroma-key`, {
+    method: 'POST',
+    headers: { 'X-CSRF-Token': csrfToken },
+  });
 }
 
 export async function listWorkspaceRuns(

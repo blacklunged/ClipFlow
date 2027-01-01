@@ -34,13 +34,14 @@ export class MediaThumbnailService {
     actorId: string,
     artifactId: string,
     signal?: AbortSignal,
+    positionMs?: number,
   ): Promise<MediaThumbnailResult> {
     const media = await this.catalog.getStoredMedia(actorId, artifactId);
     if (!media) throw new MediaThumbnailError('MEDIA_NOT_FOUND');
     const isClip = media.link.role === 'clip';
     const isVideo = media.artifact.mediaType?.startsWith('video/') ?? false;
     const isImage = media.artifact.mediaType?.startsWith('image/') ?? false;
-    if (isVideo && media.link.role === 'video') {
+    if (isVideo && media.link.role === 'video' && positionMs === undefined) {
       const [thumbnail] = await this.previews.thumbnails({
         workId: media.link.workId,
         actorId,
@@ -59,11 +60,12 @@ export class MediaThumbnailService {
         height: thumbnail.height,
       };
     }
-    if (!isImage && !(isVideo && isClip))
+    if (!isImage && !(isVideo && (isClip || positionMs !== undefined)))
       throw new MediaThumbnailError('THUMBNAIL_UNAVAILABLE');
     const width = isClip ? CLIP_THUMBNAIL_WIDTH : THUMBNAIL_WIDTH;
     const height = isClip ? CLIP_THUMBNAIL_HEIGHT : THUMBNAIL_HEIGHT;
-    const cacheKey = `${media.artifact.sha256}:${width}x${height}`;
+    const seek = isVideo ? (positionMs ?? 500) : undefined;
+    const cacheKey = `${media.artifact.sha256}:${width}x${height}:${seek ?? 'image'}`;
     const cached = this.cache.get(cacheKey);
     if (cached) return cached;
     const inputPath = await this.materializer.materialize(
@@ -83,7 +85,7 @@ export class MediaThumbnailService {
           '1',
           '-filter_threads',
           '1',
-          ...(isClip ? ['-ss', '0.5'] : []),
+          ...(seek === undefined ? [] : ['-ss', String(seek / 1000)]),
           '-i',
           inputPath,
           '-map',
@@ -112,7 +114,7 @@ export class MediaThumbnailService {
       const result: MediaThumbnailResult = {
         bytes: await readFile(outputPath),
         mediaType: 'image/jpeg',
-        etag: `"${media.artifact.sha256}-${width}x${height}"`,
+        etag: `"${media.artifact.sha256}-${width}x${height}-${seek ?? 'image'}"`,
         width,
         height,
       };

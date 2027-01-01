@@ -74,13 +74,14 @@ test('image thumbnails are downscaled, cached by content and actor scoped', asyn
   }
 });
 
-test('clip thumbnails use a bounded vertical FFmpeg frame instead of source-video previews', async () => {
+test('clips and scene thumbnails seek directly without building a source frame index', async () => {
   const root = await mkdtemp(join(tmpdir(), 'clipflow-clip-thumbnail-test-'));
   const sourcePath = join(root, 'clip.mp4');
   await writeFile(sourcePath, Buffer.from('video fixture'));
   let previewCalls = 0;
   let ffmpegOptions: Record<string, unknown> | undefined;
   let argumentsUsed: readonly string[] = [];
+  let role = 'clip';
   const catalog = {
     getStoredMedia: async () => ({
       artifact: {
@@ -91,7 +92,7 @@ test('clip thumbnails use a bounded vertical FFmpeg frame instead of source-vide
         sha256: 'b'.repeat(64),
         mediaType: 'video/mp4',
       },
-      link: { workId: 'work-1', role: 'clip' },
+      link: { workId: 'work-1', role },
     }),
   };
   const materializer = {
@@ -128,6 +129,24 @@ test('clip thumbnails use a bounded vertical FFmpeg frame instead of source-vide
     assert.ok(
       argumentsUsed.some((argument) => argument.includes('scale=216:384')),
     );
+    role = 'video';
+    const scene = await service.get(
+      'operator-1',
+      'clip-artifact',
+      undefined,
+      5_472_740,
+    );
+    assert.equal(scene.width, 384);
+    assert.equal(scene.height, 216);
+    assert.equal(argumentsUsed[argumentsUsed.indexOf('-ss') + 1], '5472.74');
+    assert.equal(previewCalls, 0);
+    const anotherScene = await service.get(
+      'operator-1',
+      'clip-artifact',
+      undefined,
+      5_516_000,
+    );
+    assert.notEqual(anotherScene.etag, scene.etag);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

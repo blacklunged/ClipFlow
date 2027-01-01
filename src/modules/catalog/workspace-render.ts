@@ -5,9 +5,13 @@ import {
   parseBannerSettings,
 } from '../clips/composition/banner-settings.js';
 import { resolveBannerInterval } from '../clips/composition/banner-timing.js';
-import type { InsertSettings } from '../clips/composition/insert-settings.js';
+import {
+  DEFAULT_INSERT_FREEZE_BLUR,
+  type InsertSettings,
+} from '../clips/composition/insert-settings.js';
 import {
   type CompositionLayout,
+  type LayoutBackground,
   validateCompositionLayout,
 } from '../clips/composition/layout.js';
 import {
@@ -22,6 +26,7 @@ import { DEFAULT_WORKSPACE_SETTINGS } from './workspace-preset-settings.js';
 export interface WorkspaceMaterial {
   kind: 'image' | 'video' | 'audio';
   durationMs: number | null;
+  videoEndMs?: number | null;
   hasAudio?: boolean;
   mediaType?: string | null;
   sha256?: string;
@@ -82,31 +87,52 @@ export function workspaceRenderOptions(
         throw new CatalogValidationError('audioMix.music');
     }
   }
-  if (banner && insert) throw new CatalogValidationError('layers.advertising');
   let layout: CompositionLayout = { kind: 'cover', focusX, focusY, zoom };
-  if (kind === 'circle') {
-    if (!background) throw new CatalogValidationError('materials.background');
-    const material = requireMaterial(background, materials);
-    const ref = {
-      artifactId: background.artifactId,
-      sha256: background.sha256,
-      fit: 'cover',
-      focusX: 0.5,
-      focusY: 0.5,
-    } as const;
-    layout = validateCompositionLayout({
-      kind,
-      focusX,
-      focusY,
-      zoom,
-      centerX,
-      centerY,
-      sizeByWidth,
-      background:
+  if (kind !== 'cover') {
+    let backdrop: LayoutBackground = { kind: 'blur' };
+    const backgroundKind =
+      settings.layout.backgroundKind ?? (background ? 'asset' : 'blur');
+    if (backgroundKind === 'solid')
+      backdrop = {
+        kind: 'solid',
+        color: settings.layout.backgroundColor ?? '#000000',
+      };
+    if (backgroundKind === 'asset') {
+      if (!background) throw new CatalogValidationError('materials.background');
+      const material = requireMaterial(background, materials);
+      const ref = {
+        artifactId: background.artifactId,
+        sha256: background.sha256,
+        fit: 'cover',
+        focusX: 0.5,
+        focusY: 0.5,
+      } as const;
+      backdrop =
         material.kind === 'video'
           ? { ...ref, kind: 'video', startMs: 0, loop: true }
-          : { ...ref, kind: 'image' },
-    });
+          : { ...ref, kind: 'image' };
+    }
+    layout = validateCompositionLayout(
+      kind === 'contain'
+        ? {
+            kind,
+            centerX,
+            centerY,
+            widthByWidth: settings.layout.widthByWidth ?? 1,
+            heightByHeight: settings.layout.heightByHeight ?? 1,
+            background: backdrop,
+          }
+        : {
+            kind,
+            focusX,
+            focusY,
+            zoom,
+            centerX,
+            centerY,
+            sizeByWidth,
+            background: backdrop,
+          },
+    );
   }
   const options: WorkspaceRenderOptions = { layout };
   if (audioMix) options.audioMix = audioMix;
@@ -125,17 +151,33 @@ export function workspaceRenderOptions(
     options.banner = parseBannerSettings({
       material:
         media.kind === 'image'
-          ? { kind: 'png', artifactId }
+          ? {
+              kind: 'png',
+              artifactId,
+              ...(settings.bannerKeyColor
+                ? {
+                    key: {
+                      color: settings.bannerKeyColor.slice(1),
+                      similarity: 0.2,
+                      blend: 0.1,
+                    },
+                  }
+                : {}),
+            }
           : {
               kind: 'video',
               artifactId,
               startMs: 0,
               loop: true,
-              key: {
-                color: settings.bannerKeyColor ?? '#00ff00',
-                similarity: 0.2,
-                blend: 0.1,
-              },
+              ...(settings.bannerKeyColor === null
+                ? {}
+                : {
+                    key: {
+                      color: settings.bannerKeyColor?.slice(1) ?? '00ff00',
+                      similarity: 0.2,
+                      blend: 0.1,
+                    },
+                  }),
             },
       rect: settings.bannerRect ?? { ...BANNER_CANVAS, x: 0, y: 0 },
       timing:
@@ -144,20 +186,16 @@ export function workspaceRenderOptions(
           : { mode: 'interval', startMs, endMs },
       captionsOnTop: true,
     });
-    try {
-      resolveBannerInterval(options.banner.timing, scene);
-    } catch {
-      throw new CatalogValidationError('layers.banner.timing');
-    }
   }
   if (insert) {
     const media = requireMaterial(insert, materials);
     const startMs = insert.startMs ?? 0;
-    const endMs = insert.endMs ?? media.durationMs ?? 0;
+    const videoEndMs = media.videoEndMs ?? media.durationMs;
+    const endMs = insert.endMs ?? videoEndMs ?? 0;
     if (
       media.kind !== 'video' ||
-      !media.durationMs ||
-      endMs > media.durationMs ||
+      !videoEndMs ||
+      endMs > videoEndMs ||
       endMs <= startMs
     )
       throw new CatalogValidationError('materials.insert');
@@ -172,7 +210,40 @@ export function workspaceRenderOptions(
       leadMs: 0,
       audio: media.hasAudio ? 'source' : 'silence',
       captions: 'off',
+      fit: 'contain',
+      freezeBlur: settings.insertFreezeBlur ?? DEFAULT_INSERT_FREEZE_BLUR,
+      ...(settings.insertKeyColor
+        ? {
+            chromaKey: {
+              rect: settings.insertRect ?? { x: 0, y: 0, ...BANNER_CANVAS },
+              key: {
+                color: settings.insertKeyColor.slice(1),
+                similarity: 0.2,
+                blend: 0.1,
+              },
+            },
+          }
+        : {
+            overlayRect: settings.insertRect ?? {
+              x: 0,
+              y: 0,
+              ...BANNER_CANVAS,
+            },
+          }),
     };
+  }
+  if (options.banner) {
+    try {
+      const extra = options.insertion
+        ? options.insertion.endMs - options.insertion.startMs
+        : 0;
+      resolveBannerInterval(options.banner.timing, {
+        startMs: scene.startMs,
+        endMs: Math.min(Number.MAX_SAFE_INTEGER, scene.endMs + extra),
+      });
+    } catch {
+      throw new CatalogValidationError('layers.banner.timing');
+    }
   }
   return options;
 }

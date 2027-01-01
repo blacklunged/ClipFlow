@@ -1,5 +1,10 @@
 import { createHash } from 'node:crypto';
 import type { Sql } from 'postgres';
+import {
+  type EpisodeSelectionOptions,
+  isEpisodeSelectionModel,
+  MAX_EPISODE_SELECTION_CRITERIA_LENGTH,
+} from '../../contracts/episode-selection.js';
 import type { HighlightScene } from '../highlights/repository.js';
 import type { HighlightService } from '../highlights/service.js';
 import {
@@ -36,6 +41,7 @@ interface EpisodeSelection {
   count: number;
   minSeconds: number;
   maxSeconds: number;
+  selectionOptions?: EpisodeSelectionOptions;
 }
 
 export interface EpisodeSelectionMedia {
@@ -52,7 +58,12 @@ export interface EpisodeSceneEngine {
     input: EpisodeSelectionMedia &
       Pick<
         EpisodeSelection,
-        'genre' | 'framing' | 'count' | 'minSeconds' | 'maxSeconds'
+        | 'genre'
+        | 'framing'
+        | 'count'
+        | 'minSeconds'
+        | 'maxSeconds'
+        | 'selectionOptions'
       > & {
         recipeId?: RecipeId;
         recipePromptFingerprint?: string;
@@ -76,6 +87,29 @@ export class EpisodeSelectionError extends Error {
   }
 }
 
+export function parseEpisodeSelectionOptions(
+  value: unknown,
+): EpisodeSelectionOptions | undefined {
+  if (value === undefined) return undefined;
+  if (!value || typeof value !== 'object' || Array.isArray(value))
+    throw new EpisodeSelectionError('INVALID_EPISODE_SELECTION_OPTIONS');
+  const { model, criteria } = value as Record<string, unknown>;
+  if (
+    Object.keys(value).some((key) => key !== 'model' && key !== 'criteria') ||
+    (model !== undefined && !isEpisodeSelectionModel(model)) ||
+    (criteria !== undefined &&
+      (typeof criteria !== 'string' ||
+        criteria.length > MAX_EPISODE_SELECTION_CRITERIA_LENGTH ||
+        criteria.includes('\u0000')))
+  )
+    throw new EpisodeSelectionError('INVALID_EPISODE_SELECTION_OPTIONS');
+  const text = typeof criteria === 'string' ? criteria.trim() : '';
+  return {
+    ...(isEpisodeSelectionModel(model) ? { model } : {}),
+    ...(text ? { criteria: text } : {}),
+  };
+}
+
 function parse(value: unknown): EpisodeSelection {
   if (!value || typeof value !== 'object' || Array.isArray(value))
     throw new EpisodeSelectionError('INVALID_EPISODE_SELECTION');
@@ -90,6 +124,7 @@ function parse(value: unknown): EpisodeSelection {
     count,
     minSeconds,
     maxSeconds,
+    selectionOptions: rawSelectionOptions,
   } = value as Record<string, unknown>;
   if (
     typeof sourceArtifactId !== 'string' ||
@@ -120,6 +155,7 @@ function parse(value: unknown): EpisodeSelection {
     maxSeconds < minSeconds + 5
   )
     throw new EpisodeSelectionError('INVALID_EPISODE_SELECTION');
+  const selectionOptions = parseEpisodeSelectionOptions(rawSelectionOptions);
   return {
     kind: 'episode-selection-v1',
     sourceArtifactId,
@@ -132,6 +168,7 @@ function parse(value: unknown): EpisodeSelection {
     count,
     minSeconds,
     maxSeconds,
+    ...(selectionOptions ? { selectionOptions } : {}),
   };
 }
 

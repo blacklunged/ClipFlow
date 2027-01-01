@@ -114,6 +114,21 @@ export class MediaCatalogController {
     if (!entry) throw new NotFoundException();
     return entry;
   }
+
+  @Post(':artifactId/chroma-key')
+  @HttpCode(200)
+  async detectChromaKey(
+    @Req() request: IncomingMessage,
+    @Param('artifactId') artifactId: string,
+  ) {
+    const { actorId } = this.session.require(request, true);
+    const entry = await this.catalog.get(actorId, artifactId);
+    if (!entry || entry.removalPending) throw new NotFoundException();
+    if (entry.materialRole !== 'banner' && entry.materialRole !== 'midroll')
+      throw new BadRequestException('INVALID_MATERIAL_ROLE');
+    await this.catalog.detectChromaKey(actorId, artifactId, true);
+    return (await this.catalog.get(actorId, artifactId)) ?? entry;
+  }
 }
 
 @Controller('api/v1/works')
@@ -148,6 +163,8 @@ export class WorkMediaLinkController {
     )
       throw new BadRequestException('INVALID_FILENAME');
     try {
+      const catalogKind = parseCatalogKind(value.catalogKind);
+      const materialRole = parseMaterialRole(value.materialRole);
       const linked = await this.catalog.linkToWork({
         actorId,
         workId,
@@ -156,13 +173,14 @@ export class WorkMediaLinkController {
         ...(typeof value.filename === 'string'
           ? { filename: value.filename.trim() }
           : {}),
-        ...(parseCatalogKind(value.catalogKind)
-          ? { catalogKind: parseCatalogKind(value.catalogKind) }
-          : {}),
-        ...(parseMaterialRole(value.materialRole)
-          ? { materialRole: parseMaterialRole(value.materialRole) }
-          : {}),
+        ...(catalogKind ? { catalogKind } : {}),
+        ...(materialRole ? { materialRole } : {}),
       });
+      if (
+        catalogKind === 'material' &&
+        (materialRole === 'banner' || materialRole === 'midroll')
+      )
+        await this.catalog.detectChromaKey(actorId, artifactId);
       return {
         artifact: {
           id: linked.artifact.id,
@@ -204,8 +222,17 @@ export class MediaThumbnailController {
     @Req() request: IncomingMessage,
     @Param('artifactId') artifactId: string,
     @Res() response: ServerResponse,
+    @Query('positionMs') positionMs?: string,
   ): Promise<void> {
     const { actorId } = this.session.require(request);
+    const position = positionMs === undefined ? undefined : Number(positionMs);
+    if (
+      positionMs !== undefined &&
+      (typeof positionMs !== 'string' ||
+        !/^\d+$/.test(positionMs) ||
+        !Number.isSafeInteger(position))
+    )
+      throw new BadRequestException('INVALID_THUMBNAIL_POSITION');
     const abort = new AbortController();
     const onClose = () => {
       if (!response.writableEnded) abort.abort();
@@ -216,6 +243,7 @@ export class MediaThumbnailController {
         actorId,
         artifactId,
         abort.signal,
+        position,
       );
       response.setHeader('Content-Type', thumbnail.mediaType);
       response.setHeader('Content-Length', thumbnail.bytes.byteLength);

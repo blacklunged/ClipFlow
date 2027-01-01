@@ -22,7 +22,11 @@ import {
 } from '../../modules/clips/direct/direct-clip.js';
 import { RENDER_PROFILES } from '../../modules/clips/render/clip-renderer.js';
 import type { HighlightScene } from '../../modules/highlights/repository.js';
-import type { BackgroundEpisodeSelectionService } from '../../modules/pipeline/background-episode-selection.js';
+import {
+  type BackgroundEpisodeSelectionService,
+  EpisodeSelectionError,
+  parseEpisodeSelectionOptions,
+} from '../../modules/pipeline/background-episode-selection.js';
 import type { BackgroundRenderService } from '../../modules/pipeline/background-render.js';
 import type { WorkRepository } from '../../modules/pipeline/work.js';
 import {
@@ -30,7 +34,12 @@ import {
   recipePromptFingerprint,
 } from '../../modules/recipes/recipes.js';
 import type { MediaCatalogService } from '../../modules/sources/media-catalog.js';
+import {
+  type NormalizedMediaProbe,
+  videoTimelineEndMs,
+} from '../../modules/sources/media-probe.js';
 import type { WorkArtifactRepository } from '../../modules/sources/work-artifacts.js';
+import type { TranscriptionService } from '../../modules/transcription/service.js';
 import type { SqlRenderPresetRepository } from '../storage/sql-render-preset-repository.js';
 import {
   SqlWorkspaceRunRepository,
@@ -52,6 +61,8 @@ export type WorkspaceSceneOverrides = {
   settings?: Partial<WorkspacePresetSettings>;
   layers?: readonly RenderLayerRef[];
   captions?: RenderPreset['captions'];
+  audioMix?: RenderPreset['audioMix'];
+  renderProfile?: RenderPreset['renderProfile'];
 };
 
 export interface CreateWorkspaceRunInput {
@@ -89,6 +100,25 @@ function positiveInt(value: unknown, field: string): number {
   return value as number;
 }
 
+function validateSelectionRange({
+  sceneCount,
+  minDurationMs,
+  maxDurationMs,
+}: Pick<
+  WorkspacePresetSettings,
+  'sceneCount' | 'minDurationMs' | 'maxDurationMs'
+>) {
+  if (
+    sceneCount > 10 ||
+    minDurationMs % 1000 !== 0 ||
+    maxDurationMs % 1000 !== 0 ||
+    minDurationMs < 5000 ||
+    maxDurationMs > 180_000 ||
+    maxDurationMs < minDurationMs + 5000
+  )
+    throw new WorkspaceRunError('INVALID_SELECTION_RANGE', 'settings');
+}
+
 function settingsPatch(value: unknown): Partial<WorkspacePresetSettings> {
   if (value === undefined) return {};
   const raw = object(value, 'settings');
@@ -101,6 +131,9 @@ function settingsPatch(value: unknown): Partial<WorkspacePresetSettings> {
     'layout',
     'captionStyle',
     'insertAtMs',
+    'insertKeyColor',
+    'insertRect',
+    'insertFreezeBlur',
     'bannerRect',
     'bannerKeyColor',
   ];
@@ -163,7 +196,10 @@ function sceneOverrides(value: unknown): WorkspaceSceneOverrides {
   if (value === undefined) return {};
   const raw = object(value, 'overrides');
   const unexpected = Object.keys(raw).find(
-    (key) => !['settings', 'layers', 'captions'].includes(key),
+    (key) =>
+      !['settings', 'layers', 'captions', 'audioMix', 'renderProfile'].includes(
+        key,
+      ),
   );
   if (unexpected)
     throw new WorkspaceRunError('INVALID_REQUEST', `overrides.${unexpected}`);
@@ -176,6 +212,12 @@ function sceneOverrides(value: unknown): WorkspaceSceneOverrides {
     ...(raw.captions === undefined
       ? {}
       : { captions: raw.captions as RenderPreset['captions'] }),
+    ...(raw.audioMix === undefined
+      ? {}
+      : { audioMix: raw.audioMix as RenderPreset['audioMix'] }),
+    ...(raw.renderProfile === undefined
+      ? {}
+      : { renderProfile: raw.renderProfile as RenderPreset['renderProfile'] }),
   };
 }
 
@@ -265,6 +307,7 @@ export class WorkspaceRunsService {
       'enqueue'
     >,
     private readonly directClips: Pick<DirectClipService, 'register'>,
+    private readonly transcripts: Pick<TranscriptionService, 'list'>,
   ) {
     this.repository = new SqlWorkspaceRunRepository(db);
   }
@@ -296,13 +339,21 @@ export class WorkspaceRunsService {
         return run.status === 'stopped' ? 'stopped' : 'failed';
       return status ?? fallback;
     };
+    const recognitionStopped = run.recognitionErrorCode === 'ASR_STOPPED';
+    const recognitionError = recognitionStopped
+      ? null
+      : run.recognitionErrorCode;
     return {
       run: this.summary(run),
       presetSnapshot: run.presetSnapshot,
       settings: run.settings,
+      selectionOptions: parseEpisodeSelectionOptions(
+        run.processingSnapshot.selectionOptions,
+      ),
+      canReselect: this.reselectionTranscript(run) !== undefined,
       errorCode:
         scenes.find((scene) => scene.status === 'failed')?.errorCode ??
-        run.recognitionErrorCode ??
+        recognitionError ??
         selection?.errorCode ??
         null,
       scenes: scenes.map((scene) => this.sceneView(scene)),
@@ -315,14 +366,15 @@ export class WorkspaceRunsService {
                 operationId: 'recognition',
                 kind: 'recognition',
                 runId: run.recognitionRunId,
-                status: run.recognitionErrorCode
-                  ? 'failed'
-                  : operationStatus(
-                      recognition?.status,
-                      run.status === 'recognizing' ? 'queued' : 'completed',
-                    ),
-                errorCode:
-                  run.recognitionErrorCode ?? recognition?.errorCode ?? null,
+                status: recognitionStopped
+                  ? 'stopped'
+                  : recognitionError
+                    ? 'failed'
+                    : operationStatus(
+                        recognition?.status,
+                        run.status === 'recognizing' ? 'queued' : 'completed',
+                      ),
+                errorCode: recognitionError ?? recognition?.errorCode ?? null,
               },
             ]
           : []),
@@ -397,6 +449,16 @@ export class WorkspaceRunsService {
       preset.processingPresetVersion,
     );
     const direct = definition.mode === 'direct';
+    let selectionOptions: ReturnType<typeof parseEpisodeSelectionOptions>;
+    try {
+      selectionOptions = direct
+        ? undefined
+        : parseEpisodeSelectionOptions(body.selectionOptions);
+    } catch (error) {
+      if (error instanceof EpisodeSelectionError)
+        throw new WorkspaceRunError(error.code, 'selectionOptions');
+      throw error;
+    }
     if (
       (direct &&
         preset.renderProfile !== PASS_THROUGH_RENDER_PROFILE &&
@@ -425,17 +487,7 @@ export class WorkspaceRunsService {
       )
         throw new WorkspaceRunError('TRANSCRIPT_REQUIRED', 'transcript');
     }
-    if (!direct) {
-      if (
-        merged.sceneCount > 10 ||
-        merged.minDurationMs % 1000 !== 0 ||
-        merged.maxDurationMs % 1000 !== 0 ||
-        merged.minDurationMs < 5_000 ||
-        merged.maxDurationMs > 180_000 ||
-        merged.maxDurationMs < merged.minDurationMs + 5_000
-      )
-        throw new WorkspaceRunError('INVALID_SELECTION_RANGE', 'settings');
-    }
+    if (!direct) validateSelectionRange(merged);
 
     const needsDirectRecognition =
       direct && captions.enabled && transcript === undefined;
@@ -463,6 +515,7 @@ export class WorkspaceRunsService {
       presetSnapshot: presetSnapshot as unknown as Record<string, unknown>,
       processingSnapshot: {
         ...workspaceProcessingSnapshot(preset),
+        ...(selectionOptions ? { selectionOptions } : {}),
         transcript: transcript
           ? {
               transcriptId: (transcript as Record<string, unknown>)
@@ -514,7 +567,10 @@ export class WorkspaceRunsService {
     if (!run) throw new WorkspaceRunError('NOT_FOUND');
     if (run.status !== 'recognizing' && run.status !== 'selecting') return;
     if (run.selectionRunId) return;
-    if (run.processingSnapshot.mode === 'direct') {
+    if (
+      run.processingSnapshot.mode === 'direct' ||
+      run.processingSnapshot.reusedFromRunId
+    ) {
       await this.repository.setDirectTranscript(runId, actorId, {
         transcriptId: text(transcriptId, 'transcriptId'),
         revision: positiveInt(revision, 'revision'),
@@ -530,6 +586,162 @@ export class WorkspaceRunsService {
     );
   }
 
+  async applyPreset(actorId: string, runId: string, input: unknown) {
+    const body = object(input, 'body');
+    const presetWorkId = text(body.presetWorkId, 'presetWorkId');
+    const presetId = text(body.presetId, 'presetId');
+    const presetVersion = positiveInt(body.presetVersion, 'presetVersion');
+    const detail = await this.repository.detail(runId, actorId);
+    if (!detail) throw new WorkspaceRunError('NOT_FOUND');
+    if (
+      !detail.scenes.length ||
+      detail.run.status === 'recognizing' ||
+      detail.run.status === 'selecting'
+    )
+      throw new WorkspaceRunError('SCENES_NOT_READY');
+    const snapshot = await this.presetRepository.get(
+      presetWorkId,
+      actorId,
+      presetId,
+      presetVersion,
+    );
+    if (!snapshot) throw new WorkspaceRunError('PRESET_NOT_FOUND');
+    const { preset } = snapshot;
+    if (
+      preset.renderProfile !== PASS_THROUGH_RENDER_PROFILE &&
+      !Object.hasOwn(RENDER_PROFILES, preset.renderProfile)
+    )
+      throw new WorkspaceRunError(
+        'UNSUPPORTED_RENDER_PROFILE',
+        'renderProfile',
+      );
+    const { sourceWorkId, sourceArtifactId, processingSnapshot } = detail.run;
+    let transcript = processingSnapshot.transcript;
+    if (!transcript && preset.captions.enabled) {
+      const existing = (
+        await this.transcripts.list(sourceWorkId, actorId)
+      ).find(({ audioArtifactId }) => audioArtifactId === sourceArtifactId);
+      if (existing)
+        transcript = { transcriptId: existing.id, revision: existing.revision };
+    }
+    await this.linkMaterials(actorId, sourceWorkId, preset.layers);
+    if (preset.audioMix?.music) {
+      await this.mediaCatalog.linkToWork({
+        actorId,
+        workId: sourceWorkId,
+        artifactId: preset.audioMix.music.artifactId,
+        role: 'audio',
+        catalogKind: 'material',
+        materialRole: 'audio',
+      });
+    }
+    const created = await this.repository.create({
+      actorId,
+      sourceWorkId,
+      sourceArtifactId,
+      presetWorkId,
+      presetId,
+      presetVersion,
+      presetSnapshot: snapshot as unknown as Record<string, unknown>,
+      processingSnapshot: {
+        ...processingSnapshot,
+        transcript: transcript ?? null,
+        reusedFromRunId: runId,
+      },
+      settings: {
+        workspace: {
+          ...mergeSettings(
+            preset.workspace ?? DEFAULT_WORKSPACE_SETTINGS,
+            {},
+            presetId,
+          ),
+          autoRender: false,
+        },
+        layers: preset.layers,
+        captions: preset.captions,
+      },
+      status: preset.captions.enabled && !transcript ? 'recognizing' : 'ready',
+      autoRender: false,
+      initialScenes: detail.scenes.map(
+        ({
+          startMs,
+          endMs,
+          title,
+          selected,
+          sourceHighlightId,
+          sourceHighlightRevision,
+        }) => ({
+          startMs,
+          endMs,
+          title,
+          selected,
+          sourceHighlightId,
+          sourceHighlightRevision,
+        }),
+      ),
+    });
+    return this.get(created.id, actorId);
+  }
+
+  async reselectScenes(actorId: string, runId: string, input: unknown) {
+    const body = object(input, 'body');
+    const run = await this.repository.get(runId, actorId);
+    if (!run) throw new WorkspaceRunError('NOT_FOUND');
+    const transcript = this.reselectionTranscript(run);
+    if (!transcript)
+      throw new WorkspaceRunError('TRANSCRIPT_REQUIRED', 'transcript');
+    const settings = settingsFrom(run.settings);
+    const selection = {
+      sceneCount: positiveInt(body.sceneCount, 'sceneCount'),
+      minDurationMs: positiveInt(body.minDurationMs, 'minDurationMs'),
+      maxDurationMs: positiveInt(body.maxDurationMs, 'maxDurationMs'),
+    };
+    validateSelectionRange(selection);
+    return this.create(actorId, {
+      sourceWorkId: run.sourceWorkId,
+      sourceArtifactId: run.sourceArtifactId,
+      presetWorkId: run.presetWorkId,
+      presetId: run.presetId,
+      presetVersion: run.presetVersion,
+      settings: {
+        ...settings.workspace,
+        ...selection,
+        autoRender: false,
+      },
+      captions: settings.captions,
+      layers: settings.layers,
+      transcript,
+      selectionOptions:
+        body.selectionOptions ?? run.processingSnapshot.selectionOptions,
+    });
+  }
+
+  private reselectionTranscript(run: WorkspaceRunRow) {
+    const { processingPresetId, processingPresetVersion } =
+      this.snapshot(run).preset;
+    if (
+      getProcessingPreset(processingPresetId, processingPresetVersion).mode ===
+      'direct'
+    )
+      return undefined;
+    const transcript = run.processingSnapshot.transcript as
+      | { transcriptId?: unknown; revision?: unknown }
+      | null
+      | undefined;
+    if (
+      typeof transcript?.transcriptId !== 'string' ||
+      !transcript.transcriptId ||
+      typeof transcript.revision !== 'number' ||
+      !Number.isSafeInteger(transcript.revision) ||
+      transcript.revision < 1
+    )
+      return undefined;
+    return {
+      transcriptId: transcript.transcriptId,
+      revision: transcript.revision,
+    };
+  }
+
   private async startEpisodeSelection(
     run: WorkspaceRunRow,
     actorId: string,
@@ -541,6 +753,9 @@ export class WorkspaceRunsService {
     const recipe = getRecipe(snapshot.preset.processingPresetId);
     const genre =
       recipe.recipeId === 'standup-highlights-v1' ? 'standup' : 'series';
+    const selectionOptions = parseEpisodeSelectionOptions(
+      run.processingSnapshot.selectionOptions,
+    );
     const accepted = await this.episodeSelections.enqueue(
       run.sourceWorkId,
       actorId,
@@ -555,6 +770,7 @@ export class WorkspaceRunsService {
         count: Math.min(settings.sceneCount, 10),
         minSeconds: settings.minDurationMs / 1000,
         maxSeconds: settings.maxDurationMs / 1000,
+        ...(selectionOptions ? { selectionOptions } : {}),
       },
       run.selectionRequestKey ?? `workspace-selection-${run.id}`,
     );
@@ -607,6 +823,9 @@ export class WorkspaceRunsService {
             'layout',
             'captionStyle',
             'insertAtMs',
+            'insertKeyColor',
+            'insertRect',
+            'insertFreezeBlur',
             'bannerRect',
             'bannerKeyColor',
           ].some((field) =>
@@ -686,27 +905,44 @@ export class WorkspaceRunsService {
         (typeof sceneBody.title !== 'string' || sceneBody.title.length > 120)
       )
         throw new WorkspaceRunError('INVALID_REQUEST', `scenes.${index}.title`);
-      const effectiveOverrides =
+      const patchOverrides =
         sceneBody.overrides === undefined
           ? undefined
-          : this.resolveOverrides(
-              snapshot.preset,
-              runSettings,
-              sceneBody.overrides,
-            );
-      if (effectiveOverrides)
+          : sceneOverrides(sceneBody.overrides);
+      const effectiveOverrides =
+        patchOverrides && Object.keys(patchOverrides).length
+          ? this.resolveOverrides(snapshot.preset, runSettings, patchOverrides)
+          : undefined;
+      if (effectiveOverrides) {
         await this.linkMaterials(
           actorId,
           detail.run.sourceWorkId,
           effectiveOverrides.layers,
         );
+        if (effectiveOverrides.audioMix?.music) {
+          await this.mediaCatalog.linkToWork({
+            actorId,
+            workId: detail.run.sourceWorkId,
+            artifactId: effectiveOverrides.audioMix.music.artifactId,
+            role: 'audio',
+            catalogKind: 'material',
+            materialRole: 'audio',
+          });
+        }
+      }
       const overrides = effectiveOverrides
         ? {
             settings: effectiveOverrides.workspace,
             layers: effectiveOverrides.layers,
             captions: effectiveOverrides.captions,
+            ...(patchOverrides?.audioMix !== undefined
+              ? { audioMix: effectiveOverrides.audioMix }
+              : {}),
+            ...(patchOverrides?.renderProfile !== undefined
+              ? { renderProfile: effectiveOverrides.renderProfile }
+              : {}),
           }
-        : undefined;
+        : patchOverrides;
       parsed.push({
         id: sceneId,
         patch: {
@@ -726,23 +962,15 @@ export class WorkspaceRunsService {
         },
       });
     }
-    for (const item of parsed) {
-      if (
-        !(await this.repository.updateScene(
-          runId,
-          actorId,
-          item.id,
-          item.patch,
-        ))
-      )
-        throw new WorkspaceRunError('SCENE_NOT_EDITABLE');
-    }
+    if (!(await this.repository.updateScenes(runId, actorId, parsed)))
+      throw new WorkspaceRunError('SCENE_NOT_EDITABLE');
     const transcript = detail.run.processingSnapshot.transcript as
       | { transcriptId: string; revision: number }
       | null
       | undefined;
     const directNeedsTranscript =
-      detail.run.processingSnapshot.mode === 'direct' &&
+      (detail.run.processingSnapshot.mode === 'direct' ||
+        detail.run.processingSnapshot.reusedFromRunId) &&
       !transcript &&
       (runSettings.captions.enabled ||
         detail.scenes.some((scene) => {
@@ -903,17 +1131,34 @@ export class WorkspaceRunsService {
     };
   }
 
-  async previewScene(actorId: string, runId: string, sceneId: string) {
+  async previewScene(
+    actorId: string,
+    runId: string,
+    sceneId: string,
+    draft?: unknown,
+  ) {
     const detail = await this.repository.detail(runId, actorId);
     if (!detail) throw new WorkspaceRunError('NOT_FOUND');
     const scene = detail.scenes.find((item) => item.id === sceneId);
     if (!scene) throw new WorkspaceRunError('SCENE_NOT_FOUND');
+    const request = draft === undefined ? {} : object(draft, 'body');
+    const startMs = request.startMs ?? scene.startMs;
+    const endMs = request.endMs ?? scene.endMs;
+    if (
+      typeof startMs !== 'number' ||
+      typeof endMs !== 'number' ||
+      !Number.isSafeInteger(startMs) ||
+      !Number.isSafeInteger(endMs) ||
+      startMs < 0 ||
+      endMs <= startMs
+    )
+      throw new WorkspaceRunError('INVALID_SCENE_RANGE');
     const snapshot = this.snapshot(detail.run);
     const runSettings = settingsFrom(detail.run.settings);
     const override = this.resolveOverrides(
       snapshot.preset,
       runSettings,
-      scene.overrides,
+      request.overrides ?? scene.overrides,
     );
     const transcript = detail.run.processingSnapshot.transcript as
       | { transcriptId: string; revision: number }
@@ -921,19 +1166,34 @@ export class WorkspaceRunsService {
       | undefined;
     if (override.captions.enabled && !transcript)
       throw new WorkspaceRunError('TRANSCRIPT_REQUIRED', 'transcript');
+    if (request.overrides !== undefined) {
+      await this.linkMaterials(
+        actorId,
+        detail.run.sourceWorkId,
+        override.layers,
+      );
+      if (override.audioMix?.music)
+        await this.mediaCatalog.linkToWork({
+          actorId,
+          workId: detail.run.sourceWorkId,
+          artifactId: override.audioMix.music.artifactId,
+          role: 'audio',
+          catalogKind: 'material',
+          materialRole: 'audio',
+        });
+    }
     const preset: RenderPreset = {
       ...snapshot.preset,
       layers: override.layers,
       workspace: override.workspace,
       captions: override.captions,
+      audioMix: override.audioMix,
       renderProfile: 'vertical-360-preview',
     };
     const links = await this.artifacts.list(detail.run.sourceWorkId, actorId);
     const materials = new Map(
       links.map(({ artifact, link }) => {
-        const probe = link.metadata.probe as
-          | { durationMs?: number; streams?: readonly { kind?: string }[] }
-          | undefined;
+        const probe = link.metadata.probe as NormalizedMediaProbe | undefined;
         return [
           artifact.id,
           {
@@ -944,6 +1204,7 @@ export class WorkspaceRunsService {
                   ? ('audio' as const)
                   : ('video' as const),
             durationMs: probe?.durationMs ?? null,
+            videoEndMs: videoTimelineEndMs(probe),
             sha256: artifact.sha256,
             hasAudio: Boolean(
               probe?.streams?.some((stream) => stream.kind === 'audio'),
@@ -953,15 +1214,18 @@ export class WorkspaceRunsService {
         ] as const;
       }),
     );
-    const options = workspaceRenderOptions(preset, materials, scene);
+    const options = workspaceRenderOptions(preset, materials, {
+      startMs,
+      endMs,
+    });
     const { captionStyle: previewCaptionStyle, ...previewOptions } = options;
     return this.backgroundRenders.enqueue(
       detail.run.sourceWorkId,
       actorId,
       {
         sourceArtifactId: detail.run.sourceArtifactId,
-        startMs: scene.startMs,
-        endMs: scene.endMs,
+        startMs,
+        endMs,
         profile: 'vertical-360-preview',
         ...(preset.captions.enabled && transcript
           ? { captions: transcript }
@@ -970,14 +1234,7 @@ export class WorkspaceRunsService {
           ? { captionStyle: previewCaptionStyle }
           : {}),
         ...previewOptions,
-        idempotencyKey: `workspace-preview-${hash({
-          runId,
-          sceneId,
-          settings: override,
-          startMs: scene.startMs,
-          endMs: scene.endMs,
-          transcript,
-        })}`,
+        idempotencyKey: `workspace-preview-${randomUUID()}`,
       },
       { workspacePreview: true },
     );
@@ -1071,17 +1328,16 @@ export class WorkspaceRunsService {
         layers: override.layers,
         workspace: override.workspace,
         captions: override.captions,
+        audioMix: override.audioMix,
         renderProfile:
-          run.processingSnapshot.mode === 'direct'
+          override.renderProfile === PASS_THROUGH_RENDER_PROFILE
             ? 'vertical-1080-v1'
-            : snapshot.preset.renderProfile,
+            : override.renderProfile,
       };
       const links = await this.artifacts.list(run.sourceWorkId, actorId);
       const materials = new Map(
         links.map(({ artifact, link }) => {
-          const probe = link.metadata.probe as
-            | { durationMs?: number; streams?: readonly { kind?: string }[] }
-            | undefined;
+          const probe = link.metadata.probe as NormalizedMediaProbe | undefined;
           return [
             artifact.id,
             {
@@ -1092,6 +1348,7 @@ export class WorkspaceRunsService {
                     ? ('audio' as const)
                     : ('video' as const),
               durationMs: probe?.durationMs ?? null,
+              videoEndMs: videoTimelineEndMs(probe),
               sha256: artifact.sha256,
               hasAudio: Boolean(
                 probe?.streams?.some((stream) => stream.kind === 'audio'),
@@ -1112,6 +1369,8 @@ export class WorkspaceRunsService {
         | { transcriptId: string; revision: number }
         | null
         | undefined;
+      if (effectivePreset.captions.enabled && !transcript)
+        throw new WorkspaceRunError('TRANSCRIPT_REQUIRED', 'transcript');
       const renderBody = {
         sourceArtifactId: run.sourceArtifactId,
         startMs: reservation.startMs,
@@ -1227,21 +1486,40 @@ export class WorkspaceRunsService {
     preset: RenderPreset,
     base: ResolvedRunSettings,
     raw: unknown,
-  ): ResolvedRunSettings {
+  ): ResolvedRunSettings & Pick<RenderPreset, 'audioMix' | 'renderProfile'> {
     const patch = sceneOverrides(raw);
     const workspace = patch.settings
       ? mergeSettings(base.workspace, patch.settings, preset.id)
       : base.workspace;
     const layers = parseLayers(patch.layers, base.layers, preset);
     const captions = this.parseCaptions(patch.captions, base.captions);
-    return { workspace, layers, captions };
+    const renderProfile = patch.renderProfile ?? preset.renderProfile;
+    if (
+      renderProfile !== PASS_THROUGH_RENDER_PROFILE &&
+      !Object.hasOwn(RENDER_PROFILES, renderProfile)
+    )
+      throw new WorkspaceRunError(
+        'UNSUPPORTED_RENDER_PROFILE',
+        'renderProfile',
+      );
+    let audioMix = preset.audioMix;
+    if (patch.audioMix !== undefined) {
+      try {
+        audioMix = parseRenderPreset({
+          ...preset,
+          audioMix: patch.audioMix,
+        }).audioMix;
+      } catch {
+        throw new WorkspaceRunError('INVALID_REQUEST', 'overrides.audioMix');
+      }
+    }
+    return { workspace, layers, captions, audioMix, renderProfile };
   }
 
   private usesDirectRegistration(
     run: WorkspaceRunRow,
     scene: WorkspaceRunSceneRow,
   ): boolean {
-    if (run.processingSnapshot.mode !== 'direct') return false;
     const preset = this.snapshot(run).preset;
     const effective = this.resolveOverrides(
       preset,
@@ -1249,7 +1527,11 @@ export class WorkspaceRunsService {
       scene.overrides,
     );
     return workspaceDirectUsesPassThrough(
-      preset,
+      {
+        ...preset,
+        audioMix: effective.audioMix,
+        renderProfile: effective.renderProfile,
+      },
       effective.workspace,
       effective.layers,
       effective.captions,
@@ -1321,9 +1603,50 @@ export class WorkspaceRunsService {
       sceneCount: run.sceneCount,
       completedSceneCount: run.completedSceneCount,
       failedSceneCount: run.failedSceneCount,
+      progress: this.progress(run),
       selectionRunId: run.selectionRunId,
       createdAt: run.createdAt,
       updatedAt: run.updatedAt,
+    };
+  }
+
+  private progress(run: WorkspaceRunRow) {
+    const {
+      status,
+      asrTiming,
+      asrStartedAt,
+      renderStartedAt,
+      renderRemainingMs,
+    } = run;
+    if (
+      status !== 'recognizing' &&
+      status !== 'selecting' &&
+      status !== 'rendering'
+    )
+      return null;
+    const now = Date.now();
+    let remainingMs: number | null = null;
+    if (
+      status === 'recognizing' &&
+      asrTiming &&
+      asrStartedAt &&
+      asrTiming.processedAudioMs > 0
+    ) {
+      const estimatedTotalMs =
+        (asrTiming.elapsedMs * asrTiming.remainingAudioMs) /
+        asrTiming.processedAudioMs;
+      const left = estimatedTotalMs - (now - asrStartedAt.getTime());
+      if (left > 0) remainingMs = left;
+    } else if (status === 'rendering') {
+      if (renderRemainingMs && renderRemainingMs > 0)
+        remainingMs = renderRemainingMs;
+    }
+    return {
+      elapsedMs: Math.max(
+        0,
+        now - (renderStartedAt ?? run.createdAt).getTime(),
+      ),
+      remainingMs,
     };
   }
 

@@ -874,6 +874,74 @@ test('renders all composition shapes with plain, banner, and insertion layers', 
     assert.deepEqual(projected.conflicts, []);
     await writeFile(insertionCaptions, generateAss(projected.cues));
 
+    const videoBanner = join(directory, 'banner.mp4');
+    await executor.run([
+      '-hide_banner',
+      '-nostdin',
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=0xffa020:size=240x120:rate=30:duration=2',
+      '-c:v',
+      'libx264',
+      '-pix_fmt',
+      'yuv420p',
+      videoBanner,
+    ]);
+    for (const mediaKind of ['png', 'video'] as const) {
+      const combinedOutput = join(
+        directory,
+        `square-with-${mediaKind}-and-midroll.mp4`,
+      );
+      await renderer.render({
+        inputPath: source,
+        outputPath: combinedOutput,
+        startMs: 0,
+        endMs: 2400,
+        profile: 'vertical-360-preview',
+        layout: shapes[2],
+        subtitlePath: insertionCaptions,
+        banner: {
+          inputPath: mediaKind === 'png' ? banner : videoBanner,
+          streamIndex: 0,
+          interval: { startMs: 800, endMs: 2400 },
+          ...(mediaKind === 'video'
+            ? {
+                video: { startMs: 0 },
+              }
+            : {}),
+          rect: { x: 360, y: 840, width: 360, height: 240 },
+        },
+        insertion: {
+          inputPath: insertion,
+          streamIndex: 0,
+          audio: 'source',
+          map: insertMap,
+          fit: 'contain',
+          overlayRect: { x: 90, y: 480, width: 900, height: 960 },
+        },
+      });
+      const bannerOffset = (300 * width + 180) * 3;
+      for (const time of [1.1, 1.65, 2.15]) {
+        const { [bannerOffset]: red, [bannerOffset + 1]: green } =
+          await rgbFrame(combinedOutput, width, height, time);
+        assert.ok(
+          red > 220 && green > 100,
+          `${mediaKind} banner visible at ${time}s`,
+        );
+      }
+      const during = await rgbFrame(combinedOutput, width, height, 1.65);
+      const midrollOffset = (300 * width + 100) * 3;
+      assert.ok(during[midrollOffset + 2] > 170 && during[midrollOffset] < 60);
+      const outsideInsert = (60 * width + 180) * 3;
+      assert.ok(
+        during
+          .subarray(outsideInsert, outsideInsert + 3)
+          .every((value) => value < 40),
+      );
+    }
+
     for (const shape of shapes) {
       for (const variant of ['plain', 'banner', 'insertion'] as const) {
         const output = join(directory, `${shape.kind}-${variant}.mp4`);

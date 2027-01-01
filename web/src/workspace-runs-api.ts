@@ -1,3 +1,4 @@
+import type { EpisodeSelectionOptions } from '../../src/contracts/episode-selection.js';
 import type {
   RenderLayerRef,
   RenderPresetSnapshot,
@@ -22,6 +23,11 @@ export interface WorkspaceRunOverrides {
   layers?: readonly RenderLayerRef[];
 }
 
+export interface WorkspaceSceneOverrides extends WorkspaceRunOverrides {
+  audioMix?: RenderPresetSnapshot['preset']['audioMix'];
+  renderProfile?: RenderPresetSnapshot['preset']['renderProfile'];
+}
+
 export interface WorkspaceRunSummary {
   id: string;
   sourceWorkId: string;
@@ -37,6 +43,7 @@ export interface WorkspaceRunSummary {
   sceneCount: number;
   completedSceneCount: number;
   failedSceneCount: number;
+  progress?: { elapsedMs: number; remainingMs: number | null } | null;
 }
 
 export interface WorkspaceRunScene {
@@ -47,7 +54,7 @@ export interface WorkspaceRunScene {
   title: string | null;
   selectionReason?: string | null;
   selected: boolean;
-  overrides?: WorkspaceRunOverrides;
+  overrides?: WorkspaceSceneOverrides;
   status: WorkspaceSceneStatus;
   artifactId?: string | null;
   versionId?: string | null;
@@ -71,6 +78,8 @@ export interface WorkspaceRunDetail {
     captions: RenderPresetSnapshot['preset']['captions'];
   };
   errorCode?: string | null;
+  selectionOptions?: EpisodeSelectionOptions;
+  canReselect?: boolean;
   scenes: WorkspaceRunScene[];
   operations: WorkspaceRunOperation[];
 }
@@ -82,6 +91,7 @@ export interface WorkspaceRunInput extends WorkspaceRunOverrides {
   presetId: string;
   presetVersion: number;
   transcript?: { transcriptId: string; revision: number };
+  selectionOptions?: EpisodeSelectionOptions;
 }
 
 const pathFor = (id: string, suffix = '') =>
@@ -130,6 +140,42 @@ export function getWorkspaceRun(
   );
 }
 
+export function reselectWorkspaceScenes(
+  api: ClipFlowApi,
+  csrfToken: string,
+  id: string,
+  input: {
+    sceneCount: number;
+    minDurationMs: number;
+    maxDurationMs: number;
+    selectionOptions: EpisodeSelectionOptions;
+  },
+) {
+  return api.json<WorkspaceRunDetail>(
+    pathFor(id, '/reselect-scenes'),
+    'POST',
+    input,
+    csrfToken,
+  );
+}
+
+export function applyWorkspaceRunPreset(
+  api: ClipFlowApi,
+  csrfToken: string,
+  id: string,
+  preset: Pick<
+    WorkspaceRunInput,
+    'presetWorkId' | 'presetId' | 'presetVersion'
+  >,
+) {
+  return api.json<WorkspaceRunDetail>(
+    pathFor(id, '/apply-preset'),
+    'POST',
+    preset,
+    csrfToken,
+  );
+}
+
 export function saveWorkspaceScenes(
   api: ClipFlowApi,
   csrfToken: string,
@@ -156,7 +202,9 @@ export function renderWorkspaceScenes(
   id: string,
   sceneIds: string[],
 ) {
-  return api.json(pathFor(id, '/renders'), 'POST', { sceneIds }, csrfToken);
+  return api.json<{
+    items: { sceneId: string; status: string; errorCode?: string | null }[];
+  }>(pathFor(id, '/renders'), 'POST', { sceneIds }, csrfToken);
 }
 
 export function retryWorkspaceOperation(
@@ -173,23 +221,38 @@ export function retryWorkspaceOperation(
   );
 }
 
+export function stopWorkspaceRun(
+  api: ClipFlowApi,
+  csrfToken: string,
+  id: string,
+) {
+  return api.json(pathFor(id, '/stop'), 'POST', {}, csrfToken);
+}
+
 export async function previewWorkspaceScene(
   api: ClipFlowApi,
   csrfToken: string,
   id: string,
   sceneId: string,
+  draft?: Pick<WorkspaceRunScene, 'startMs' | 'endMs' | 'overrides'>,
+  signal?: AbortSignal,
 ) {
   const response = await api.json<BackgroundRenderAcceptedView>(
     pathFor(id, '/previews'),
     'POST',
-    { sceneId },
+    { sceneId, ...draft },
     csrfToken,
+    signal,
   );
-  const run = await api.waitForRun(response.runId, { pollIntervalMs: 1000 });
+  const run = await api.waitForRun(response.runId, {
+    pollIntervalMs: 1000,
+    timeoutMs: 600_000,
+    signal,
+  });
   const step = run.steps.find(({ id }) => id === response.stepId);
   if (run.status !== 'succeeded' || !step?.acceptedResultRef)
     throw new Error(
-      `Предпросмотр не собран. ${step?.latestAttempt?.failureCode ?? ''}`,
+      step?.latestAttempt?.failureCode ?? 'Предпросмотр не собран.',
     );
   return api.artifactContentUrl(step.acceptedResultRef.id);
 }

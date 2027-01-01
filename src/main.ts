@@ -76,6 +76,7 @@ import { FfmpegSilenceDetector } from './infrastructure/media/ffmpeg-silence-det
 import { FfmpegSourcePreview } from './infrastructure/media/ffmpeg-source-preview.js';
 import { FfmpegSourceWindow } from './infrastructure/media/ffmpeg-source-window.js';
 import { FfprobeMediaProbe } from './infrastructure/media/ffprobe-media-probe.js';
+import { MediaChromaKeyDetector } from './infrastructure/media/media-chroma-key.js';
 import { MediaThumbnailService } from './infrastructure/media/media-thumbnail.js';
 import { PinnedCaptionFontVerifier } from './infrastructure/media/pinned-caption-font.js';
 import { getDefaultMediaResourceManager } from './infrastructure/process/media-resources.js';
@@ -2555,7 +2556,10 @@ async function bootstrap(): Promise<void> {
     remoteConfig.credentialTtlMs,
   );
   const exchange = new WorkExchange(works, artifacts);
-  const mediaCatalog = new MediaCatalogService(db);
+  const mediaCatalog = new MediaCatalogService(
+    db,
+    new MediaChromaKeyDetector(artifactStorage.materializer, executor),
+  );
   const workspaceRuns = new WorkspaceRunsService(
     db,
     works,
@@ -2565,6 +2569,7 @@ async function bootstrap(): Promise<void> {
     episodeSelections,
     backgroundRenders,
     directClips,
+    transcripts,
   );
   async function removeAcceptedArtifact(id: string) {
     const artifact = await artifacts.getPendingRemoval(id);

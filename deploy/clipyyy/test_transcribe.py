@@ -21,6 +21,14 @@ SPEC.loader.exec_module(wrapper)
 
 
 class TranscribeContractTests(unittest.TestCase):
+    def test_native_thread_budget_can_use_all_available_cpus(self) -> None:
+        with patch.dict(os.environ, {"CLIPFLOW_ASR_CPU_THREADS": "12"}, clear=True), patch.object(
+            os, "sched_getaffinity", return_value=set(range(8)), create=True
+        ):
+            self.assertEqual(wrapper._limit_cpu(), 8)
+            self.assertEqual(os.environ["OMP_NUM_THREADS"], "8")
+            self.assertEqual(os.environ["OMP_THREAD_LIMIT"], "8")
+
     def test_main_emits_pinned_shape_and_scrubs_llm_credentials(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

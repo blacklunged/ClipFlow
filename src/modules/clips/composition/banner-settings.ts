@@ -16,12 +16,12 @@ export interface BannerKey {
 }
 
 type BannerMaterial =
-  | { kind: 'png' | 'frame'; artifactId: string }
+  | { kind: 'png' | 'frame'; artifactId: string; key?: BannerKey }
   | {
       kind: 'video';
       artifactId: string;
       startMs: number;
-      key: BannerKey;
+      key?: BannerKey;
       loop?: true;
     };
 
@@ -90,6 +90,18 @@ function keyNumber(value: unknown, min: number, field: string): number {
   return value;
 }
 
+function parseBannerKey(value: unknown): BannerKey {
+  const field = 'banner.material.key';
+  const key = bannerObject(value, ['color', 'similarity', 'blend'], field);
+  if (typeof key.color !== 'string' || !/^[0-9a-f]{6}$/i.test(key.color))
+    throw new BannerSettingsError(`${field}.color`);
+  return {
+    color: key.color.toLowerCase(),
+    similarity: keyNumber(key.similarity, 0.01, `${field}.similarity`),
+    blend: keyNumber(key.blend, 0, `${field}.blend`),
+  };
+}
+
 function parseMaterial(value: unknown): BannerMaterial {
   const material = bannerObject(
     value,
@@ -103,36 +115,28 @@ function parseMaterial(value: unknown): BannerMaterial {
   if (material.kind === 'video') {
     if (material.loop !== undefined && typeof material.loop !== 'boolean')
       throw new BannerSettingsError('banner.material.loop');
-    const key = bannerObject(
-      material.key,
-      ['color', 'similarity', 'blend'],
-      'banner.material.key',
-    );
-    if (typeof key.color !== 'string' || !/^[0-9a-f]{6}$/i.test(key.color))
-      throw new BannerSettingsError('banner.material.key.color');
     return {
       kind: 'video',
       artifactId,
       startMs: bannerInteger(material.startMs, 'banner.material.startMs'),
       ...(material.loop ? { loop: true as const } : {}),
-      key: {
-        color: key.color.toLowerCase(),
-        similarity: keyNumber(
-          key.similarity,
-          0.01,
-          'banner.material.key.similarity',
-        ),
-        blend: keyNumber(key.blend, 0, 'banner.material.key.blend'),
-      },
+      ...(material.key === undefined
+        ? {}
+        : { key: parseBannerKey(material.key) }),
     };
   }
   if (
     (material.kind === 'png' || material.kind === 'frame') &&
     material.startMs === undefined &&
-    material.key === undefined &&
     material.loop === undefined
   )
-    return { kind: material.kind, artifactId };
+    return {
+      kind: material.kind,
+      artifactId,
+      ...(material.key === undefined
+        ? {}
+        : { key: parseBannerKey(material.key) }),
+    };
   throw new BannerSettingsError('banner.material.kind');
 }
 

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Sql, TransactionSql } from 'postgres';
+import { PipelineStepStateService } from '../../modules/pipeline/step-state.js';
 
 export type WorkspaceRunStatus =
   | 'recognizing'
@@ -43,6 +44,14 @@ export interface WorkspaceRunRow {
   sceneCount: number;
   completedSceneCount: number;
   failedSceneCount: number;
+  asrStartedAt?: Date | null;
+  asrTiming?: {
+    remainingAudioMs: number;
+    processedAudioMs: number;
+    elapsedMs: number;
+  } | null;
+  renderStartedAt?: Date | null;
+  renderRemainingMs?: number | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -88,6 +97,10 @@ interface RunDbRow {
   scene_count: number;
   completed_scene_count: number;
   failed_scene_count: number;
+  asr_started_at: Date | null;
+  asr_timing: WorkspaceRunRow['asrTiming'];
+  render_started_at: Date | null;
+  render_remaining_ms: number | null;
   created_at: Date;
   updated_at: Date;
 }
@@ -144,6 +157,10 @@ function toRun(row: RunDbRow): WorkspaceRunRow {
     sceneCount: row.scene_count ?? 0,
     completedSceneCount: row.completed_scene_count ?? 0,
     failedSceneCount: row.failed_scene_count ?? 0,
+    asrStartedAt: row.asr_started_at,
+    asrTiming: row.asr_timing,
+    renderStartedAt: row.render_started_at,
+    renderRemainingMs: row.render_remaining_ms,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -209,8 +226,35 @@ const runSelect = (sql: Sql | TransactionSql) => sql`
             (s.status = 'failed' OR EXISTS (
               SELECT 1 FROM pipeline_steps ps WHERE ps.run_id = s.render_run_id
                 AND ps.status IN ('failed', 'cancelled')
-            ))) AS failed_scene_count
-  FROM workspace_runs r JOIN works w ON w.id = r.source_work_id`;
+            ))) AS failed_scene_count,
+         asr.started_at AS asr_started_at,
+         asr.timing AS asr_timing,
+         render.started_at AS render_started_at,
+         render.remaining_ms AS render_remaining_ms
+  FROM workspace_runs r JOIN works w ON w.id = r.source_work_id
+  LEFT JOIN LATERAL (
+    SELECT a.created_at AS started_at, a.progress->'recognitionTiming' AS timing
+    FROM pipeline_steps s JOIN pipeline_attempts a ON a.id = s.active_attempt_id
+    WHERE r.status = 'recognizing' AND s.run_id = r.recognition_run_id
+      AND s.stage = 'transcribe'
+  ) asr ON true
+  LEFT JOIN LATERAL (
+    SELECT min(p.created_at) AS started_at,
+      ((avg(extract(epoch from done.updated_at - done.created_at))
+        * count(*) FILTER (WHERE step.status IN ('pending', 'queued', 'running'))
+        - coalesce(max(extract(epoch from now() - active.created_at)), 0))
+        * 1000)::float8 AS remaining_ms
+    FROM workspace_run_scenes sc
+    JOIN pipeline_runs p ON p.id = sc.render_run_id
+    JOIN pipeline_steps step ON step.run_id = p.id AND step.stage = 'render'
+    LEFT JOIN pipeline_attempts active ON active.id = step.active_attempt_id
+    LEFT JOIN LATERAL (
+      SELECT a.created_at, a.updated_at FROM pipeline_attempts a
+      WHERE a.step_id = step.id AND a.status = 'succeeded'
+      ORDER BY a.attempt_no DESC LIMIT 1
+    ) done ON true
+    WHERE r.status = 'rendering' AND sc.run_id = r.id AND sc.selected
+  ) render ON true`;
 
 export class SqlWorkspaceRunRepository {
   constructor(private readonly sql: Sql) {}
@@ -367,7 +411,7 @@ export class SqlWorkspaceRunRepository {
           updated_at = now()
       WHERE id = ${id} AND actor_id = ${actorId}
         AND status = 'recognizing'
-        AND processing_snapshot->>'mode' = 'direct'
+        AND (processing_snapshot->>'mode' = 'direct' OR processing_snapshot ? 'reusedFromRunId')
       RETURNING id`;
     return rows.length > 0;
   }
@@ -383,7 +427,7 @@ export class SqlWorkspaceRunRepository {
           recognition_error_code = NULL, updated_at = now()
       WHERE id = ${id} AND actor_id = ${actorId}
         AND status IN ('ready', 'completed', 'failed')
-        AND processing_snapshot->>'mode' = 'direct'
+        AND (processing_snapshot->>'mode' = 'direct' OR processing_snapshot ? 'reusedFromRunId')
         AND coalesce(processing_snapshot->'transcript', 'null'::jsonb) = 'null'::jsonb
       RETURNING id`;
     return rows.length > 0;
@@ -445,8 +489,17 @@ export class SqlWorkspaceRunRepository {
       SET status = 'recognizing', recognition_run_id = NULL,
           recognition_generation = recognition_generation + 1,
           recognition_error_code = NULL, updated_at = now()
-      WHERE id = ${runId} AND actor_id = ${actorId} AND status = 'failed'
-        AND recognition_error_code IS NOT NULL
+      WHERE id = ${runId} AND actor_id = ${actorId} AND (
+        (status = 'failed' AND recognition_error_code IS NOT NULL)
+        OR (status = 'stopped' AND (
+          recognition_error_code = 'ASR_STOPPED'
+          OR EXISTS (
+            SELECT 1 FROM pipeline_steps
+            WHERE run_id = recognition_run_id AND stage = 'transcribe'
+              AND status = 'cancelled'
+          )
+        ))
+      )
       RETURNING id`;
     return rows.length > 0;
   }
@@ -513,19 +566,20 @@ export class SqlWorkspaceRunRepository {
       title?: string | null;
       overrides?: Record<string, unknown>;
     },
+    sql: Sql | TransactionSql = this.sql,
   ): Promise<boolean> {
     const renderChanged =
       patch.startMs !== undefined ||
       patch.endMs !== undefined ||
       patch.overrides !== undefined;
-    const rows = await this.sql`
+    const rows = await sql`
       UPDATE workspace_run_scenes s
       SET selected = COALESCE(${patch.selected ?? null}, s.selected),
           start_ms = COALESCE(${patch.startMs ?? null}, s.start_ms),
           end_ms = COALESCE(${patch.endMs ?? null}, s.end_ms),
           title = CASE WHEN ${patch.title !== undefined} THEN ${patch.title ?? null} ELSE s.title END,
           overrides = CASE WHEN ${patch.overrides !== undefined}
-            THEN ${this.sql.json(patch.overrides ?? {})} ELSE s.overrides END,
+            THEN ${sql.json(patch.overrides ?? {})} ELSE s.overrides END,
           status = CASE WHEN s.status = 'failed' OR EXISTS (
             SELECT 1 FROM pipeline_steps ps WHERE ps.run_id = s.render_run_id
               AND ps.status IN ('failed', 'cancelled')
@@ -549,9 +603,38 @@ export class SqlWorkspaceRunRepository {
       FROM workspace_runs r
       WHERE s.id = ${sceneId} AND s.run_id = ${runId}
         AND r.id = s.run_id AND r.actor_id = ${actorId}
-        AND s.status NOT IN ('queued', 'rendering')
+        AND (s.status NOT IN ('queued', 'rendering') OR EXISTS (
+          SELECT 1 FROM pipeline_steps ps WHERE ps.run_id = s.render_run_id
+            AND ps.status IN ('failed', 'cancelled')
+        ))
       RETURNING s.id`;
     return rows.length > 0;
+  }
+
+  async updateScenes(
+    runId: string,
+    actorId: string,
+    scenes: readonly {
+      id: string;
+      patch: Parameters<SqlWorkspaceRunRepository['updateScene']>[3];
+    }[],
+  ): Promise<boolean> {
+    if (!scenes.length) return true;
+    const unavailable = new Error('SCENE_NOT_EDITABLE');
+    try {
+      return await this.sql.begin(async (tx) => {
+        for (const { id, patch } of [...scenes].sort((a, b) =>
+          a.id.localeCompare(b.id),
+        )) {
+          if (!(await this.updateScene(runId, actorId, id, patch, tx)))
+            throw unavailable;
+        }
+        return true;
+      });
+    } catch (error) {
+      if (error === unavailable) return false;
+      throw error;
+    }
   }
 
   async updateSettings(
@@ -755,7 +838,7 @@ export class SqlWorkspaceRunRepository {
         WHEN r.status = 'selecting' THEN 'selecting'
         WHEN EXISTS (SELECT 1 FROM workspace_run_scenes s
           WHERE s.run_id = r.id AND s.selected
-            AND (s.status IN ('queued', 'rendering') OR EXISTS (
+            AND ((s.render_run_id IS NULL AND s.status IN ('queued', 'rendering')) OR EXISTS (
               SELECT 1 FROM pipeline_steps ps WHERE ps.run_id = s.render_run_id
                 AND ps.status IN ('pending', 'queued', 'running')
             ))) THEN 'rendering'
@@ -779,12 +862,31 @@ export class SqlWorkspaceRunRepository {
   }
 
   async stop(runId: string, actorId: string): Promise<boolean> {
-    const rows = await this.sql`
-      UPDATE workspace_runs SET status = 'stopped', updated_at = now()
-      WHERE id = ${runId} AND actor_id = ${actorId}
-        AND status NOT IN ('completed', 'stopped')
-      RETURNING id`;
-    return rows.length > 0;
+    return this.sql.begin(async (tx) => {
+      const [run] = await tx<{ recognition_run_id: string | null }[]>`
+        UPDATE workspace_runs
+        SET status = 'stopped', updated_at = now(),
+            recognition_error_code = CASE WHEN status = 'recognizing'
+              THEN 'ASR_STOPPED' ELSE recognition_error_code END
+        WHERE id = ${runId} AND actor_id = ${actorId}
+          AND status NOT IN ('completed', 'stopped')
+        RETURNING recognition_run_id`;
+      if (!run) return false;
+      if (run.recognition_run_id) {
+        const [step] = await tx<{ id: string }[]>`
+          SELECT id FROM pipeline_steps
+          WHERE run_id = ${run.recognition_run_id} AND stage = 'transcribe'
+            AND status IN ('pending', 'queued', 'running', 'waiting_manual', 'waiting_review')
+          FOR UPDATE`;
+        if (step)
+          await new PipelineStepStateService(this.sql).transitionInTransaction(
+            tx,
+            step.id,
+            { type: 'cancel' },
+          );
+      }
+      return true;
+    });
   }
 
   private async insertScenes(

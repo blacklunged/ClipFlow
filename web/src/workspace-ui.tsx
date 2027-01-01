@@ -113,6 +113,10 @@ const fieldLabels: Record<string, string> = {
   banner: 'материал баннера',
   insert: 'материал вставки',
   insertAtMs: 'точка мидролла',
+  insertKeyColor: 'цвет хромакея мидролла',
+  insertRect: 'положение мидролла',
+  insertFreezeBlur: 'размытие стоп-кадра мидролла',
+  bannerKeyColor: 'цвет хромакея баннера',
   bannerRect: 'положение баннера',
   timing: 'интервал показа баннера',
   renderProfile: 'профиль экспорта',
@@ -124,6 +128,15 @@ const fieldLabels: Record<string, string> = {
   audioMix: 'микс звука',
 };
 
+export const insertCaptionBoundaryMessage =
+  'Мидролл разрывает титры. Перенесите точку вставки в паузу между репликами.';
+
+export const insertCaptionGapMessage =
+  'После указанного времени до конца сцены нет паузы в титрах. Укажите более раннее время.';
+
+export const captionTooWideMessage =
+  'Реплика не помещается на экране. Уменьшите шрифт или разрешите перенос на вторую строку.';
+
 export function workspaceError(error: unknown): string {
   if (error instanceof ApiError) {
     if (error.status === 401)
@@ -131,7 +144,18 @@ export function workspaceError(error: unknown): string {
     if (error.status === 404) return 'Запись недоступна.';
     if (error.status === 503)
       return 'Сервис временно недоступен. Повторите запрос.';
-    const payload = error.payload as { field?: unknown } | undefined;
+    const payload = error.payload as
+      | { field?: unknown; conflict?: { boundarySourceMs?: unknown } }
+      | undefined;
+    if (error.code === 'CAPTION_INSERT_BOUNDARY') {
+      const time = payload?.conflict?.boundarySourceMs;
+      return typeof time === 'number' && Number.isFinite(time)
+        ? `${insertCaptionBoundaryMessage} Текущий стык на исходнике — ${(time / 1000).toLocaleString('ru-RU')} с.`
+        : insertCaptionBoundaryMessage;
+    }
+    if (error.code === 'CAPTION_TOO_WIDE') return captionTooWideMessage;
+    if (error.code === 'INSERT_CAPTION_GAP_NOT_FOUND')
+      return insertCaptionGapMessage;
     if (typeof payload?.field === 'string') {
       const field = payload.field.split('.').at(-1) ?? '';
       if (fieldLabels[field]) return `Проверьте поле «${fieldLabels[field]}».`;

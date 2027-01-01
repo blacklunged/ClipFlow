@@ -312,6 +312,7 @@ const workspaceRuns = new WorkspaceRunsService(
   episodeSelections,
   backgroundRenders,
   directClips,
+  transcripts,
 );
 const workspaceRecognition = new WorkspaceRecognitionDispatcher(
   db,

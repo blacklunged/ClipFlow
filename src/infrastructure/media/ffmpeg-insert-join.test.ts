@@ -414,6 +414,11 @@ test('renders external source audio, pads its short tail, and preserves both mai
       30,
     );
     assert.ok(Math.abs((outputProbe.durationMs ?? 0) - 6000) <= 50);
+    const audioDuration = outputProbe.streams.find(
+      (stream) => stream.kind === 'audio',
+    )?.durationMs;
+    assert.ok(audioDuration != null);
+    assert.ok(Math.abs(audioDuration - 6000) <= Math.ceil(1000 / 30));
     const frameCrc = await executor.run([
       '-hide_banner',
       '-nostdin',
