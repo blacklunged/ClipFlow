@@ -1502,6 +1502,13 @@ export class WorkRenderService {
           const durationMs =
             insertion?.layer.map.outputDurationMs ??
             scenePlaybackDurationMs(startMs, endMs, parameters.playback);
+          const insertSpan = insertion?.layer.map.spans[1];
+          const insertionInterval = insertSpan
+            ? {
+                startMs: insertSpan.outputStartMs,
+                endMs: insertSpan.outputEndMs,
+              }
+            : undefined;
           if (mixAudio) {
             if (!parameters.audioMix || !this.audioMixer)
               throw new WorkRenderError('RENDER_FAILED');
@@ -1511,6 +1518,9 @@ export class WorkRenderService {
                 outputPath,
                 ...(audioMixAsset
                   ? { musicPath: audioMixAsset.artifact.storageKey }
+                  : {}),
+                ...(audioMixAsset && insertionInterval
+                  ? { musicPause: insertionInterval }
                   : {}),
                 spec: parameters.audioMix,
                 durationMs,
@@ -1566,13 +1576,10 @@ export class WorkRenderService {
                 editSpec,
                 ...(assSha256 ? { assSha256 } : {}),
                 ...(banner ? { bannerInterval: banner.layer.interval } : {}),
-                ...(insertion
+                ...(insertionInterval
                   ? {
                       ...(timing ? { insertionVideoTiming: timing } : {}),
-                      insertionInterval: {
-                        startMs: insertion.layer.map.spans[1].outputStartMs,
-                        endMs: insertion.layer.map.spans[1].outputEndMs,
-                      },
+                      insertionInterval,
                     }
                   : {}),
                 sourceSha256: source.artifact.sha256,

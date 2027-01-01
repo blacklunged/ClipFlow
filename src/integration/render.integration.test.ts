@@ -1622,7 +1622,8 @@ test('keeps pitch and speed independent and reuses the saved picture variation',
       [1, 1, 0, 42],
       [2, 1, 0, 43],
       [3, 0.95, 1, 42],
-      [4, 1.05, -1, 42],
+      [4, 1.05, -0.6, 42],
+      [5, 1, 0.5, 42],
     ] as const) {
       const outputPath = join(directory, `output-${index}.mp4`);
       await renderer.render({
@@ -1631,7 +1632,15 @@ test('keeps pitch and speed independent and reuses the saved picture variation',
         startMs: 200,
         endMs: 2600,
         profile: 'vertical-360-preview',
-        ...(index >= 3 ? { playback: { speed, pitchSemitones } } : {}),
+        ...(index >= 3
+          ? {
+              playback: {
+                speed,
+                pitchSemitones,
+                ...(index >= 4 ? { audioProfile: 'room-v1' } : {}),
+              },
+            }
+          : {}),
         videoVariation: {
           seed,
           brightness: 0.008,
@@ -1688,7 +1697,11 @@ test('keeps pitch and speed independent and reuses the saved picture variation',
     }
     assert.deepEqual(results[0], results[1]);
     assert.notDeepEqual(results[1], results[2]);
-    const playback = { speed: 0.95, pitchSemitones: 1 };
+    const playback = {
+      speed: 0.95,
+      pitchSemitones: 0.6,
+      audioProfile: 'room-v1',
+    } as const;
     const sourceMap = buildInsertMap(
       { artifactId: 'source', startMs: 200, endMs: 2600, punchlineMs: 1800 },
       { artifactId: 'insert', startMs: 0, endMs: 700, leadMs: 500 },

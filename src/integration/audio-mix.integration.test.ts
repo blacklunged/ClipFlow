@@ -189,6 +189,84 @@ test('mixes speech and music through offset, loop, gain and ducking', {
   });
 });
 
+test('pauses and resumes music at the same sample across an insertion', {
+  skip: !enabled,
+}, async () => {
+  await withTempDirectory(async (directory) => {
+    const source = join(directory, 'source.mp4');
+    const musicPath = join(directory, 'music.m4a');
+    await generateSource(source, 0);
+    await generateMusic(musicPath, 883, 1000);
+    const sha256 = createHash('sha256')
+      .update(await readFile(musicPath))
+      .digest('hex');
+    const musicPause = { startMs: 713, endMs: 1216 };
+    const pauseMs = musicPause.endMs - musicPause.startMs;
+    const mixer = new AudioMixExecutor();
+    const bytesPerMs = 48 * 2 * 2;
+    const before = musicPause.startMs * bytesPerMs;
+    const after = musicPause.endMs * bytesPerMs;
+
+    for (const loop of [false, true]) {
+      const spec = {
+        source: idleSource,
+        music: {
+          artifactId: 'music-1',
+          sha256,
+          offsetMs: 179,
+          loop,
+          gainDb: 0,
+          ducking: loop
+            ? {
+                thresholdDb: -25,
+                ratio: 4,
+                attackMs: 20,
+                releaseMs: 300,
+                reductionDb: 10,
+              }
+            : null,
+        },
+      };
+      const renderPcm = async (paused: boolean) => {
+        const endMs = paused ? 2000 : 2000 - pauseMs;
+        const outputPath = join(directory, `mix-${loop}-${paused}.wav`);
+        const report = await mixer.execute({
+          source: { inputPath: source, startMs: 0, endMs },
+          outputPath,
+          musicPath,
+          spec,
+          ...(paused ? { musicPause } : {}),
+        });
+        assert.equal(report.passed, true, JSON.stringify(report.findings));
+        const result = await runBoundedProcess(
+          ffmpeg,
+          ['-v', 'error', '-i', outputPath, '-f', 's16le', 'pipe:1'],
+          { timeoutMs: 10_000, maxStdoutBytes: 400_000, maxStderrBytes: 8192 },
+        );
+        assert.equal(result.code, 0, result.stderr);
+        assert.equal(result.stdout.length, endMs * bytesPerMs);
+        return result.stdout;
+      };
+      const continuous = await renderPcm(false);
+      const paused = await renderPcm(true);
+      assert.deepEqual(
+        paused.subarray(0, before),
+        continuous.subarray(0, before),
+      );
+      assert.deepEqual(
+        paused.subarray(before, after),
+        Buffer.alloc(pauseMs * bytesPerMs),
+      );
+      assert.deepEqual(paused.subarray(after), continuous.subarray(before));
+      assert.ok(
+        paused
+          .subarray(after, after + 100 * bytesPerMs)
+          .some((byte) => byte !== 0),
+      );
+    }
+  });
+});
+
 test('applies a mute interval and flags a fully silent mix', {
   skip: !enabled,
 }, async () => {

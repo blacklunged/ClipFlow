@@ -3,6 +3,7 @@ import { EditSpecValidationError } from './edit-spec-error.js';
 export interface RenderPlayback {
   speed: number;
   pitchSemitones: number;
+  audioProfile?: 'room-v1';
 }
 
 export const PLAYBACK_FILTER_VERSION = 'playback-v1';
@@ -15,11 +16,15 @@ export function parseRenderPlayback(
     throw new EditSpecValidationError('playback');
   if (
     Object.keys(value).some(
-      (key) => key !== 'speed' && key !== 'pitchSemitones',
+      (key) =>
+        key !== 'speed' && key !== 'pitchSemitones' && key !== 'audioProfile',
     )
   )
     throw new EditSpecValidationError('playback');
-  const { speed, pitchSemitones } = value as Record<string, unknown>;
+  const { speed, pitchSemitones, audioProfile } = value as Record<
+    string,
+    unknown
+  >;
   if (
     typeof speed !== 'number' ||
     !Number.isFinite(speed) ||
@@ -34,6 +39,9 @@ export function parseRenderPlayback(
     pitchSemitones > 1
   )
     throw new EditSpecValidationError('playback.pitchSemitones');
+  if (audioProfile !== undefined && audioProfile !== 'room-v1')
+    throw new EditSpecValidationError('playback.audioProfile');
+  if (audioProfile) return { speed, pitchSemitones, audioProfile };
   return speed === 1 && pitchSemitones === 0
     ? undefined
     : { speed, pitchSemitones };

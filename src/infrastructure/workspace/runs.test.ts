@@ -12,6 +12,7 @@ import type {
   WorkspaceRunRow,
   WorkspaceRunSceneRow,
 } from '../storage/sql-workspace-run-repository.js';
+import { playbackFilters } from './render-effects.js';
 import {
   WorkspaceRunsService,
   workspaceDirectUsesPassThrough,
@@ -61,6 +62,36 @@ const styledDirectPreset = parseRenderPreset({
       ducking: null,
     },
   },
+});
+
+test('samples a nonzero pitch for every render generation with or without picture variation', () => {
+  const sceneId = 'de4c1511-ec0a-4183-8edf-7440e13b5dd4';
+  const settings = {
+    ...DEFAULT_WORKSPACE_SETTINGS,
+    varyVideo: true,
+    playback: { speed: 0.95, pitchSemitones: 1 },
+  };
+  const samples = Array.from({ length: 100 }, (_, index) => {
+    const generation = index + 1;
+    const { playback, videoVariation } = playbackFilters(
+      undefined,
+      sceneId,
+      generation,
+    );
+    assert.equal(playback.speed, 1);
+    assert.equal(playback.audioProfile, 'room-v1');
+    assert.equal(videoVariation, undefined);
+    const magnitude = Math.abs(playback.pitchSemitones);
+    assert.ok(magnitude >= 0.4 && magnitude <= 0.7);
+
+    const styled = playbackFilters(settings, sceneId, generation);
+    assert.deepEqual(styled.playback, { ...playback, speed: 0.95 });
+    assert.deepEqual(styled, playbackFilters(settings, sceneId, generation));
+    return playback.pitchSemitones;
+  });
+  assert.ok(samples.some((pitch) => pitch > 0));
+  assert.ok(samples.some((pitch) => pitch < 0));
+  assert.ok(new Set(samples).size > 2);
 });
 
 test('direct workspace pass-through is limited to the unstyled pass-through profile', () => {

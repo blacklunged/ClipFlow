@@ -1,11 +1,12 @@
 import { mkdtemp, rename, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import type { AudioMixSpec } from '../../catalog/audio-mix.js';
+import type { AudioInterval, AudioMixSpec } from '../../catalog/audio-mix.js';
 
 export interface WorkRenderAudioInput {
   inputPath: string;
   outputPath: string;
   musicPath?: string;
+  musicPause?: AudioInterval;
   spec: AudioMixSpec;
   durationMs: number;
   signal?: AbortSignal;
@@ -17,6 +18,7 @@ interface AudioMixer {
     outputPath: string;
     spec: AudioMixSpec;
     musicPath?: string;
+    musicPause?: AudioInterval;
     signal?: AbortSignal;
   }): Promise<{ passed: boolean }>;
 }
@@ -62,6 +64,7 @@ export class WorkRenderAudioMixer {
         outputPath: audioPath,
         spec: input.spec,
         ...(input.musicPath ? { musicPath: input.musicPath } : {}),
+        ...(input.musicPause ? { musicPause: input.musicPause } : {}),
         ...(input.signal ? { signal: input.signal } : {}),
       });
       if (!report.passed) throw new WorkRenderAudioError('MIX_FAILED');

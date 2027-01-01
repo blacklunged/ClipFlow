@@ -3,6 +3,7 @@ import { createReadStream } from 'node:fs';
 import { access, mkdir, mkdtemp, rename, rm } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import {
+  type AudioInterval,
   type AudioMixSpec,
   type DuckingSpec,
   type MusicTrack,
@@ -25,6 +26,7 @@ import { FfprobeMediaProbe } from './ffprobe-media-probe.js';
 // It never accepts a raw filter graph: callers pass the closed mix contract, and
 // unknown operations are rejected before any process starts.
 export const AUDIO_MIX_SAMPLE_RATE = 48_000;
+const SAMPLES_PER_MS = AUDIO_MIX_SAMPLE_RATE / 1000;
 export const AUDIO_MIX_CHANNELS = 2;
 export const AUDIO_MIX_OUTPUT_FORMAT = 'wav';
 export const AUDIO_MIX_OUTPUT_CODEC = 'pcm_s16le';
@@ -91,6 +93,7 @@ export interface AudioMixRequest {
   readonly spec: unknown;
   // Required when spec.music is set; the digest must match spec.music.sha256.
   readonly musicPath?: string;
+  readonly musicPause?: AudioInterval;
   readonly durationToleranceMs?: number;
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
@@ -113,6 +116,7 @@ interface ParsedAudioMixRequest extends AudioMixSourceRequest {
   readonly outputPath: string;
   readonly spec: AudioMixSpec;
   readonly musicPath: string | undefined;
+  readonly musicPause: AudioInterval | undefined;
   readonly durationToleranceMs: number;
   readonly timeoutMs: number | undefined;
   readonly signal: AbortSignal | undefined;
@@ -180,6 +184,37 @@ function musicTrackFilters(music: MusicTrack, durationMs: number): string[] {
   return filters;
 }
 
+function musicTrackSegments(
+  music: MusicTrack,
+  durationMs: number,
+  pause?: AudioInterval,
+): string[] {
+  if (!pause) {
+    const chain = [...musicTrackFilters(music, durationMs), streamFormat()];
+    return [`[1:a:0]${chain.join(',')}[music]`];
+  }
+  const musicDurationMs = durationMs - (pause.endMs - pause.startMs);
+  const musicSamples = musicDurationMs * SAMPLES_PER_MS;
+  const beforeSamples = pause.startMs * SAMPLES_PER_MS;
+  const pauseSamples = (pause.endMs - pause.startMs) * SAMPLES_PER_MS;
+  // Project the requested start from the output timeline onto the music track.
+  const offsetMs =
+    music.offsetMs -
+    Math.max(0, Math.min(music.offsetMs, pause.endMs) - pause.startMs);
+  const chain = [
+    streamFormat(),
+    ...musicTrackFilters({ ...music, offsetMs }, musicDurationMs),
+    `apad=whole_len=${musicSamples}`,
+  ];
+  return [
+    `[1:a:0]${chain.join(',')},asplit=2[musicBeforeSource][musicAfterSource]`,
+    `[musicBeforeSource]atrim=end_sample=${beforeSamples},asetpts=N/SR/TB[musicBefore]`,
+    `anullsrc=r=${AUDIO_MIX_SAMPLE_RATE}:cl=stereo,atrim=end_sample=${pauseSamples},${streamFormat()}[musicSilence]`,
+    `[musicAfterSource]atrim=start_sample=${beforeSamples}:end_sample=${musicSamples},asetpts=N/SR/TB[musicAfter]`,
+    '[musicBefore][musicSilence][musicAfter]concat=n=3:v=0:a=1[music]',
+  ];
+}
+
 function duckingFilter(ducking: DuckingSpec): string {
   return [
     `sidechaincompress=threshold=${linearGainFromDb(ducking.thresholdDb)}`,
@@ -197,6 +232,7 @@ export function buildAudioMixGraph(
   spec: AudioMixSpec,
   sourceStartMs: number,
   sourceEndMs: number,
+  musicPause?: AudioInterval,
 ): AudioMixGraph {
   const durationMs = sourceEndMs - sourceStartMs;
   const mainChain = [
@@ -214,11 +250,7 @@ export function buildAudioMixGraph(
       durationMs,
     };
   }
-  const musicChain = [
-    ...musicTrackFilters(spec.music, durationMs),
-    streamFormat(),
-  ].join(',');
-  segments.push(`[1:a:0]${musicChain}[music]`);
+  segments.push(...musicTrackSegments(spec.music, durationMs, musicPause));
   if (spec.music.ducking) {
     // The sidechain and the mix both read the processed main track, so split it.
     segments.push('[main]asplit=2[mainMix][mainSide]');
@@ -358,6 +390,22 @@ function parseRequest(request: AudioMixRequest): ParsedAudioMixRequest {
     request.musicPath === undefined
       ? undefined
       : localPath(request.musicPath, 'musicPath');
+  const musicPause = request.musicPause;
+  if (
+    musicPause !== undefined &&
+    (!spec.music ||
+      !musicPause ||
+      !Number.isSafeInteger(musicPause.startMs) ||
+      !Number.isSafeInteger(musicPause.endMs) ||
+      musicPause.startMs <= 0 ||
+      musicPause.endMs <= musicPause.startMs ||
+      musicPause.endMs >= (endMs as number) - (startMs as number))
+  )
+    throw new AudioMixError(
+      'AUDIO_MIX_INVALID_REQUEST',
+      'musicPause',
+      'musicPause',
+    );
   return {
     inputPath,
     startMs: startMs as number,
@@ -365,6 +413,7 @@ function parseRequest(request: AudioMixRequest): ParsedAudioMixRequest {
     outputPath,
     spec,
     musicPath,
+    musicPause: musicPause && { ...musicPause },
     durationToleranceMs,
     timeoutMs: request.timeoutMs,
     signal: request.signal,
@@ -586,6 +635,7 @@ export class AudioMixExecutor {
           parsed.spec,
           parsed.startMs,
           parsed.endMs,
+          parsed.musicPause,
         );
         const directory = await mkdtemp(
           join(outputParent, '.clipflow-audio-mix-'),

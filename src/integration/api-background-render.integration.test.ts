@@ -14,6 +14,7 @@ import {
   type CompositionLayout,
   createDefaultLayout,
 } from '../modules/clips/composition/layout.js';
+import type { RenderPlayback } from '../modules/clips/composition/playback.js';
 import { DIRECT_PASS_THROUGH_PROFILE_ID } from '../modules/clips/direct/pass-through.js';
 
 const base = process.env.TEST_API_URL;
@@ -1370,20 +1371,55 @@ test('renders the same 50-second insert map in preview and final without ASR', {
         ((await missingAudio.json()) as { code: string }).code,
         'INSERT_AUDIO_MISSING',
       );
-      const silent = await render({
-        ...input,
-        startMs: 138000,
-        endMs: 142000,
-        profile: 'vertical-360-preview',
-        insertion: { ...silentSettings, audio: 'silence' },
-      });
-      assert.deepEqual(silent.metadata.insertionInterval, {
-        startMs: 1500,
-        endMs: 2500,
-      });
-      assert.ok((await audioRms(silent.file, 500)) > 500);
-      assert.ok((await audioRms(silent.file, 1800)) < 20);
-      assert.ok((await audioRms(silent.file, 3000)) > 500);
+      const musicFixture = process.env.TEST_WORKSPACE_AUDIO;
+      let audioMix: RenderPreset['audioMix'] = null;
+      if (musicFixture) {
+        const bytes = await readFile(musicFixture);
+        const artifactId = await upload(
+          session,
+          workId,
+          bytes,
+          'music.wav',
+          'audio',
+        );
+        audioMix = {
+          source: {
+            gainDb: 0,
+            normalize: false,
+            levelChanges: [],
+            muteIntervals: [],
+            fades: [],
+          },
+          music: {
+            artifactId,
+            sha256: createHash('sha256').update(bytes).digest('hex'),
+            offsetMs: 0,
+            loop: true,
+            gainDb: 0,
+            ducking: null,
+          },
+        };
+      }
+      const profiles = audioMix
+        ? (['vertical-360-preview', 'vertical-1080-v1'] as const)
+        : (['vertical-360-preview'] as const);
+      for (const profile of profiles) {
+        const silent = await render({
+          ...input,
+          startMs: 138000,
+          endMs: 142000,
+          profile,
+          insertion: { ...silentSettings, audio: 'silence' },
+          ...(audioMix ? { audioMix } : {}),
+        });
+        assert.deepEqual(silent.metadata.insertionInterval, {
+          startMs: 1500,
+          endMs: 2500,
+        });
+        assert.ok((await audioRms(silent.file, 500)) > 500);
+        assert.ok((await audioRms(silent.file, 1800)) < 20);
+        assert.ok((await audioRms(silent.file, 3000)) > 500);
+      }
     },
   );
 });
@@ -2325,7 +2361,7 @@ test('workspace keeps a preset, renders two scenes, and retains publication hist
         metadata: {
           layout: { kind: string };
           insertion?: { punchlineMs: number };
-          playback?: typeof effects.playback;
+          playback?: RenderPlayback;
           videoVariation?: { seed: number };
           captionStyle?: Partial<typeof effects.captionStyle>;
         };
@@ -2342,8 +2378,15 @@ test('workspace keeps a preset, renders two scenes, and retains publication hist
   assert.deepEqual(secondComposition.layout, firstComposition.layout);
   assert.equal(firstComposition.insertion, undefined);
   assert.deepEqual(secondComposition.insertion, previewComposition.insertion);
-  assert.deepEqual(previewComposition.playback, effects.playback);
-  assert.deepEqual(secondComposition.playback, effects.playback);
+  assert.equal(firstComposition.playback?.speed, 1);
+  assert.equal(secondComposition.playback?.speed, effects.playback.speed);
+  for (const { playback } of [firstComposition, secondComposition]) {
+    assert.ok(playback);
+    assert.equal(playback.audioProfile, 'room-v1');
+    const shift = Math.abs(playback.pitchSemitones);
+    assert.ok(shift >= 0.4 && shift <= 0.7);
+  }
+  assert.deepEqual(previewComposition.playback, secondComposition.playback);
   assert.ok(Number.isInteger(previewComposition.videoVariation?.seed));
   assert.ok(Number.isInteger(secondComposition.videoVariation?.seed));
   assert.equal(secondComposition.captionStyle?.anchorX, 0.35);

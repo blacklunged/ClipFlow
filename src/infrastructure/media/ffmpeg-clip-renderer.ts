@@ -440,7 +440,7 @@ export class FfmpegClipRenderer {
           if (
             request.playback &&
             error instanceof FfmpegExecutionError &&
-            /No such filter: ['"]?(?:rubberband|atempo)\b/i.test(
+            /No such filter: ['"]?(?:rubberband|atempo|highpass|lowpass|aecho)\b/i.test(
               error.result?.stderr ?? error.message,
             )
           )

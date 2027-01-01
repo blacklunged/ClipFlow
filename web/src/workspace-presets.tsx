@@ -850,16 +850,10 @@ export function WorkspaceStyleFields({
             update({ playback: { ...playback, speed: value ?? 1 } })
           }
         />
-        <NumberField
-          label="Высота голоса, полутоны"
-          min={-1}
-          max={1}
-          step={0.1}
-          value={playback.pitchSemitones}
-          onChange={(value) =>
-            update({ playback: { ...playback, pitchSemitones: value ?? 0 } })
-          }
-        />
+        <p className="workspace-muted">
+          Высота голоса автоматически сдвигается на 0,4–0,7 полутона вверх или
+          вниз.
+        </p>
         <NumberField
           label="Громкость исходной дорожки, дБ"
           min={-60}

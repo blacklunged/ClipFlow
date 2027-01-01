@@ -269,6 +269,7 @@ export function renderPresetForcesRender(preset: RenderPreset): boolean {
       (!preset.workspace.varyVideo &&
         (preset.workspace.playback?.speed ?? 1) === 1 &&
         (preset.workspace.playback?.pitchSemitones ?? 0) === 0 &&
+        !preset.workspace.playback?.audioProfile &&
         preset.workspace.layout.zoom === 1 &&
         preset.workspace.layout.focusX === 0.5 &&
         preset.workspace.layout.focusY === 0.5 &&

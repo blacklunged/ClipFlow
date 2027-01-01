@@ -332,7 +332,12 @@ export function buildAudioPlaybackSuffix(
   playback: RenderPlayback | undefined,
   durationMs: number,
 ): string {
-  if (!playback || (playback.speed === 1 && playback.pitchSemitones === 0))
+  if (
+    !playback ||
+    (playback.speed === 1 &&
+      playback.pitchSemitones === 0 &&
+      !playback.audioProfile)
+  )
     return '';
   const filters = ['aresample=48000'];
   if (playback.speed !== 1) filters.push(`atempo=${playback.speed}`);
@@ -340,6 +345,8 @@ export function buildAudioPlaybackSuffix(
     filters.push(
       `rubberband=pitch=${2 ** (playback.pitchSemitones / 12)}:pitchq=quality`,
     );
+  if (playback.audioProfile === 'room-v1')
+    filters.push('highpass=f=85', 'lowpass=f=15000', 'aecho=0.8:0.88:12:0.08');
   const samples = durationMs * 48;
   filters.push(
     `apad=whole_len=${samples}`,

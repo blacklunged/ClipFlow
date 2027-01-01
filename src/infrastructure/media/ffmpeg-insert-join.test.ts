@@ -477,8 +477,8 @@ test('renders external source audio, pads its short tail, and preserves both mai
 
     for (const playback of [
       { speed: 0.95, pitchSemitones: 1 },
-      { speed: 1.05, pitchSemitones: -1 },
-    ]) {
+      { speed: 1.05, pitchSemitones: -0.6, audioProfile: 'room-v1' },
+    ] as const) {
       const retimedMap = retimeInsertMap(map, playback.speed);
       const retimedOutput = join(directory, `retimed-${playback.speed}.mp4`);
       const timing = await new FfmpegClipRenderer(
