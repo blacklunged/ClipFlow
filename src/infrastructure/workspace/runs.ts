@@ -311,7 +311,7 @@ export class WorkspaceRunsService {
       'enqueue'
     >,
     private readonly directClips: Pick<DirectClipService, 'register'>,
-    private readonly transcripts: Pick<TranscriptionService, 'list'>,
+    private readonly transcripts: Pick<TranscriptionService, 'list' | 'export'>,
   ) {
     this.repository = new SqlWorkspaceRunRepository(db);
   }
@@ -1223,7 +1223,24 @@ export class WorkspaceRunsService {
       endMs,
     });
     const { captionStyle: previewCaptionStyle, ...previewOptions } = options;
-    return this.backgroundRenders.enqueue(
+    const untimedCaptionCues =
+      previewCaptionStyle?.singleWord && preset.captions.enabled && transcript
+        ? (
+            await this.transcripts.export(
+              detail.run.sourceWorkId,
+              actorId,
+              transcript.transcriptId,
+              'ass',
+              {
+                revision: transcript.revision,
+                startMs,
+                endMs,
+                style: previewCaptionStyle,
+              },
+            )
+          ).untimedCues
+        : undefined;
+    const accepted = await this.backgroundRenders.enqueue(
       detail.run.sourceWorkId,
       actorId,
       {
@@ -1256,6 +1273,10 @@ export class WorkspaceRunsService {
       },
       { workspacePreview: true },
     );
+    return {
+      ...accepted,
+      ...(untimedCaptionCues ? { untimedCaptionCues } : {}),
+    };
   }
 
   async selectionCompleted(

@@ -237,13 +237,9 @@ export async function previewWorkspaceScene(
   draft?: Pick<WorkspaceRunScene, 'startMs' | 'endMs' | 'overrides'>,
   signal?: AbortSignal,
 ) {
-  const response = await api.json<BackgroundRenderAcceptedView>(
-    pathFor(id, '/previews'),
-    'POST',
-    { sceneId, ...draft },
-    csrfToken,
-    signal,
-  );
+  const response = await api.json<
+    BackgroundRenderAcceptedView & { untimedCaptionCues?: boolean }
+  >(pathFor(id, '/previews'), 'POST', { sceneId, ...draft }, csrfToken, signal);
   const run = await api.waitForRun(response.runId, {
     pollIntervalMs: 1000,
     timeoutMs: 600_000,
@@ -254,5 +250,8 @@ export async function previewWorkspaceScene(
     throw new Error(
       step?.latestAttempt?.failureCode ?? 'Предпросмотр не собран.',
     );
-  return api.artifactContentUrl(step.acceptedResultRef.id);
+  return {
+    url: api.artifactContentUrl(step.acceptedResultRef.id),
+    untimedCaptionCues: response.untimedCaptionCues,
+  };
 }

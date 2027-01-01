@@ -205,7 +205,24 @@ export class WorkspacePresetController {
         });
       }
       const previewId = randomUUID();
-      return await this.renders.enqueue(
+      const untimedCaptionCues =
+        options.captionStyle?.singleWord && transcript
+          ? (
+              await this.transcripts.export(
+                workId,
+                actorId,
+                transcript.id,
+                'ass',
+                {
+                  revision: transcript.revision,
+                  startMs,
+                  endMs,
+                  style: options.captionStyle,
+                },
+              )
+            ).untimedCues
+          : undefined;
+      const accepted = await this.renders.enqueue(
         workId,
         actorId,
         {
@@ -227,6 +244,10 @@ export class WorkspacePresetController {
         },
         { workspacePreview: true },
       );
+      return {
+        ...accepted,
+        ...(untimedCaptionCues ? { untimedCaptionCues } : {}),
+      };
     } catch (error) {
       if (error instanceof InsertSettingsError)
         throw new UnprocessableEntityException({

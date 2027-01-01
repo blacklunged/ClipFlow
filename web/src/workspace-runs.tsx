@@ -695,7 +695,11 @@ function ScenePlayer({
   const dialog = useRef<HTMLDialogElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
   const request = useRef<AbortController | null>(null);
-  const [preview, setPreview] = useState<{ url: string; range: string }>();
+  const [preview, setPreview] = useState<{
+    url: string;
+    range: string;
+    untimedCaptionCues?: boolean;
+  }>();
   const [showStyled, setShowStyled] = useState(false);
   const [outputDuration, setOutputDuration] = useState<number>();
   const [busy, setBusy] = useState(false);
@@ -727,7 +731,7 @@ function ScenePlayer({
     setBusy(true);
     setError('');
     try {
-      const url = await previewWorkspaceScene(
+      const result = await previewWorkspaceScene(
         api,
         csrfToken,
         runId,
@@ -741,7 +745,7 @@ function ScenePlayer({
       );
       if (!controller.signal.aborted) {
         setOutputDuration(undefined);
-        setPreview({ url, range });
+        setPreview({ ...result, range });
         setShowStyled(true);
       }
     } catch (reason) {
@@ -859,6 +863,11 @@ function ScenePlayer({
         >
           Сохранить границы
         </button>
+      )}
+      {showStyled && preview?.range === range && preview.untimedCaptionCues && (
+        <p className="workspace-muted">
+          Для части реплик нет меток времени слов. Эти реплики показаны целиком.
+        </p>
       )}
       {error && (
         <p className="workspace-error" role="alert">
