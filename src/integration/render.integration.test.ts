@@ -10,7 +10,10 @@ import { runBoundedProcess } from '../infrastructure/process/bounded-process.js'
 import { generateAss } from '../modules/clips/captions/ass.js';
 import { resolveCaptionStyle } from '../modules/clips/captions/caption-fonts.js';
 import { projectInsertCaptions } from '../modules/clips/captions/insert-projection.js';
-import { buildInsertMap } from '../modules/clips/composition/insert-timing.js';
+import {
+  buildInsertMap,
+  retimeInsertMap,
+} from '../modules/clips/composition/insert-timing.js';
 
 async function ffprobeJson(path: string): Promise<Record<string, unknown>> {
   const result = await runBoundedProcess(
@@ -1685,6 +1688,62 @@ test('keeps pitch and speed independent and reuses the saved picture variation',
     }
     assert.deepEqual(results[0], results[1]);
     assert.notDeepEqual(results[1], results[2]);
+    const playback = { speed: 0.95, pitchSemitones: 1 };
+    const sourceMap = buildInsertMap(
+      { artifactId: 'source', startMs: 200, endMs: 2600, punchlineMs: 1800 },
+      { artifactId: 'insert', startMs: 0, endMs: 700, leadMs: 500 },
+    );
+    const map = retimeInsertMap(sourceMap, playback.speed);
+    const insert = map.spans[1];
+    assert.equal(insert.outputEndMs - insert.outputStartMs, 700);
+    const styled = join(directory, 'retimed-insert.mp4');
+    const subtitles = join(directory, 'retimed-insert.ass');
+    const cueStart = map.spans[2].outputStartMs + 100;
+    await writeFile(
+      subtitles,
+      generateAss(
+        [{ text: 'Титр', startMs: cueStart, endMs: cueStart + 400 }],
+        {
+          fontId: 'dejavu-sans',
+          fontSize: 64,
+          anchorX: 0.3,
+          anchorY: 0.55,
+          singleWord: true,
+        },
+        [[{ text: 'Титр', startMs: cueStart, endMs: cueStart + 400 }]],
+      ),
+    );
+    const timing = await renderer.render({
+      inputPath: source,
+      outputPath: styled,
+      startMs: 200,
+      endMs: 2600,
+      profile: 'vertical-360-preview',
+      subtitlePath: subtitles,
+      playback,
+      videoVariation: {
+        seed: 42,
+        brightness: 0,
+        contrast: 1,
+        saturation: 1,
+        noise: 2,
+      },
+      insertion: {
+        inputPath: source,
+        streamIndex: 0,
+        audio: 'source',
+        map,
+      },
+    });
+    assert.ok(timing);
+    assert.ok(
+      Math.abs(((timing.exitFrame - timing.entryFrame) * 1000) / 30 - 700) <=
+        34,
+    );
+    const observed = await probe.probe(styled);
+    assert.ok(
+      Math.abs((observed.durationMs ?? 0) - map.outputDurationMs) <= 35,
+    );
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
