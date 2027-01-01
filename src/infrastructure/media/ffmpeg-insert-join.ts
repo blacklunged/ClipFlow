@@ -23,6 +23,7 @@ import {
   buildInsertSegmentCfrFilter,
   buildInsertSegmentSpatialFilter,
 } from './ffmpeg-insert-segment.js';
+import { buildVideoVariationFilter } from './ffmpeg-video-variation.js';
 
 const FPS = 30;
 const SAMPLE_RATE = 48_000;
@@ -298,8 +299,17 @@ export function buildInsertJoinPlan(
   const insertionOverlay = overlay
     ? buildInsertKeyLayerFilter('insertCfr', insertVideo, profile, overlay)
     : undefined;
+  const variation = buildVideoVariationFilter(request.videoVariation, {
+    start: mainBefore.start,
+    end: mainAfter.end,
+  });
   const graph = [
-    buildInsertSegmentCfrFilter(0, mainVideo, 'mainNormalized'),
+    ...(variation
+      ? [
+          buildInsertSegmentCfrFilter(0, mainVideo, 'mainCfr'),
+          `[mainCfr]${variation}[mainNormalized]`,
+        ]
+      : [buildInsertSegmentCfrFilter(0, mainVideo, 'mainNormalized')]),
     '[mainNormalized]split=2[mainBeforeSource][mainAfterSource]',
     buildInsertSegmentCfrFilter(1, insertVideo, 'insertSource'),
     videoTrim('mainBeforeSource', mainBefore, 'mainBeforeCfr'),
