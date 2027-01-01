@@ -121,3 +121,33 @@ test('uses the selected caption font size for collision geometry', () => {
   assert.ok(normal && large);
   assert.ok(large.captionRect.height > normal.captionRect.height);
 });
+
+test('checks a positioned word only while it is displayed', () => {
+  const captions = [cue(0, 1000, 'Привет мир')];
+  const words = [[cue(100, 250, 'Привет'), cue(700, 880, 'мир')]];
+  const style = resolveCaptionStyle({
+    anchorX: 0,
+    anchorY: 0,
+    singleWord: true,
+  });
+  const rect = { x: 80, y: 80, width: 100, height: 85 };
+  assert.equal(
+    findBannerCaptionOverlap(
+      rect,
+      { startMs: 250, endMs: 700 },
+      captions,
+      style,
+      words,
+    ),
+    undefined,
+  );
+  const conflict = findBannerCaptionOverlap(
+    rect,
+    { startMs: 100, endMs: 150 },
+    captions,
+    style,
+    words,
+  );
+  assert.equal(conflict?.startMs, 100);
+  assert.equal(conflict?.endMs, 150);
+});

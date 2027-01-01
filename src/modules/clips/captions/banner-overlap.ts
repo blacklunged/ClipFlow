@@ -1,13 +1,20 @@
+import type { TrustedCaptionWord } from '../../transcription/caption-words.js';
 import type { TranscriptSegment } from '../../transcription/importers.js';
 import {
   BANNER_CANVAS,
   type BannerRect,
 } from '../composition/banner-settings.js';
-import { assCueTiming, CAPTION_STYLE, wrapCaptionTextForStyle } from './ass.js';
+import {
+  assCueTiming,
+  CAPTION_STYLE,
+  singleWordCaptionCues,
+  wrapCaptionTextForStyle,
+} from './ass.js';
 import {
   type ResolvedCaptionStyle,
   resolveCaptionStyle,
 } from './caption-fonts.js';
+import { positionCaptionLines } from './layout.js';
 
 export interface BannerCaptionConflict {
   startMs: number;
@@ -48,8 +55,24 @@ function lineWidth(text: string, style: ResolvedCaptionStyle): number {
 function lineRects(
   cue: TranscriptSegment,
   style: ResolvedCaptionStyle,
+  isWord: boolean,
 ): BannerRect[] {
-  const { lines } = wrapCaptionTextForStyle(cue.text, style);
+  const lines = isWord
+    ? [cue.text]
+    : wrapCaptionTextForStyle(cue.text, style).lines;
+  if (
+    style.singleWord ||
+    style.anchorX !== undefined ||
+    style.anchorY !== undefined
+  ) {
+    const { x, y, rowHeight, widths } = positionCaptionLines(lines, style);
+    return widths.map((width, index) => ({
+      x: x - Math.ceil(width / 2),
+      y: y + OUTLINE - (lines.length - index) * rowHeight,
+      width,
+      height: rowHeight,
+    }));
+  }
   const height = rowHeight(style);
   const blockHeight = lines.length * height;
   // ASS alignment=2 anchors the text block at the horizontal center and the
@@ -85,11 +108,13 @@ function findSuggestedRect(
     return null;
   const maxX = BANNER_CANVAS.width - rect.width;
   const maxY = BANNER_CANVAS.height - rect.height;
-  // All lines in a row are centered. Its widest bounds cover all shorter lines.
-  const rows = new Map<number, BannerRect>();
+  // Lines at the same height can have different horizontal centers.
+  const rows = new Map<string, BannerRect>();
   for (const caption of captionRects) {
-    const row = rows.get(caption.y);
-    if (!row || row.width < caption.width) rows.set(caption.y, caption);
+    const center = caption.x + Math.floor(caption.width / 2);
+    const key = `${caption.y}:${center}`;
+    const row = rows.get(key);
+    if (!row || row.width < caption.width) rows.set(key, caption);
   }
   const xPositions = new Set([rect.x, 0, maxX]);
   const yPositions = new Set([rect.y, 0, maxY]);
@@ -128,6 +153,7 @@ export function findBannerCaptionOverlap(
   interval: { startMs: number; endMs: number },
   cues: readonly TranscriptSegment[],
   inputStyle: ResolvedCaptionStyle = resolveCaptionStyle(),
+  cueWords: readonly (readonly TrustedCaptionWord[] | undefined)[] = [],
 ): BannerCaptionConflict | undefined {
   if (
     !Number.isSafeInteger(interval.startMs) ||
@@ -137,12 +163,17 @@ export function findBannerCaptionOverlap(
   )
     throw new RangeError('INVALID_CAPTION_RANGE');
 
-  const active = cues.flatMap((cue, cueIndex) => {
+  const displayCues = inputStyle.singleWord
+    ? singleWordCaptionCues(cues, cueWords)
+    : cues.map((cue, cueIndex) => ({ cue, cueIndex, isWord: false }));
+  const active = displayCues.flatMap(({ cue, cueIndex, isWord }) => {
     const rendered = assCueTiming(cue);
     const startMs = Math.max(interval.startMs, rendered.startMs);
     const endMs = Math.min(interval.endMs, rendered.endMs);
     if (startMs >= endMs) return [];
-    return [{ cueIndex, startMs, endMs, rects: lineRects(cue, inputStyle) }];
+    return [
+      { cueIndex, startMs, endMs, rects: lineRects(cue, inputStyle, isWord) },
+    ];
   });
   const conflict = active.find((entry) =>
     entry.rects.some((caption) => overlaps(rect, caption)),

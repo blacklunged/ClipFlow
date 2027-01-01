@@ -187,15 +187,8 @@ function parseStyle(value: unknown): CaptionStyleSettings | null {
   if (value === null) return null;
   if (!isRecord(value)) return fail('captionStyle');
   try {
-    const { fontId, fontSize, wordHighlight, singleLine, splitLongCues } =
-      parseCaptionStyle(value);
-    return {
-      fontId,
-      fontSize,
-      wordHighlight,
-      ...(singleLine ? { singleLine } : {}),
-      ...(splitLongCues ? { splitLongCues } : {}),
-    };
+    const { family, version, sha256, ...style } = parseCaptionStyle(value);
+    return style;
   } catch {
     return fail('captionStyle');
   }

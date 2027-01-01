@@ -181,3 +181,47 @@ test('large single-line cues retain timed highlighting and fit an indivisible wo
   assert.ok(ass.includes('{\\c&H000000FF&}вторая'));
   assert.match(ass, /fscx[1-9]\d\}электроэнцефалографический/);
 });
+
+test('one word mode keeps pauses and falls back per cue with incomplete tags', () => {
+  const segments = [
+    { startMs: 0, endMs: 901, text: 'Привет мир' },
+    { startMs: 901, endMs: 1515, text: 'Без меток' },
+    { startMs: 1515, endMs: 1800, text: 'Снова' },
+  ];
+  const words = [
+    [
+      { startMs: 53, endMs: 218, text: 'Привет' },
+      { startMs: 412, endMs: 901, text: 'мир' },
+    ],
+    [{ startMs: 903, endMs: 1020, text: 'Без' }],
+    [{ startMs: 1515, endMs: 1800, text: 'Снова' }],
+  ];
+  const ass = generateAss(
+    segments,
+    resolveCaptionStyle({ singleWord: true }),
+    words,
+  );
+  const dialogue = ass
+    .split('\n')
+    .filter((line) => line.startsWith('Dialogue'));
+  assert.equal(dialogue.length, 4);
+  assert.match(dialogue[0] ?? '', /0:00:00\.05,0:00:00\.22,.*\}Привет$/u);
+  assert.match(dialogue[1] ?? '', /0:00:00\.41,0:00:00\.90,.*\}мир$/u);
+  assert.match(dialogue[2] ?? '', /0:00:00\.91,0:00:01\.51,.*\}Без меток$/u);
+  assert.match(dialogue[3] ?? '', /0:00:01\.52,0:00:01\.80,.*\}Снова$/u);
+});
+
+test('one word mode clamps anchors and shrinks an indivisible wide word', () => {
+  const cue = { startMs: 0, endMs: 500, text: 'Ш'.repeat(30) };
+  const style = resolveCaptionStyle({
+    singleWord: true,
+    fontSize: 112,
+    anchorX: 0,
+    anchorY: 0,
+  });
+  const ass = generateAss([cue], style, [[cue]]);
+  assert.match(
+    ass,
+    /\\pos\((5[0123]\d|540),\d{3}\)\\q2\\fscx[1-9]\d(?:\.\d+)?\}/u,
+  );
+});

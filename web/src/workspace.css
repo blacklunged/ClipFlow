@@ -892,17 +892,26 @@
   pointer-events: none;
 }
 
+.workspace .workspace-preview-frame {
+  container-type: inline-size;
+}
+
 .workspace-caption-sample {
   position: absolute;
-  bottom: 9%;
-  padding: 4px 8px;
-  border-radius: 4px;
-  background: #0b0814ed;
   color: white;
+  line-height: 1.22;
+  text-shadow:
+    1px 1px black,
+    -1px 1px black,
+    1px -1px black,
+    -1px -1px black;
+  white-space: pre;
+  pointer-events: none;
 }
 
 .workspace-caption-sample strong {
-  color: #d8c3ff;
+  color: #ff0000;
+  font-weight: inherit;
 }
 
 .workspace-preview-note {
