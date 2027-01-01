@@ -19,6 +19,7 @@ import {
   workspacePresetName,
 } from './workspace-presets.js';
 import {
+  cancelWorkspaceRender,
   createWorkspaceRun,
   getWorkspaceRun,
   listWorkspaceRuns,
@@ -649,6 +650,7 @@ function applySceneStyleEdit(
 
 function operationError(code: string) {
   const labels: Record<string, string> = {
+    RENDER_CANCELLED: 'Рендер отменён.',
     CAPTION_INSERT_BOUNDARY: insertCaptionBoundaryMessage,
     INSERT_CAPTION_GAP_NOT_FOUND: insertCaptionGapMessage,
     CAPTION_TOO_WIDE: captionTooWideMessage,
@@ -1458,6 +1460,30 @@ function RunDetail({
                     <button type="button" onClick={() => setModalId(scene.id)}>
                       Предпросмотр сцены {scene.ordinal}
                     </button>
+                    {(scene.status === 'queued' ||
+                      scene.status === 'rendering') && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => {
+                          setBusy(true);
+                          setError('');
+                          void cancelWorkspaceRender(
+                            api,
+                            csrfToken,
+                            run.id,
+                            scene.id,
+                          )
+                            .catch((reason) => setError(workspaceError(reason)))
+                            .finally(() => {
+                              refresh();
+                              setBusy(false);
+                            });
+                        }}
+                      >
+                        Отменить рендер
+                      </button>
+                    )}
                     {scene.versionId && (
                       <a
                         href={`/review/${encodeURIComponent(scene.versionId)}`}

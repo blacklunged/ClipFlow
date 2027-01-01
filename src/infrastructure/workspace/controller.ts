@@ -196,6 +196,20 @@ export class WorkspaceRunsController {
     }
   }
 
+  @Post(':id/scenes/:sceneId/cancel-render')
+  async cancelRender(
+    @Req() request: IncomingMessage,
+    @Param('id') id: string,
+    @Param('sceneId') sceneId: string,
+  ) {
+    const { actorId } = this.session.require(request, true);
+    try {
+      return await this.runs.cancelRender(actorId, id, sceneId);
+    } catch (error) {
+      mapWorkspaceError(error);
+    }
+  }
+
   @Post(':id/operations/:operationId/retry')
   async retry(
     @Req() request: IncomingMessage,

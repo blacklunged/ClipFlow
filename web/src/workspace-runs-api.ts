@@ -221,6 +221,20 @@ export function retryWorkspaceOperation(
   );
 }
 
+export function cancelWorkspaceRender(
+  api: ClipFlowApi,
+  csrfToken: string,
+  id: string,
+  sceneId: string,
+) {
+  return api.json(
+    pathFor(id, `/scenes/${encodeURIComponent(sceneId)}/cancel-render`),
+    'POST',
+    {},
+    csrfToken,
+  );
+}
+
 export function stopWorkspaceRun(
   api: ClipFlowApi,
   csrfToken: string,

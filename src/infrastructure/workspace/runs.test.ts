@@ -317,7 +317,10 @@ async function dispatchDirectRun(
     makeArtifactLink('music-track', 'audio', 'audio/mpeg', 'c'.repeat(64)),
   ];
   const service = new WorkspaceRunsService(
-    {} as Sql,
+    {
+      begin: (operation: (tx: () => Promise<unknown[]>) => unknown) =>
+        operation(async () => []),
+    } as unknown as Sql,
     {
       async hasWork() {
         return true;

@@ -28,6 +28,10 @@ import {
   parseEpisodeSelectionOptions,
 } from '../../modules/pipeline/background-episode-selection.js';
 import type { BackgroundRenderService } from '../../modules/pipeline/background-render.js';
+import {
+  PipelineStepStateService,
+  PipelineStepTransitionError,
+} from '../../modules/pipeline/step-state.js';
 import type { WorkRepository } from '../../modules/pipeline/work.js';
 import {
   getRecipe,
@@ -297,7 +301,7 @@ export class WorkspaceRunsService {
   private readonly repository: SqlWorkspaceRunRepository;
 
   constructor(
-    db: Sql,
+    private readonly db: Sql,
     private readonly works: Pick<WorkRepository, 'hasWork'>,
     private readonly artifacts: Pick<WorkArtifactRepository, 'list'>,
     private readonly presetRepository: Pick<SqlRenderPresetRepository, 'get'>,
@@ -1068,6 +1072,43 @@ export class WorkspaceRunsService {
     return { runId, items: results };
   }
 
+  async cancelRender(actorId: string, runId: string, sceneId: string) {
+    return this.db.begin(async (tx) => {
+      const [lock] = await tx<{ acquired: boolean }[]>`
+        SELECT pg_try_advisory_xact_lock(hashtextextended(${sceneId}, 0)) AS acquired`;
+      if (!lock?.acquired) throw new WorkspaceRunError('SCENE_NOT_RENDERABLE');
+      const scene = await this.repository.scene(runId, actorId, sceneId);
+      if (!scene) throw new WorkspaceRunError('SCENE_NOT_FOUND');
+      if (scene.status !== 'queued' && scene.status !== 'rendering')
+        throw new WorkspaceRunError('SCENE_NOT_RENDERABLE');
+      const steps = await this.db<{ id: string }[]>`
+        SELECT ps.id FROM pipeline_steps ps
+        JOIN pipeline_runs pr ON pr.id = ps.run_id
+        WHERE ps.stage = 'render' AND pr.initiator_id = ${actorId}
+          AND (pr.id = ${scene.renderRunId} OR (
+            ${scene.renderRunId}::text IS NULL
+            AND pr.request_payload->>'workspaceRunId' = ${runId}
+            AND pr.request_payload->>'workspaceRunSceneId' = ${sceneId}
+            AND ps.status IN ('pending', 'queued', 'running', 'waiting_manual', 'waiting_review')
+          ))`;
+      const state = new PipelineStepStateService(this.db);
+      try {
+        for (const step of steps) await state.cancel(step.id);
+      } catch (error) {
+        if (error instanceof PipelineStepTransitionError)
+          throw new WorkspaceRunError('SCENE_NOT_RENDERABLE');
+        throw error;
+      }
+      if (
+        !scene.renderRunId &&
+        !(await this.repository.cancelUnattachedRender(scene, actorId))
+      )
+        throw new WorkspaceRunError('SCENE_NOT_RENDERABLE');
+      await this.repository.refreshStatus(runId);
+      return this.get(runId, actorId);
+    });
+  }
+
   async retryScene(actorId: string, runId: string, sceneId: string) {
     const detail = await this.repository.detail(runId, actorId);
     if (!detail) throw new WorkspaceRunError('NOT_FOUND');
@@ -1334,14 +1375,17 @@ export class WorkspaceRunsService {
     scene: WorkspaceRunSceneRow,
     retry: boolean,
   ) {
-    const reservation = await this.repository.beginRender(
-      run.id,
-      actorId,
-      scene.id,
-      retry,
-    );
-    if (!reservation) throw new WorkspaceRunError('SCENE_NOT_RENDERABLE');
-    return this.enqueueReservedScene(actorId, run, reservation);
+    return this.db.begin(async (tx) => {
+      await tx`SELECT pg_advisory_xact_lock(hashtextextended(${scene.id}, 0))`;
+      const reservation = await this.repository.beginRender(
+        run.id,
+        actorId,
+        scene.id,
+        retry,
+      );
+      if (!reservation) throw new WorkspaceRunError('SCENE_NOT_RENDERABLE');
+      return this.enqueueReservedScene(actorId, run, reservation);
+    });
   }
 
   private async enqueueReservedScene(
@@ -1464,62 +1508,65 @@ export class WorkspaceRunsService {
     scene: WorkspaceRunSceneRow,
     retry: boolean,
   ) {
-    const reservation = await this.repository.beginRender(
-      run.id,
-      actorId,
-      scene.id,
-      retry,
-    );
-    if (!reservation) throw new WorkspaceRunError('SCENE_NOT_RENDERABLE');
-    const source = (await this.artifacts.list(run.sourceWorkId, actorId)).find(
-      ({ artifact }) => artifact.id === run.sourceArtifactId,
-    );
-    const durationMs = source ? parseProbe(source)?.durationMs : null;
-    if (
-      !source ||
-      typeof durationMs !== 'number' ||
-      reservation.startMs !== 0 ||
-      reservation.endMs !== durationMs
-    )
-      return this.enqueueReservedScene(actorId, run, reservation);
-    const clipId = `workspace-${run.id}-${scene.id}`;
-    try {
-      const result = await this.directClips.register({
-        workId: run.sourceWorkId,
-        actorId,
-        artifactId: run.sourceArtifactId,
-        clipId,
-      });
-      await this.repository.directRenderAccepted(
+    return this.db.begin(async (tx) => {
+      await tx`SELECT pg_advisory_xact_lock(hashtextextended(${scene.id}, 0))`;
+      const reservation = await this.repository.beginRender(
         run.id,
+        actorId,
         scene.id,
-        result.version.artifactId,
-        result.version.id,
+        retry,
       );
-      return {
-        sceneId: scene.id,
-        status: 'completed',
-        artifactId: result.version.artifactId,
-        versionId: result.version.id,
-      };
-    } catch (error) {
+      if (!reservation) throw new WorkspaceRunError('SCENE_NOT_RENDERABLE');
+      const source = (
+        await this.artifacts.list(run.sourceWorkId, actorId)
+      ).find(({ artifact }) => artifact.id === run.sourceArtifactId);
+      const durationMs = source ? parseProbe(source)?.durationMs : null;
       if (
-        error instanceof DirectClipError &&
-        (error.code === 'INCOMPATIBLE_SOURCE' ||
-          (error.code === 'REGISTRATION_CONFLICT' &&
-            (await this.repository.sourceLinkHasDifferentClip(
-              source.link.id,
-              clipId,
-            ))))
+        !source ||
+        typeof durationMs !== 'number' ||
+        reservation.startMs !== 0 ||
+        reservation.endMs !== durationMs
       )
         return this.enqueueReservedScene(actorId, run, reservation);
-      const code =
-        error instanceof Error && error.message.trim()
-          ? error.message.slice(0, 120)
-          : 'DIRECT_CLIP_FAILED';
-      await this.repository.failScene(run.id, scene.id, code);
-      throw error;
-    }
+      const clipId = `workspace-${run.id}-${scene.id}`;
+      try {
+        const result = await this.directClips.register({
+          workId: run.sourceWorkId,
+          actorId,
+          artifactId: run.sourceArtifactId,
+          clipId,
+        });
+        await this.repository.directRenderAccepted(
+          run.id,
+          scene.id,
+          result.version.artifactId,
+          result.version.id,
+        );
+        return {
+          sceneId: scene.id,
+          status: 'completed',
+          artifactId: result.version.artifactId,
+          versionId: result.version.id,
+        };
+      } catch (error) {
+        if (
+          error instanceof DirectClipError &&
+          (error.code === 'INCOMPATIBLE_SOURCE' ||
+            (error.code === 'REGISTRATION_CONFLICT' &&
+              (await this.repository.sourceLinkHasDifferentClip(
+                source.link.id,
+                clipId,
+              ))))
+        )
+          return this.enqueueReservedScene(actorId, run, reservation);
+        const code =
+          error instanceof Error && error.message.trim()
+            ? error.message.slice(0, 120)
+            : 'DIRECT_CLIP_FAILED';
+        await this.repository.failScene(run.id, scene.id, code);
+        throw error;
+      }
+    });
   }
 
   private resolveOverrides(

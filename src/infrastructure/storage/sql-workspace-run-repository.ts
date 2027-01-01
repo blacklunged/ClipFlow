@@ -176,7 +176,10 @@ function toScene(row: SceneDbRow): WorkspaceRunSceneRow {
     row.pipeline_status === 'cancelled'
   ) {
     status = 'failed';
-    errorCode = row.pipeline_failure_code ?? errorCode;
+    errorCode =
+      row.pipeline_status === 'cancelled'
+        ? 'RENDER_CANCELLED'
+        : (row.pipeline_failure_code ?? errorCode);
   } else if (
     row.pipeline_status === 'pending' ||
     row.pipeline_status === 'queued'
@@ -807,6 +810,22 @@ export class SqlWorkspaceRunRepository {
     return Boolean(existing);
   }
 
+  async cancelUnattachedRender(
+    scene: WorkspaceRunSceneRow,
+    actorId: string,
+  ): Promise<boolean> {
+    const rows = await this.sql`
+      UPDATE workspace_run_scenes s
+      SET status = 'failed', error_code = 'RENDER_CANCELLED', updated_at = now()
+      FROM workspace_runs r
+      WHERE s.run_id = r.id AND r.actor_id = ${actorId}
+        AND s.run_id = ${scene.runId} AND s.id = ${scene.id}
+        AND s.status = 'queued' AND s.render_run_id IS NULL
+        AND s.render_generation = ${scene.renderGeneration}
+      RETURNING s.id`;
+    return rows.length > 0;
+  }
+
   async failScene(
     runId: string,
     sceneId: string,
@@ -815,7 +834,7 @@ export class SqlWorkspaceRunRepository {
     await this.sql`
       UPDATE workspace_run_scenes
       SET status = 'failed', error_code = ${errorCode}, updated_at = now()
-      WHERE run_id = ${runId} AND id = ${sceneId} AND artifact_id IS NULL`;
+      WHERE run_id = ${runId} AND id = ${sceneId} AND status NOT IN ('completed', 'failed')`;
     await this.refreshStatus(runId);
   }
 
